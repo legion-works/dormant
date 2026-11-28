@@ -8,11 +8,11 @@ standby window has occurred in 96 h.
 long dim it needs. Tracking is on by default; turn it off with `wear.enabled =
 false` if on-hours accounting is not useful for your setup.
 
-**Quick setup.** Tracking is on by default — the dashboard panel-exposure card
-and `dormantctl status` are the readout:
+**Quick setup.** Tracking is on by default. Open the dashboard panel-exposure
+card or query the web API if you configured `daemon.web_port`:
 
 ```bash
-dormantctl status
+curl --fail http://127.0.0.1:8080/api/wear # example port
 ```
 
 ---
@@ -39,14 +39,14 @@ attribution and logs `wear_screensaver_luma_fallback`; scan and journal failures
 also emit `screensaver_luma_scan_failed` and
 `screensaver_item_journal_overflow`. Playback and blanking continue.
 
-The optional [active wear sampling](./active-wear-sampling.md) path applies a
-single compositor-frame approximation to one Linux/KDE Wayland display. It is
+The optional [active wear sampling](./active-wear-sampling.md) path uses one
+compositor frame per sample for each configured KDE Wayland display. It is
 disabled by default; sampled `total_on_hours` is luma-weighted and is not 1:1
 comparable with uniform or pre-M2 ledgers.
 
-The ledger has a `wear.grid_rows` × `wear.grid_cols` grid for future spatial
-attribution. v1 writes the same value to every cell. It does not know which
-region or content was shown.
+The ledger has a `wear.grid_rows` × `wear.grid_cols` grid. Uniform attribution
+adds the same value to every cell. Screensaver luma and active samples can
+attribute wear by region.
 
 `displays.<id>.panel_type` accepts `"woled"`, `"qd-oled"`, or `"unknown"` and is
 stored in the ledger. v1 does not change its wear formula by panel type and does
@@ -122,8 +122,8 @@ panel_type = "qd-oled"
 | `wear.sample_interval` | `"60s"` | Panel-state sample interval |
 | `wear.persist_interval` | `"5m"` | Ledger write interval |
 | `wear.read_timeout` | `"2s"` | Read budget for one panel sample |
-| `wear.grid_rows` | `9` | Logical grid rows; uniform in v1 |
-| `wear.grid_cols` | `16` | Logical grid columns; uniform in v1 |
+| `wear.grid_rows` | `9` | Ledger grid rows |
+| `wear.grid_cols` | `16` | Ledger grid columns |
 | `wear.fallback_brightness` | `0.5` | Brightness fraction when readback fails |
 | `wear.screensaver_factor` | `0.35` | Fixed factor during `render_screensaver` |
 | `wear.short_cycle_dwell` | `"10m"` | Blanked dwell counted as a long rest window |
@@ -136,5 +136,5 @@ and `shift_heat_bias` to `0.25`. Flat luma buckets mean `dark = .15`, `medium =
 This milestone adds no schema-version bump, panel-type weighting, or RGB
 weighting.
 
-The tracker is local-only. Its sole network surface is the loopback web API;
-there is no telemetry, analytics, cloud sync, or phone-home path.
+The tracker stores its data locally. The web API binds to loopback by default.
+There is no telemetry, analytics, cloud sync, or phone-home path.

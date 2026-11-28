@@ -53,34 +53,31 @@ These are design commitments, not suggestions — see `ARCHITECTURE.md` for the 
 Use `.github/workflows/ci.yml` for the complete CI matrix. Platform jobs select different feature sets.
 
 ```bash
-# Runtime system deps for build (Debian/Ubuntu). The render features additionally need:
-#   libwayland-dev   — Wayland client headers (dormant-render)
-#   libmpv-dev pkg-config — libmpv for the screensaver backend
-#   libpipewire-0.3-dev — PipeWire client headers (dormantd active sampling)
-sudo apt install libudev-dev libpipewire-0.3-dev pkg-config
+# Build dependencies for the full test suite (Debian/Ubuntu):
+sudo apt install libudev-dev libwayland-dev libmpv-dev libpipewire-0.3-dev pkg-config
 
 # libudev is sometimes undiscovered by pkg-config depending on layout — set this if
 # cargo errors with "udev-sys: failed to run `pkg-config`" during build:
 export PKG_CONFIG_PATH=/usr/lib/pkgconfig
 
 # Local gates (run on the current stable toolchain):
-cargo fmt --all -- --check
+bash scripts/gates/fmt.sh
 bash scripts/gates/clippy.sh
 bash scripts/gates/rust-tests.sh
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-cargo deny check
-mdbook build docs     # only needed when docs/src/ changed; CI runs it on every PR
+bash scripts/gates/rustdoc.sh
+bash scripts/gates/deny.sh
+bash scripts/gates/mdbook.sh     # CI runs the book build on every PR into dev
 
 # Less common / CI-only gates (run automatically on PRs):
 #   taplo fmt --check   — TOML formatting (workspace + examples)
 #   typos               — spell-check across prose; _typos.toml whitelists library names
 ```
 
-CI runs workspace tests on Linux, macOS, and Windows. Windows builds, tests, and runs Clippy with `web-ui`. The Linux and macOS MSRV jobs use Rust 1.88. CI also checks the web UI, render features, MQTT integration, documentation, dependency policy, secrets, spelling, and PR titles.
+CI runs workspace tests on Linux, macOS, and Windows. Windows builds, tests, and runs Clippy with `web-ui`. The Linux and macOS MSRV jobs use Rust 1.88. CI also checks the web UI, render features, MQTT integration, documentation, dependency policy, secrets, and spelling.
 
 ## Commit conventions
 
-Conventional commits (`feat:`, `fix:`, `docs:`, `chore:`, `refactor:`, `test:`, `ci:`) — they drive the generated changelog and the PR-title lint. Scope by crate where useful: `feat(sensors): add LD2412 parser`. PR titles go through the same conventional-commit check in CI.
+Use conventional commits (`feat:`, `fix:`, `docs:`, `chore:`, `refactor:`, `test:`, `ci:`). Add a crate scope where useful: `feat(sensors): add LD2412 parser`. The changelog fragment check uses `feat` and `fix` PR titles to decide whether to expect a fragment.
 
 ## Safety rules for agents
 

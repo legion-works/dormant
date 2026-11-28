@@ -22,13 +22,13 @@ OLED panels degrade with static content. The effectiveness of each blank mode va
 | Mode | OLED protection | Audio | Wake speed |
 |---|---|---|---|
 | `screen_off_audio_on` | Full (panel off, electronics on) | Yes | Fast (~1s) |
-| `power_off` | Full (DPMS off, DDC power off) | No | Slower (monitor-dependent) |
+| `power_off` | Full (DPMS off, DDC power off) | Depends on controller and display | Slower (monitor-dependent) |
 | `brightness_zero` | Partial (pixels still powered, but minimal emission) | Yes | Instant |
 
 Use `screen_off_audio_on` for TVs where the controller can turn off the picture without powering down the set. Use `power_off` for PC monitors. `brightness_zero` is a near-black dim: the panel stays energized, while the source and its audio can continue running.
 
 ## Fail-safe design
 
-**Unavailable means present, never absent.** If a sensor stops reporting (broker down, USB unplugged, network loss), the zone treats it as *present*. dormant never blanks a display when it cannot confirm the room is empty. This is the single most important safety invariant in the codebase.
+**By default, unavailable counts as present.** A broker disconnect, USB unplug, or network loss makes the sensor unavailable. The zone counts that sensor as present before it applies its configured fusion rule.
 
 Panel-wear tracking, failure notifications, and watchdog + last-known-good rollback report or recover faults around this pipeline. They do not weaken the fail-safe presence rule.

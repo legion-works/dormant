@@ -1,6 +1,6 @@
 # Configuration
 
-dormant configuration is a TOML file. Optional keys list their defaults here; required keys are marked required. Unknown keys are rejected at startup (strict mode) or warned about (warn mode — default).
+dormant configuration is a TOML file. Optional keys list their defaults here; required keys are marked required. The daemon rejects unknown keys at startup by default. Use `--lenient-keys` to report them as warnings instead.
 
 ## Schema version
 
@@ -17,7 +17,7 @@ Required. Must be `1`. This gates backward compatibility — bump when making br
 | `startup_holdoff` | duration | `"30s"` | Wait after startup before acting (allows sensors to stabilize) |
 | `stale_sensor_timeout` | duration | `"5m"` | How long a sensor can go silent before considered stale |
 | `log_level` | string | `"info"` | Tracing log level: `"trace"`, `"debug"`, `"info"`, `"warn"`, `"error"` |
-| `socket_path` | path | auto | Unix-domain socket for `dormantctl` IPC (defaults to XDG_RUNTIME_DIR) |
+| `socket_path` | path | auto | IPC endpoint for `dormantctl`: a Unix socket or a Windows named pipe |
 | `idle_time_unit` | string | `"auto"` | How to interpret screensaver idle values: `"auto"`, `"ms"`, `"s"`. KDE returns ms despite the spec saying seconds — auto detects the unit at runtime |
 | `idle_source` | string | `"auto"` | User-activity source: `"auto"`, `"wayland"`, `"dbus"`, `"macos"` (CoreGraphics idle time, macOS builds only), or `"windows"` (GetLastInputInfo idle time, Windows builds only) |
 | `macos_idle_frozen_polls` | integer | `3` | macOS only: consecutive identical-looking idle-clock polls before a reading is treated as frozen (defensive against a stuck clock) |
@@ -134,14 +134,14 @@ A zone fuses one or more sensor references into a single presence signal. Member
 - **`any`** — occupied if any member reports occupied.
 - **`all`** — occupied only if every member reports occupied.
 - **`quorum`** — occupied if at least N members report occupied (requires `quorum` key).
-- **`weighted`** — occupied if the weighted sum of occupied members meets a threshold (requires `threshold` and `weights` keys).
+- **`weighted`**: Occupied if the share of total weight from occupied members meets `threshold`. Each member without an explicit weight has weight `1.0`.
 
 ### Unavailable policy
 
 When a sensor stops reporting (broker down, USB unplugged), it becomes *unavailable*. The zone's `unavailable_policy` decides what to do:
 
-- **`present`** (default, fail-safe) — treat unavailable sensors as occupied. The room is never blanked unless *all* sensors confirm vacancy.
-- **`absent`** — treat unavailable sensors as vacant. Only use this when you are certain a sensor failure is acceptable — a sensor that goes offline will trigger a blank.
+- **`present`** (default, fail-safe): Count unavailable sensors as occupied when the zone combines its member states.
+- **`absent`**: Count unavailable sensors as vacant. Use this policy only if a sensor failure can cause blanking without a confirmed vacancy.
 
 ## `[displays.<id>]` — display definitions
 
@@ -150,7 +150,7 @@ Each display has a user-chosen `id`. The `controllers` list is an ordered fallba
 | Key | Type | Required | Description |
 |---|---|---|---|
 | `controllers` | []string | yes | Ordered list of controller names to try |
-| `blank_mode` | string | yes | Primary blank mode: `"screen_off_audio_on"`, `"power_off"`, `"brightness_zero"` |
+| `blank_mode` | string | if no `ladder` | Primary blank mode: `"screen_off_audio_on"`, `"power_off"`, `"brightness_zero"` |
 | `degraded_mode` | string | no | Fallback mode if primary is unsupported |
 | `output` | string | conditional | Output selector: KWin output name (e.g., `"DP-1"`, Linux `kwin-dpms`); `"cg:<uuid>"` CoreGraphics display UUID (macOS `macos-gamma-black`, required — see [Displays](./displays.md#macos-gamma-black--macos-gamma-black-quartz)); absent or `"all"` for `macos-display-sleep` (no per-display selector) |
 | `ddc_display` | string | conditional | DDC/CI display identifier |
@@ -298,7 +298,7 @@ that would skip past a dwell-less intermediate stage.
 #### Render stages
 
 `render_black` and `render_screensaver` use the software render backend, which
-is **off by default**. Build dormant with `--features render` to enable it;
+is **off by default** in `dormantd`. On Linux, build with `--features render` to enable it;
 configs containing a render stage are rejected at startup with error
 `E_RENDER_UNAVAILABLE` when the feature is absent.
 
@@ -366,13 +366,15 @@ When `transition = "crossfade"` (the default), successive playlist items
 blend with a per-pixel u8 lerp over `transition_duration`.  The blend is
 driven by a calloop timer on the Wayland thread; measured blend cost
 is ≈0.9 ms/frame at 3072×1728 — negligible against any reasonable
-frame budget.  Set `transition_duration` between `100ms` and `10s`;
-the validator rejects anything outside that range.
+frame budget. The final tick displays the new frame without blending. If an
+output resize changes the render dimensions, the screensaver rebuilds its
+buffers and cancels the current fade. Set `transition_duration` between
+`100ms` and `10s`. The validator rejects values outside that range.
 
 `transition = "none"` keeps the legacy hard-cut behaviour (byte-identical
 to pre-M3) and is useful for benchmarks or operators who prefer the
-instantaneous switch.  When `transition = "none"`, the `transition_duration`
-field is ignored.
+instantaneous switch. With `transition = "none"`, playback does not use
+`transition_duration`, but the validator still checks its range if set.
 
 **Playlist assembly:** The playlist is built at startup and on every config
 reload — file-system scanning runs off the Wayland thread.  Changes to the
@@ -605,7 +607,7 @@ DDC write with no network protocol, pairing, or claim transport.
 |---|---|---|---|
 | `poll_interval` | duration | `"2s"` | Shared-display ownership polling cadence; minimum `"1s"`. |
 | `state_poll_interval` | duration | unset | Panel-state (brightness/power) refresh cadence for `DisplaySnapshot` cosmetics. When unset, defaults to `max(30s, poll_interval)`; when set, must be `>= poll_interval`. |
-| `loss_confirmations` | integer | `3` | Consecutive agreeing VCP `0x60` readings required before a *poll-observed* verdict flips — symmetric, so it debounces both loss (`true → false`) and gain (`false → true`); a verified local pull commits ownership immediately and does not wait. Range `1..=10`. Defends against garbled cross-machine DDC reads — see [Multi-machine KVM switching](./multi-machine.md). **Latency:** with the default `poll_interval = 2s`, a genuine input switch takes ~6 s to commit; during that window the old owner may still blank while the new owner eagerly wakes. **Limits:** the debounce reduces but does not eliminate false losses — if collisions return the same wrong code N times in a row, a false loss can still commit; N=3 is ~3× less likely than N=1, not zero. Setting `loss_confirmations = 1` commits loss on the next reading but is flap-susceptible. |
+| `loss_confirmations` | integer | `3` | Consecutive agreeing VCP `0x60` readings required before a *poll-observed* verdict flips — symmetric, so it debounces both loss (`true → false`) and gain (`false → true`); a verified local pull commits ownership immediately and does not wait. Range `1..=10`. Defends against garbled cross-machine DDC reads — see [Multi-machine KVM switching](./multi-machine.md). **Latency:** with the default `poll_interval = 2s`, a genuine input switch takes ~6 s to commit; during that window the old owner may still blank while the new owner eagerly wakes. **Limits:** the debounce reduces but does not eliminate false losses — if collisions return the same wrong code N times in a row, a false loss can still commit. Setting `loss_confirmations = 1` commits loss on the next reading but is flap-susceptible. |
 | `flap_threshold` | integer | `5` | Committed ownership transitions allowed inside `flap_window` before the panel becomes contested; minimum `2`. Five keeps three human KVM round-trips over five minutes below the limit in any two-minute window while containing live standby readback bursts reaching six committed transitions per window. |
 | `flap_window` | duration | `"120s"` | Sliding interval for `flap_threshold`; must be `>= poll_interval`. |
 | `flap_settle` | duration | `"60s"` | Quiet time — no change in the panel's reported input — before a contested panel resumes normal evaluation; must be `>= poll_interval`. While contested, the daemon forces not-owned rather than risking a power-off on a panel the peer is using. |

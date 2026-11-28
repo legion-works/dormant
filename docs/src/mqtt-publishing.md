@@ -5,10 +5,8 @@
 > `[publish] enabled = true`.
 
 The publisher task forwards every retained state change and Home
-Assistant MQTT discovery record to a broker of your choice. The
-contract, sanitizer, and discovery payload shapes are pinned in
-`.opencode/decisions/2026-07-27-mqtt-publish-contract.md`; the daemon
-implements the same contract in `crates/dormantd/src/state_publisher.rs`.
+Assistant MQTT discovery record to a broker of your choice.
+`crates/dormantd/src/state_publisher.rs` defines the topic sanitizer and payloads.
 
 ## At a glance
 
@@ -58,11 +56,10 @@ more topics than intended.
 Change it only when your HA instance is configured to use a different
 discovery prefix.
 
-`instance_id` is sanitized via the
-`[sanitize_topic_id][crate::state_publisher::sanitize_topic_id]`
-helper — every character outside `[a-z0-9_-]` becomes `_`, runs are
-collapsed, and empty results fall back to `unnamed` (a deliberate
-collision-warning signal). The raw value is preserved in the config
+`sanitize_topic_id` lowercases ASCII letters in `instance_id`. It replaces
+other characters outside `[a-z0-9_-]` with `_`, combines repeated underscores,
+and removes leading and trailing underscores. An empty result becomes
+`unnamed`. The raw value is preserved in the config
 so operators can see their actual id in the web inventory and logs.
 When unset, `instance_id` defaults to `$HOSTNAME` with a deterministic
 `dormant` fallback.
@@ -73,9 +70,6 @@ Credentials live in the separate `credentials.toml` (the same file
 the sensors use). Match the publish `broker_url` exactly:
 
 ```toml
-[ha_token]
-# dormant: optional HA long-lived token (not needed by the publisher)
-
 [mqtt."tcp://homeassistant.local:1883"]
 username = "dormant"
 password = "..."
@@ -123,11 +117,8 @@ its source goes offline, even while the global topic is still `online`.
 If two distinct raw ids sanitize to the same topic id, the publisher
 emits a single `publish_id_collision` WARN per colliding pair per
 discovery flush, including startup and each reconnect. A later flush
-may warn again. The startup flush performs collision detection once.
-publishes **only the first** in config order — never interleaves two
-entities on one topic. The collision report also surfaces in
-`dormantctl validate` output so an operator can rename the offending
-id before deploy.
+can warn again. The publisher sends data for **only the first** entity in
+config order. Check the daemon log for the colliding IDs.
 
 Empty / whitespace ids both sanitize to `unnamed` and the collision
 rule fires for them — a deliberate signal, not a free pass to the
@@ -139,10 +130,8 @@ A `[publish]` section edit (or any reload the validator accepts)
 **tears the publisher down and re-spawns it with the new config**.
 The old task is cancelled and awaited (`producer_token.cancel()`,
 bounded 5s grace) so at most one client id is connected at a time
-and the LWT fires `offline` for the old instance before the new
-instance starts. This means a config typo in `[publish]` does not
-brick the daemon — the previous generation stays online until the
-new generation fails its daemon-side validation.
+and the task tries to publish retained `offline` before exit. If validation
+rejects an edit to `[publish]`, the previous generation stays online.
 
 ## What is NOT published
 
@@ -158,10 +147,6 @@ new generation fails its daemon-side validation.
 
 ## Doctor probe — out of scope
 
-The `dormant-doctor` MQTT probe subscribes to a single sensor's
-topic and reports broker presence as part of the coalesced
-`dormant doctor` output. That probe is the **read-side** diagnostic
-and is unaffected by the publisher; this page is the **write-side**.
-Operators can verify the publisher is healthy by running
-`dormant doctor` and confirming the broker probe still reports the
-expected presence on the configured `broker_url`.
+`dormantctl doctor mqtt` checks configured MQTT sensors, not the publisher.
+To check the publisher, subscribe to its availability and state topics on
+the broker specified in `[publish]` and check for the expected payloads.

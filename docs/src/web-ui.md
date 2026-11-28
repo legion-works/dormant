@@ -2,7 +2,7 @@
 
 **What this gives you.** Live state, blank/wake controls, config editor,
 panel-wear tracking, doctor diagnostics, and Samsung pairing — all on a
-loopback-only HTTP/WS bridge with a built-in SPA. No separate web server or
+HTTP/WS bridge that binds to loopback by default, with a built-in SPA. No separate web server or
 static-file host is needed.
 
 **When to use it.** You want to drive the daemon from a browser instead of a
@@ -19,7 +19,7 @@ web_bind = "127.0.0.1"
 ```
 
 ```bash
-dormantctl status   # confirms the daemon is running with the web UI enabled
+curl --fail http://127.0.0.1:8080/api/daemon
 ```
 
 ---
@@ -40,7 +40,7 @@ When the feature is enabled, these daemon config keys control the web server:
 | Key | Default | Description |
 |---|---|---|
 | `daemon.web_port` | (unset) | TCP port. Set to a port number to enable the web UI; unset (the default) leaves it disabled. |
-| `daemon.web_bind` | `"127.0.0.1"` | Bind address — `127.0.0.1` or `0.0.0.0` |
+| `daemon.web_bind` | `"127.0.0.1"` | IPv4 or IPv6 bind address |
 | `daemon.web_allow_nonloopback` | `false` | Require explicit opt-in before binding to a non-loopback address |
 | `daemon.entity_crud_enabled` | `true` | Allow creating/deleting sensors, zones, displays, and rules from the Settings form ([Entity create/delete](#entity-createdelete)) |
 | `daemon.pairing_enabled` | `true` | Allow the Samsung pairing wizard ([Pairing wizard](#pairing-wizard)) |
@@ -67,11 +67,11 @@ By default the server binds to `127.0.0.1` only. Setting `daemon.web_bind = "0.0
 
 ### Host guard
 
-The server validates the `Host` header on every request. Requests with a `Host` that does not match the configured bind address are rejected with `403 Forbidden` (the daemon logs a `web_reject_host` event). This blocks DNS-rebinding attacks even when bound to loopback only.
+The server validates the `Host` header on every request. It accepts `localhost`, `127.0.0.1`, `::1`, and the configured bind address. It returns `403 Forbidden` and logs `web_reject_host` for any other host.
 
 ### Origin (CSRF) guard
 
-Every `POST` must carry `Content-Type: application/json`. Beyond that, two different Origin checks apply depending on the route. Most write routes (`POST /api/blank`, `POST /api/wake`, `POST /api/switch`, `POST /api/push`, `POST /api/pause`, `POST /api/resume`, `POST /api/reload`, `POST /api/doctor`) accept a same-origin request *or* one with no Origin header at all — a deliberately narrower posture, acceptable for routes that toggle running state rather than write config or credentials. Two routes carry a **strict** check instead: `POST /api/config/apply` and `POST /api/pair/samsung`. On these, the Origin header must be present and must match the bound loopback address and port exactly; an absent Origin is rejected. This closes the classic form-POST/no-Origin CSRF gap for the two routes that write to disk. A residual, honestly stated: a browser extension holding a loopback host permission isn't necessarily bound by page-Origin rules the same way ordinary page script is — a known gap, not claimed defended.
+Every `POST` must carry `Content-Type: application/json`. The server uses the standard origin check for most write routes. The strict check applies to `POST /api/config/apply`, `POST /api/pair/samsung`, and `POST /api/star-nudge/star`. These routes require a loopback `Origin` with the bound port. Browser extensions with loopback access are outside this protection.
 
 ### What this defends, and what it doesn't
 
@@ -107,7 +107,7 @@ A scrolling, auto-pruning event log. It shows presence changes, display phase tr
 
 ![The switching view: three-region ownership panel, pull/push actions, and the hooks card](images/switching.png)
 
-For displays configured with `scope = "shared"` and a `[coordination]` section, the Switching view shows live panel ownership — which machine currently holds the panel, the observed input code, and both machines' configured codes — updated in real time via `Ownership` daemon events over the WebSocket. Each display's row includes the local and peer input codes in hex, the panel state, short-press Poll button, and an agreement verdict that checks whether the observed code matches the configured local code. The view appears in the sidebar only when at least one display is configured as shared.
+For displays configured with `scope = "shared"`, the Switching view shows live panel ownership, the observed input code, and the configured input codes. The daemon sends updates through `Ownership` events over the WebSocket. Each display's row includes the local and peer input codes in hex, panel state, and an agreement verdict. The view appears in the sidebar only when at least one display is configured as shared.
 
 ### Display detail and panel exposure
 
@@ -174,7 +174,7 @@ affected display and controller evidence and links directly to its detail view.
 
 ### Config
 
-Six tabs: **Daemon**, **Sensors**, **Zones**, **Rules**, **Displays**, and **Coordination** — plus the original **Raw TOML** tab (a read-only syntax-highlighted viewer with inventory sidebar and a reload button).
+Six tabs: **Daemon**, **Presence**, **Displays**, **Switching**, **Protection**, and **Raw**. The Raw tab shows read-only TOML, an inventory sidebar, and a reload button.
 
 #### Settings tabs
 
@@ -198,9 +198,9 @@ The Settings form presents the running config as editable sections, one per tab.
 
 1. The form computes the patch delta from the user's dirty edits.
 2. `POST /api/config/apply` sends the current `fingerprint` plus the patches.
-3. The server re-reads the file, checks the fingerprint, validates and applies the patches, writes the new file, backs up the old file, and subscribes to the daemon's reload outcome.
-4. The daemon's config-file watcher detects the write, waits through the `reload_debounce` window, then reloads the runtime.
-5. The reload outcome is reported back in the apply response.
+3. The server checks the on-disk fingerprint, applies the patches to a temporary file, and validates it. It backs up the old file before replacing it.
+4. The server requests a reload directly. The daemon can combine that request and a file watcher event in the `reload_debounce` window.
+5. The server checks the reload receipt against the revision it wrote and reports the result in the apply response.
 
 #### Outcome banners
 
@@ -208,7 +208,7 @@ The apply bar displays one of four outcomes after the request completes:
 
 | Banner | Meaning |
 |---|---|
-| **✓ Reloaded** | The daemon accepted the new config and rebuilt the runtime successfully. The form clears its dirty state and re-fetches the new fingerprint. |
+| **✓ Reloaded** | The daemon accepted the written revision or already had it active. The form clears its dirty state and fetches the current fingerprint. |
 | **✕ Rejected** | The config was valid at write time but the daemon's reload failed (e.g. assembly error, removed-display verified-wake failure). A detail message names the cause. *The old config is still running; the patched file is on disk.* |
 | **pending** | The apply handler waited for the reload outcome but it did not arrive within the timeout (10 s). Normal when `reload_debounce` is large — the daemon coalesces the event and will reload shortly. The form re-fetches immediately; the file was already written. |
 | **superseded** | Another writer (a second browser tab, `dormantctl`, or a direct file edit) landed *after* your apply wrote the file. The reload outcome belongs to their write, not yours. |
@@ -223,17 +223,17 @@ If the fingerprint in the apply request does not match the on-disk file (someone
 
 #### Unsaved-changes guard
 
-While the form has dirty edits, a `beforeunload` browser guard prevents accidental navigation away from the page. Switching from the Settings tab to the Raw TOML tab also triggers a confirmation dialog: *"Discard N unsaved changes?"*. The guard is removed once all edits are applied or discarded.
+While the form has dirty edits, a `beforeunload` browser guard warns before leaving the page. Switching between Config tabs keeps the edits and shows no dialog. Going from Config to another dashboard view asks *"Discard N unsaved changes in Config?"*; cancel stays on Config, and OK discards the edits.
 
 #### Backups
 
 Every `POST /api/config/apply` that succeeds (the file is written and fsync'd) creates a backup of the previous config file before the atomic rename. Backups are stored in `<config-dir>/backups/` with names derived from the current UTC time plus a random 4-hex-digit suffix:
 
 ```
-config.toml.2026-07-07T14:22:03Z.a3f1
+config.toml.2026-07-07T14-22-03Z.a3f1
 ```
 
-The directory is created with mode `0o700` (owner-only). A rotation policy keeps at most **5** newest backups (sorted by filename, which encodes an RFC 3339 timestamp); older files are deleted after each new backup.
+On Unix, the server creates the directory with mode `0700`. After each backup it keeps the five newest files by filename. The filename uses a UTC timestamp with hyphens in place of colons.
 
 The config-file watcher uses `RecursiveMode::NonRecursive` on the config directory — writes inside `backups/` do *not* trigger a reload.
 
@@ -283,9 +283,8 @@ The Settings tab includes a **Pair a Samsung TV** card that walks through the ne
 
 Runs the same diagnostic checks as `dormantctl doctor` on demand. The SPA calls `POST /api/doctor`, which invokes the shared `DoctorService` directly (the same service instance the daemon's IPC server uses — no subprocess is spawned). Results include a summary bar (passing / skipped / failing counts) and per-check rows with status chips and detail messages.
 
-The web doctor view does not run the destructive control-path exercise. Use
-`dormantctl doctor exercise <display>` when you need to prove that a real panel
-blanked and woke.
+Use the Doctor view's exercise controls or `dormantctl doctor exercise
+<display>` to check whether a panel actually blanks and wakes.
 
 ### Active wear sampling
 
@@ -299,10 +298,9 @@ for the consent grant, revocation paths, and uniform fallback states.
 ## Audio-aware blanking
 
 The Settings form renders the `[audio]` section, and rule editors accept
-`"audio-playback"` and `"call"` inhibitors. A rule that declares either kind
-spawns a PipeWire poller (`pw-dump` every `[audio].poll_interval`): while a
-matching stream is playing, the rule is inhibited and its displays stay awake
-even when the room reads vacant. Deassertion is immediate when playback stops.
-A rule that declares no audio inhibitor spawns no poller. See
+`"audio-playback"` and `"call"` inhibitors. On Linux, if at least one rule
+declares either kind, the daemon polls PipeWire with
+`pw-dump` every `audio.poll_interval`. A matching stream inhibits blanking
+for the rules that declare that inhibitor. See
 [Configuration → `[audio]`](./configuration.md) for the classification knobs
 (`call_roles`, `playback_roles`, `capture_is_call`, `min_active`).

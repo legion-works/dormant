@@ -63,9 +63,10 @@ Rollback has three forms:
   from the LKG, and the LKG builds successfully. The daemon logs
   `config_rollback_boot` and starts from the LKG. If the LKG also fails, startup
   fails normally with `startup_failed`.
-- **Counted rollback:** the same config fingerprint crashes or wedges at least
-  three times in a 6-minute window. The next boot selects the LKG and records
-  an active rollback.
+- **Counted rollback:** The daemon counts three starts in a 6-minute window,
+  including the current start but not clean exits. If all counted starts have
+  the same config fingerprint and the LKG exists and differs, this boot
+  selects the LKG and records an active rollback.
 - **Sticky continuation:** while the original config remains unchanged, later
   boots in that crash storm keep selecting the LKG and log
   `config_rollback_continued`. After the quiet window, the daemon gives the
@@ -125,8 +126,9 @@ If displays are dark while the daemon is unavailable:
 dormantctl emergency-wake
 ```
 
-The command tries daemon IPC first with a bounded timeout. If IPC fails, it
-loads the config and drives the display controllers directly.
+The command first tries the daemon's Unix socket or Windows named pipe with a
+bounded timeout. If IPC fails, it loads the config and drives the display
+controllers directly.
 
 ## systemd watchdog
 

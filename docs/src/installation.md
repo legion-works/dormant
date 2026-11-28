@@ -16,8 +16,8 @@
 
 ### Render backend
 
-The software render backend (`render_black`, `render_screensaver` ladder stages)
-is off by default. The full build below enables it. For a smaller build, omit
+The daemon's software render backend (`render_black`, `render_screensaver` ladder stages)
+is off by default. The full Linux build below enables it. For a smaller build, omit
 `render` and its `libwayland-dev` / `libmpv-dev` dependencies.
 
 - **Build:** add `--features render` — `cargo build --release --features render`
@@ -105,7 +105,7 @@ The cargo-dist pipeline publishes shell installers and tarballs for every binary
 >
 > They also need PipeWire's client library present at runtime: `sudo apt install libpipewire-0.3-0` on Debian and Ubuntu, or `pipewire` on Fedora and Arch. Without it the daemon exits immediately with `error while loading shared libraries: libpipewire-0.3.so.0`. This is the only extra runtime package — the release binaries are built without the render backend, so they do not link libmpv.
 >
-> On an older distribution, [build from source](#from-source) or install [from the AUR](#arch-linux-aur) — both compile against your own system libraries. Check your glibc with `ldd --version`.
+> On an older distribution, [build from source](#from-source) to compile against your system libraries. The AUR package also uses the prebuilt release binaries. Check your glibc with `ldd --version`.
 
 ```bash
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/legion-works/dormant/releases/latest/download/dormantd-installer.sh | sh
@@ -244,7 +244,9 @@ using the setup script below. Windows has not yet been verified on hardware.
 ### What is absent
 
 - **No tray applet.** `dormant-tray` has Linux and macOS backends only. The Web
-  UI covers the same surface.
+  UI provides status and display controls, but no tray icon or global hotkeys.
+- **No USB doctor probe.** The daemon can read the USB-serial sensor, but
+  `dormantctl doctor usb` only probes ports on Linux and macOS.
 - **No Wayland render stages.** Windows does not support `render_black` or `render_screensaver`. A ladder can use hardware stages with a supported controller.
 - **No `kwin-dpms` or `macos-*` controllers,** and deliberately no
   `SC_MONITORPOWER` equivalent. A DPMS-style blank tears down the output and
@@ -342,9 +344,8 @@ user activity, if that affects you.
 dormant uses the first available config path in this order:
 
 1. `--config` CLI flag
-2. `$DORMANT_CONFIG` environment variable
-3. `$XDG_CONFIG_HOME/dormant/config.toml`, if `XDG_CONFIG_HOME` is set
-4. The platform defaults: `~/.config/dormant/config.toml` on Linux, `~/Library/Application Support/dormant/config.toml` on macOS, or the [Windows paths](#paths) above. Linux and macOS then try `/etc/dormant/config.toml`.
+2. `$XDG_CONFIG_HOME/dormant/config.toml`, if `XDG_CONFIG_HOME` is set
+3. The platform defaults: `~/.config/dormant/config.toml` on Linux, `~/Library/Application Support/dormant/config.toml` on macOS, or the [Windows paths](#paths) above. Linux and macOS then try `/etc/dormant/config.toml`.
 
 Put MQTT credentials, Home Assistant tokens, and Samsung TV tokens in `credentials.toml` next to the config file.
 

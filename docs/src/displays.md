@@ -410,7 +410,7 @@ goes to Active.
 
 ### Build requirement
 
-The render backend is **off by default**. Build with:
+The daemon's render backend is **off by default**. Build it on Linux with:
 
 ```bash
 cargo build --release --features render

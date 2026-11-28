@@ -820,6 +820,41 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apply_replaces_file_and_backs_up_original_bytes() {
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().unwrap();
+        let original = "# old config\nconfig_version = 1\n[daemon]\n";
+        write_config(dir.path(), original);
+        let path = dir.path().join("config.toml");
+        let mut existing_reader = std::fs::File::open(&path).unwrap();
+
+        let state = test_state(dir.path(), minimal_config(), 8080);
+        let req = ApplyRequest {
+            fingerprint: get_fingerprint(&state),
+            patches: vec![Patch::Set {
+                path: vec!["daemon".into(), "web_bind".into()],
+                value: json!("127.0.0.1"),
+            }],
+        };
+        post_apply(State(state), axum::Json(req)).await.unwrap();
+
+        let mut still_open = String::new();
+        existing_reader.read_to_string(&mut still_open).unwrap();
+        assert_eq!(
+            still_open, original,
+            "apply must not overwrite the open file"
+        );
+        assert!(std::fs::read_to_string(path).unwrap().contains("web_bind"));
+
+        let mut backups = std::fs::read_dir(dir.path().join("backups")).unwrap();
+        let backup = backups.next().unwrap().unwrap().path();
+        assert!(backups.next().is_none());
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), original);
+    }
+
     // ── Fingerprint mismatch → 409 ──────────────────────────────────────────
 
     #[tokio::test]

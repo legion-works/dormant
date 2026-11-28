@@ -1992,4 +1992,15 @@ mod tests {
         cancel.cancel();
         run.await.expect("source task").expect("source run");
     }
+
+    #[tokio::test]
+    async fn subscription_count_matches_queued_requests() {
+        let queued = tokio::spawn(async {
+            let mut fake = ScriptedEventLoop::new([]);
+            MqttSource::subscribe_topics(&mut fake, &["presence".into(), "lwt".into()], None).await
+        })
+        .await
+        .expect("counting accepted subscription requests must not overflow");
+        assert_eq!(queued, 2, "both accepted subscription requests must count");
+    }
 }

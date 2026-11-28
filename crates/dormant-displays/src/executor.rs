@@ -2419,6 +2419,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wake_reprobe_retries_only_the_owner_if_both_controllers_are_unavailable() {
+        for single_pass in [false, true] {
+            let other = FakeController::new("other", vec![BlankMode::PowerOff]);
+            other.set_available(false);
+            let owner = FakeController::new("owner", vec![BlankMode::PowerOff]);
+            let (exec, _) = executor_with(vec![other.clone(), owner.clone()], default_retry());
+            exec.blank(BlankMode::PowerOff).await.unwrap();
+            owner.set_available(false);
+            owner.push_wake_result(Err(err("owner")));
+
+            let result = if single_pass {
+                exec.wake_once().await
+            } else {
+                exec.wake().await
+            };
+            result.expect("the unavailable owner must still be able to wake after reprobe");
+            assert_eq!(
+                other.count_op("wake"),
+                0,
+                "reprobe must not wake an unavailable non-owner (single_pass={single_pass})"
+            );
+            assert_eq!(owner.count_op("wake"), 2);
+            assert_eq!(exec.blank_owner_for_test(), None);
+        }
+    }
+
+    #[tokio::test]
     async fn wake_once_reprobe_heal_clears_owner_when_owner_succeeds() {
         // Same scenario through wake_once().
         let a = FakeController::new("A", vec![BlankMode::PowerOff]);

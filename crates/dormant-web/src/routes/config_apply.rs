@@ -1292,6 +1292,18 @@ field = "/val"
         assert_eq!(std::fs::read(path).unwrap(), before);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn sync_dir_reports_missing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = sync_dir(&dir.path().join("missing"));
+        assert!(
+            matches!(&result, Err(WebError::ConfigReadError(message))
+                if message.starts_with("cannot open dir for fsync:")),
+            "directory sync must report that the directory is missing: {result:?}"
+        );
+    }
+
     // ── Backup rotation ─────────────────────────────────────────────────────
 
     #[tokio::test]

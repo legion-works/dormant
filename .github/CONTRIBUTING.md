@@ -3,7 +3,7 @@
 ## Branch model
 
 - **All pull requests target `dev`.** The CI workflow at `.github/workflows/ci.yml` is configured to run on push to `dev` and on pull requests *into* `dev`. PRs against `master` will not trigger CI and will not be merged.
-- `master` is release-only — it advances via a tag push that triggers the cargo-dist release pipeline. Do not commit day-to-day work there directly.
+- `master` is release-only. A version tag push triggers the release pipeline. Do not commit day-to-day work directly to `master`.
 
 ## Development setup
 
@@ -12,7 +12,7 @@
 
    ```bash
    # Debian/Ubuntu
-   sudo apt install libudev-dev pkg-config
+   sudo apt install libudev-dev libwayland-dev libmpv-dev libpipewire-0.3-dev pkg-config
    ```
 
    The `PKG_CONFIG_PATH` may need to be set explicitly if `pkg-config` cannot find `libudev`:
@@ -36,14 +36,14 @@ Install once after cloning:
 lefthook install
 ```
 
-- **pre-commit** — formatting, spelling, staged gitleaks, and the staged test-timing policy.
-- **pre-push** — changed Rust/workspace inputs run Clippy, rustdoc, and nextest plus doctests. Web UI, mdBook, dependency-policy, and MSRV changes run their matching gates. This costs more than the old hook; it is intended to catch CI failures before the push.
+- **pre-commit**: The staged secret scan blocks the commit. Rust formatting, TOML formatting, spelling, test timing, and shell lint only report warnings.
+- **pre-push**: The hook selects gates from the changes in the refs being pushed. Changed Rust and workspace inputs run Clippy, rustdoc, nextest, and doctests. Web UI, mdBook, dependency-policy, and MSRV changes run their matching gates. For one pushed commit, the hook passes its SHA to the gates rather than assuming it is `HEAD`.
 
 CI remains the authoritative gate — these are local mirrors, not replacements.
 
 ## Gate commands
 
-Every local and CI gate enters through `scripts/gates/`; do not copy command bodies into YAML. Run the entry points directly when diagnosing one gate:
+Run the shared entry points in `scripts/gates/` to diagnose individual gates. Do not copy their command bodies into YAML:
 
 ```bash
 bash scripts/gates/fmt.sh
@@ -70,13 +70,14 @@ The CI jobs in `.github/workflows/ci.yml` are:
 - `clippy` — workspace/all-targets/all-features with warnings and Clippy pedantic denied
 - `test` — nextest under the `ci` profile plus doctests
 - `render` — render-feature builds and tests for `dormant-core`, `dormantd`, and `dormant-render`
-- `windows-portability` — `cargo check --workspace` on Windows
+- `windows-portability`: workspace build, nextest, doctests, and Clippy on Windows with `web-ui`
 - `macos-test` — workspace tests plus the vendored DDC transport tests on macOS
-- `macos-msrv` — Rust 1.88 workspace and vendored DDC transport checks on macOS
+- `changed-test-stress-ubuntu` and `changed-test-stress-macos`: repeat selected changed tests five and three times, respectively
+- `macos-msrv`: Rust 1.88 workspace and vendored DDC transport checks on macOS, both with `--all-targets`
 - `deny` — dependency policy and RustSec advisories
 - `msrv` — `cargo check --workspace` on Rust 1.88
 - `mqtt-integration` — live Mosquitto tests, including retained state and availability
-- `docs` and `mdbook` — rustdoc with warnings denied, then `mdbook build docs`
+- `docs` and `mdbook`: separate jobs for rustdoc with warnings denied and `mdbook build docs`
 - `taplo`, `gitleaks`, and `typos`
 - `policy` — CI script checks; the shell lint, raw-sleep, changelog-fragment and gate-parity steps report warnings only
 
@@ -160,7 +161,7 @@ Use `crates/dormant-sensors/src/mqtt.rs` as the reference implementation. Steps:
 1. **Config variant** — add a new variant to `SensorConfig` in `dormant-core/src/config/schema.rs` with the `type` tag string (e.g., `#[serde(rename = "my-sensor")]`). Inline the common fields (`kind`, `hold_time`, `stale_timeout`).
 2. **Module** — create `dormant-sensors/src/my_sensor.rs`. Implement the `SensorSource` trait from `dormant-core/src/traits.rs`.
 3. **Registry entry** — add a match arm to the `build` function in `dormant-sensors/src/registry.rs` that constructs your source from its config.
-4. **Known-key tree** — add your config keys to the known-key tree in `dormant-core/src/config/mod.rs` so unknown-key detection doesn't reject them.
+4. **Known-key tree**: Add your config keys to `KNOWN_KEYS` in `crates/dormant-core/src/config/validate.rs`.
 5. **Validation** — add validation rules in `dormant-core/src/config/validate.rs` (required fields, invalid combinations).
 6. **Tests + fixtures** — add a `#[cfg(test)] mod tests` block and a fixture config under `dormant-core/tests/fixtures/config/` that exercises your sensor variant.
 
@@ -171,7 +172,7 @@ Use `crates/dormant-displays/src/command.rs` as the reference implementation. St
 1. **Module** — create `dormant-displays/src/my_controller.rs`. Implement the `DisplayController` trait (`name()`, `supported_modes()`, `probe()`, `is_available()`, `blank()`, `wake()`).
 2. **Registry entry** — add a match arm to `build_controllers` in `dormant-displays/src/registry.rs`.
 3. **Config fields** — add any new fields needed in `DisplayConfig` (schema.rs), with serde defaults.
-4. **Rules for `supported_modes()`** — return only modes you have verified work. Do not claim support for a mode that you have not tested on real hardware. A controller that falsely claims `power_off` support can leave a screen on — the worst failure mode.
+4. **Rules for `supported_modes()`**: Return only modes you have tested on real hardware. A false claim of `power_off` support can prevent the fallback chain from trying another controller.
 5. **Fail-safe wake contract** — `wake()` must be idempotent (safe to call on an already-awake display). Wakes retry internally or escalate through the executor's chain; exhausted retries must surface through the existing failure state.
 6. **Tests** — mock the controller's I/O surface (process spawn, network, DBus) and test blank/wake round-trips, mode-support filtering, and reachability timeouts.
 

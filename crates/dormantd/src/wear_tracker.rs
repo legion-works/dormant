@@ -2483,6 +2483,30 @@ mod tests {
     }
 
     #[test]
+    fn sampled_luma_fallback_warns_on_the_first_failed_sample() {
+        let display = DisplayId("mon".into());
+        let mut latches = HashMap::new();
+        let mut actions = Vec::new();
+        let mut ledger = fresh_ledger(&display, 0);
+
+        let log = capture_tracing(|| {
+            sampled_uniform_fallback(
+                &mut latches,
+                &display,
+                Duration::from_secs(60),
+                0.5,
+                &mut actions,
+                &mut ledger,
+            );
+        });
+
+        assert!(
+            log.contains("wear_sampled_luma_fallback"),
+            "the first failed sample in an episode must warn immediately: {log}"
+        );
+    }
+
+    #[test]
     fn sampled_zero_dimension_ledger_degrades_without_double_attribution() {
         let dir = tempfile::tempdir().expect("temporary ledger directory");
         let display = DisplayId("mon".into());

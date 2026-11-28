@@ -4880,6 +4880,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn canonical_ledger_warns_only_if_a_distinct_legacy_file_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = ledger_identity_key("mon");
+        let canonical = dir.path().join(format!("wear-{key}.json"));
+        let legacy = dir.path().join("wear-mon.json");
+        std::fs::write(canonical, "canonical").unwrap();
+
+        for (legacy_key, warns) in [("mon", false), ("mon", true), (key.as_str(), false)] {
+            let log = capture_tracing(|| {
+                let result = read_ledger_contents(dir.path(), &key, legacy_key, "mon");
+                assert!(matches!(result, Ok(ledger) if ledger.contents == "canonical"));
+            });
+            assert_eq!(
+                log.contains("wear_ledger_legacy_ignored"),
+                warns,
+                "warn only when a distinct legacy file is ignored"
+            );
+            std::fs::write(&legacy, "legacy").unwrap();
+        }
+    }
+
     /// Issue #94: two `persist_ledger` calls for the SAME key must never
     /// derive the same tmp filename — the old fixed `wear-<key>.json.tmp`
     /// let a shutdown persist race a periodic Persist for the same display

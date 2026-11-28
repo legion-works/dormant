@@ -1665,6 +1665,43 @@ mod tests {
         ]));
     }
 
+    #[tokio::test]
+    async fn request_capacity_is_preserved_on_reconnect() {
+        use futures_util::FutureExt;
+
+        let topic_count = 20;
+        let mut eventloop =
+            MqttSource::connect("tcp://localhost:1883", "capacity-test", topic_count, None)
+                .expect("valid broker configuration");
+        for phase in ["initial", "reconnect"] {
+            if phase == "reconnect" {
+                eventloop.reconnect().await.expect("rebuild client queue");
+            }
+            for _ in 0..(topic_count + CAP_HEADROOM - 1) {
+                assert!(
+                    matches!(
+                        eventloop
+                            .subscribe("test/sensor", QoS::AtLeastOnce)
+                            .now_or_never(),
+                        Some(Ok(()))
+                    ),
+                    "the {phase} queue must accept subscriptions up to its capacity"
+                );
+            }
+            assert!(matches!(
+                eventloop.disconnect().now_or_never(),
+                Some(Ok(()))
+            ));
+            assert!(
+                eventloop
+                    .subscribe("test/sensor", QoS::AtLeastOnce)
+                    .now_or_never()
+                    .is_none(),
+                "the {phase} queue must stop at topic count plus headroom after disconnect is queued"
+            );
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn local_network_hint_logs_once_until_connack() {
         let writer = CaptureWriter::default();

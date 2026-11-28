@@ -2764,6 +2764,41 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn input_source_verification_waits_through_the_resync_window() {
+        let ident = "i2c-dev:56 DEL DELL U2723QE";
+        let fake = Arc::new(single_display_vcp());
+        fake.expect_get(ident, VCP_POWER, Err("no".into()));
+        let locks = PanelLocks::new();
+        let mut ctrl = DdcciController::with_ops(
+            None,
+            80,
+            BlankMode::BrightnessZero,
+            Arc::clone(&fake) as Arc<dyn VcpOps>,
+            &locks,
+        );
+        ctrl.probe().await.unwrap();
+        fake.expect_set(ident, VCP_INPUT_SOURCE, 0x10, Ok(()));
+        for _ in 0..4 {
+            fake.expect_get(ident, VCP_INPUT_SOURCE, Err("bus timeout".into()));
+        }
+        fake.expect_get(ident, VCP_INPUT_SOURCE, Ok(0x10));
+
+        let start = tokio::time::Instant::now();
+        ctrl.write_input_source(InputSourceTarget {
+            write_code: 0x10,
+            expected_readback: InputSourceReadback::Exact(0x10),
+        })
+        .await
+        .expect("the fifth verification read must succeed");
+
+        let elapsed = start.elapsed();
+        assert!(
+            (Duration::from_millis(3500)..=Duration::from_millis(3510)).contains(&elapsed),
+            "verification must wait through the 3.5 s resync window, got {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn write_input_source_errors_when_readback_fails() {
         let ident = "i2c-dev:56 DEL DELL U2723QE";
         let fake = Arc::new({

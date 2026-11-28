@@ -1289,6 +1289,32 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn d6_probe_waits_only_between_failed_reads() {
+        let ident = "i2c-dev:56 DEL DELL U2723QE";
+        let fake = Arc::new(single_display_vcp());
+        for _ in 0..3 {
+            fake.expect_get(ident, VCP_POWER, Err("unsupported".into()));
+        }
+        let mut ctrl = DdcciController::with_ops(
+            None,
+            80,
+            BlankMode::PowerOff,
+            Arc::clone(&fake) as Arc<dyn VcpOps>,
+            &PanelLocks::new(),
+        );
+
+        let start = tokio::time::Instant::now();
+        ctrl.probe().await.unwrap();
+
+        let elapsed = start.elapsed();
+        assert!(
+            (Duration::from_millis(100)..=Duration::from_millis(105)).contains(&elapsed),
+            "D6 probe must wait twice, not after the last failure; got {elapsed:?}"
+        );
+        assert!(!ctrl.supported_modes().contains(&BlankMode::PowerOff));
+    }
+
     /// `read_state_at` skips the VCP 0xD6 read when `probe()` recorded
     /// `d6_supported = false`. A non-D6 panel returns an unsupported-code
     /// error on every D6 read; without the skip, each 2s coordination tick

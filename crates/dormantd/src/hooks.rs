@@ -2732,7 +2732,9 @@ mod tests {
         assert_eq!(wait_error, Some(libc::ECHILD));
 
         timeout(Duration::from_secs(1), async {
+            let mut poll = tokio::time::interval(Duration::from_millis(20));
             loop {
+                poll.tick().await;
                 let status = std::process::Command::new("/bin/ps")
                     .args(["-o", "stat=", "-p", descendant])
                     .output()
@@ -2742,7 +2744,6 @@ mod tests {
                 if state.trim().is_empty() || state.trim_start().starts_with('Z') {
                     break;
                 }
-                sleep(Duration::from_millis(20)).await;
             }
         })
         .await

@@ -15,6 +15,9 @@ Assistant, or USB for a direct-attached HLK-LD2410 radar.
 type = "mqtt"
 broker_url = "tcp://localhost:1883"
 topic = "ld2410c-desk/binary_sensor/desk_presence_desk_seated/state"
+payload_on = "ON"
+payload_off = "OFF"
+availability_topic = "ld2410c-desk/status"
 ```
 
 ```bash
@@ -40,9 +43,9 @@ The HLK-LD2410C mmWave radar is a plain serial device. Connect it through either
 
 Ready-to-flash ESPHome configs for the MQTT topology live in [`examples/esphome/`](https://github.com/legion-works/dormant/tree/dev/examples/esphome): start with `02-standard-desk.yaml` for near/far distance zones, per-gate sensitivity thresholds (g0–g8 move/still), an energy-gated `desk_seated` template that bypasses the LD2410C's presence-flag quirks, and a tunable still-energy floor. The USB topology needs only a `type = "usb-ld2410"` sensor block (see below) and a ~$2 adapter.
 
-Both are **fail-safe symmetric**: broker loss (MQTT, via the retained LWT) and USB unplug both mark the sensor `unavailable`, which the default zone policy treats as *present* — dormant never blanks a room it can't see, whichever transport drops.
+Broker disconnect, a device's MQTT offline message, and USB unplug mark the affected sensor `unavailable`. The default zone policy counts it as present when combining sensor states.
 
-> **The LD2410C has its own Bluetooth radio, and it ships on.** The module advertises as `HLK-LD2410_<mac>` independently of the ESP board, and Home Assistant's `ld2410_ble` integration auto-discovers it and connects — recording motion straight off the chip with nothing consuming it (35k recorder rows a week on one desk). Every example tier exposes the `ld2410` `bluetooth` switch with `restore_mode: RESTORE_DEFAULT_OFF`; if a config predates it, add the switch and turn it off once — the state persists in the module's NVM across power loss. Re-enable only for the vendor's HLKRadarTool phone app, and turn it back off afterwards.
+> **The LD2410C has its own Bluetooth radio, and it ships on.** The module advertises as `HLK-LD2410_<mac>` independently of the ESP board, and Home Assistant's `ld2410_ble` integration auto-discovers it and connects — recording motion straight off the chip with nothing consuming it (35k recorder rows a week on one desk). The three MQTT examples expose the `ld2410` `bluetooth` switch with `restore_mode: RESTORE_DEFAULT_OFF`; if a config predates it, add the switch and turn it off once — the state persists in the module's NVM across power loss. Re-enable only for the vendor's HLKRadarTool phone app, and turn it back off afterwards.
 
 > **2D zones need different silicon.** The LD2410C reports one target along a single axis (distance), so it does 1D near/far zones only. True X/Y polygon zones (as on the Everything Presence Pro) need a multi-target radar like the LD2450, which wires to the same ESP32 identically — swap the module, keep the board and config shape.
 
@@ -85,6 +88,9 @@ mosquitto_sub -h <broker> -v -t 'ld2410c-desk/binary_sensor/#' -W 5
 
 # 2. point the sensor at it (topic slug follows the entity name)
 #    topic = "ld2410c-desk/binary_sensor/desk_presence_desk_seated/state"
+#    payload_on = "ON"
+#    payload_off = "OFF"
+#    availability_topic = "ld2410c-desk/status"
 
 # 3. hot-reload — no daemon restart needed
 dormantctl reload && dormantctl status
@@ -101,7 +107,7 @@ dormant connects as an MQTT client (using `rumqttc`, pure Rust, no system depend
 
 ### Broker compatibility
 
-Any MQTT 3.1.1 broker works: Mosquitto, EMQX, HiveMQ, Zigbee2MQTT built-in broker, Home Assistant MQTT add-on.
+Use an MQTT 3.1.1 broker such as Mosquitto, EMQX, or HiveMQ. Zigbee2MQTT connects to a broker. The Home Assistant Mosquitto add-on provides a broker.
 
 ### Payload format
 
@@ -219,7 +225,7 @@ Connects to the HA WebSocket API and subscribes to entity state changes. Require
 
 ### Entity types
 
-Any binary sensor entity works: door sensors, motion sensors, mmWave presence sensors. The entity must report a state convertible to occupied/vacant. dormant interprets `"on"`/`true` as occupied and `"off"`/`false` as vacant.
+Any binary sensor entity works: door sensors, motion sensors, mmWave presence sensors. dormant interprets the strings `"on"` as occupied, `"off"` as vacant, and `"unavailable"` or `"unknown"` as unavailable.
 
 ### Doctor check
 
@@ -254,7 +260,7 @@ sudo usermod -a -G dialout $USER
 dormantctl doctor usb /dev/ttyUSB0
 ```
 
-Verifies: serial port accessibility, baud rate negotiation, frame parsing, last reported state (moving/stationary targets, distance). If the port is not found (`E_SENSOR_IO`), check the device path (`ls /dev/ttyUSB*`) and group membership.
+On Linux and macOS, the probe opens the port at the selected baud rate and reports the decoded frame count and last presence state. If the port does not open, check the device path and permissions.
 
 ### Tuning
 

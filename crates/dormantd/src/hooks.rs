@@ -2329,6 +2329,44 @@ mod tests {
         assert_eq!(runner.command_argvs(), [["first"], ["next"]]);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn expired_slot_counts_unstarted_hooks_as_failures() {
+        let runner = Arc::new(ScriptedHookRunner::new());
+        let actions = [
+            make_command_action(
+                vec!["after".into()],
+                Duration::from_millis(100),
+                Some(false),
+                true,
+            ),
+            make_command_action(
+                vec!["before".into()],
+                Duration::from_millis(100),
+                Some(true),
+                false,
+            ),
+        ];
+        let outcome = run_slot(
+            HookSlot {
+                context: ctx_for(Phase::Before, Direction::Acquire),
+                actions: &actions,
+                deadline: tokio::time::Instant::now(),
+            },
+            runner.clone(),
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            HookOutcome::Completed {
+                started: 0,
+                failed: 2,
+                spawned: 0
+            },
+            "each hook discarded at the slot deadline must count as failed"
+        );
+        assert!(runner.command_argvs().is_empty());
+    }
+
     #[tokio::test]
     async fn run_slot_empty_actions_returns_completed_zero() {
         let actions: Vec<HookAction> = vec![];

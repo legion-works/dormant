@@ -839,7 +839,8 @@ mod tests {
                 value: json!("127.0.0.1"),
             }],
         };
-        post_apply(State(state), axum::Json(req)).await.unwrap();
+        let response = post_apply(State(state), axum::Json(req)).await.unwrap();
+        assert!(response.applied);
 
         let mut still_open = String::new();
         existing_reader.read_to_string(&mut still_open).unwrap();

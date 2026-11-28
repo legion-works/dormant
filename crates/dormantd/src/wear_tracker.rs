@@ -2285,6 +2285,48 @@ mod tests {
     }
 
     #[test]
+    fn sampled_wear_requires_both_enabled_sampling_and_a_selected_display() {
+        let display = DisplayId("mon".into());
+        let snapshot = snapshot_with(&display, "active", None);
+        let grids = HashMap::from([(
+            display.clone(),
+            SampledGrid {
+                grid: LumaGrid::new(vec![0.0; 9 * 16]).unwrap(),
+                captured_at: Tick::now(),
+                phase_at_capture: dormant_core::state_machine::Phase::Active,
+            },
+        )]);
+        for (enabled, selected) in [(false, "mon"), (true, "other")] {
+            let mut state = TrackerState::default();
+            state
+                .ledgers
+                .insert(display.clone(), fresh_ledger(&display, 0));
+            let mut cfg = WearConfig {
+                fallback_brightness: 0.5,
+                ..WearConfig::default()
+            };
+            cfg.active_sampling.enabled = enabled;
+            cfg.active_sampling.sampled_display = Some(selected.into());
+
+            let _ = tick_with_grids(
+                &mut state,
+                &snapshot,
+                &HashMap::new(),
+                &cfg,
+                3600,
+                Duration::from_secs(60),
+                &grids,
+                &HashMap::new(),
+                &HashMap::new(),
+            );
+            assert!(
+                (state.ledgers[&display].total_on_hours - 0.5 / 60.0).abs() < 1e-12,
+                "a grid must not suppress uniform wear unless sampling is enabled for this display"
+            );
+        }
+    }
+
+    #[test]
     fn sampled_grid_resamples_before_spatial_attribution_for_non_default_ledger() {
         let display = DisplayId("mon".into());
         let source_cells = (0..LUMA_GRID_ROWS)

@@ -1514,6 +1514,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn blank_failure_reports_attempts_before_and_after_reprobe() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        struct Count(Arc<AtomicU64>);
+
+        impl Visit for Count {
+            fn record_u64(&mut self, field: &Field, value: u64) {
+                if field.name() == "eligible" {
+                    self.0.store(value, Ordering::Relaxed);
+                }
+            }
+
+            fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
+        }
+
+        impl Subscriber for Count {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                metadata.fields().field("eligible").is_some()
+            }
+
+            fn event(&self, event: &Event<'_>) {
+                event.record(&mut Self(Arc::clone(&self.0)));
+            }
+
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let controller = FakeController::new("ddcci", vec![BlankMode::PowerOff]);
+        controller.push_blank_result(Err(err("ddcci")));
+        controller.push_blank_result(Err(err("ddcci")));
+        let (exec, _) = executor_with(vec![controller], default_retry());
+        let count = Arc::new(AtomicU64::new(0));
+        let _subscriber = tracing::subscriber::set_default(Count(Arc::clone(&count)));
+
+        exec.blank(BlankMode::PowerOff).await.unwrap_err();
+
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            2,
+            "the failure event must count both the initial and recovery attempts"
+        );
+    }
+
+    #[tokio::test]
     async fn blank_skips_unavailable_and_mode_mismatch() {
         let a = FakeController::new("A", vec![BlankMode::PowerOff]);
         let b = FakeController::new("B", vec![BlankMode::PowerOff]);

@@ -4169,6 +4169,27 @@ mod async_tests {
         responder.abort();
     }
 
+    #[tokio::test]
+    async fn snapshot_request_reports_cancellation_with_reply_pending() {
+        let (ctl_tx, mut ctl_rx) = mpsc::channel(1);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let request_cancel = cancel.clone();
+        let request = tokio::spawn(async move { request_snapshot(&ctl_tx, &request_cancel).await });
+        let Some(ControlMsg::Snapshot(_reply)) = ctl_rx.recv().await else {
+            panic!("publisher must request a snapshot before cancellation");
+        };
+        cancel.cancel();
+
+        let result = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .expect("cancellation must end a pending snapshot request")
+            .unwrap();
+        assert!(
+            matches!(result, SnapshotResult::Cancelled),
+            "cancellation must not be reported as snapshot unavailability"
+        );
+    }
+
     // ── RED: broadcast lag requests a fresh snapshot ───────────
 
     #[tokio::test]

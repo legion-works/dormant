@@ -984,6 +984,15 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Arc;
 
+    #[test]
+    fn wake_order_discards_an_owner_at_the_chain_length() {
+        assert_eq!(
+            DisplayExecutor::owner_first_order(Some(1), 1),
+            vec![0],
+            "a stale owner must not be used as a controller index"
+        );
+    }
+
     // ── FakeController ─────────────────────────────────────────────────────
 
     /// Scripted [`DisplayController`] for executor tests — shared via

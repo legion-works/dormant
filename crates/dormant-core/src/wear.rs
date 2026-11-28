@@ -1013,6 +1013,23 @@ mod tests {
     }
 
     #[test]
+    fn hamilton_gives_extra_nanoseconds_to_the_largest_remainders_in_row_order() {
+        let mut nanos = [10; 4];
+        let distribution = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            hamilton_distribute(&mut nanos, &[3, 2, 2, 1], 42, 40, 4);
+        }));
+        assert!(
+            distribution.is_ok(),
+            "distribution must accept two extra nanoseconds across four cells"
+        );
+        assert_eq!(
+            nanos,
+            [11, 11, 10, 10],
+            "the largest remainder wins first, then the first cell tied at the cutoff"
+        );
+    }
+
+    #[test]
     fn resize_grid_maps_spatial_density_not_flat_redistribution() {
         // P16 — pins the semantics, not just conservation
         // 1×2 grid with UNEVEN wear: left cell 4.0h, right cell 0.0h.

@@ -2389,6 +2389,23 @@ mod tests {
     // ── Collision rule: first-wins ─────────────────────────────────────
 
     #[test]
+    fn snapshot_drops_display_that_loses_to_a_zone() {
+        let mut cfg = enabled_cfg();
+        let display = cfg.displays.shift_remove("main").unwrap();
+        cfg.displays.insert("Office".into(), display);
+        let mut snapshot = snapshot_one_of_each();
+        snapshot.displays[0].0 = "Office".into();
+
+        let records = snapshot_records(&cfg, &snapshot, "office-pc");
+        assert!(
+            !records
+                .iter()
+                .any(|record| record.topic == "dormant/office-pc/display/office/phase"),
+            "display that loses a slug collision must not publish a retained phase"
+        );
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn collision_winner_publishes_only_the_config_order_first_payload() {
         // Cross-kind collision: a sensor and a zone with raw ids that

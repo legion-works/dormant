@@ -4411,6 +4411,29 @@ mod tests {
 
     #[cfg(feature = "render")]
     #[test]
+    fn exposure_at_the_tick_end_does_not_add_a_zero_duration_slice() {
+        let display = DisplayId("mon".into());
+        let start = Instant::now();
+        let span = Duration::from_secs(5);
+        let end = start + span;
+        let reports = [start, end, end].map(|observed_at| ScreensaverItemReport {
+            display_id: display.clone(),
+            uri: None,
+            luma: None,
+            observed_at,
+        });
+
+        let slices = split_exposure_slices(&reports, start, end).unwrap();
+
+        assert_eq!(
+            slices.iter().map(|slice| slice.span).collect::<Vec<_>>(),
+            [span],
+            "reports at the tick end must not add a zero-duration exposure"
+        );
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
     fn staged_screensaver_overflow_without_window_start_degrades_to_uniform_factor() {
         let display = DisplayId("mon".into());
         let mut state = TrackerState::default();

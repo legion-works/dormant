@@ -1700,6 +1700,26 @@ playback_roles = ["Movie"]
         );
     }
 
+    #[test]
+    fn set_checks_entity_ids_without_treating_them_as_array_indices() {
+        let cur = doc("[sensors.123]\ntype = 'mqtt'\ntopic = 'presence'\n");
+        let missing = check_patches(&[set(&["sensors", "missing"], json!({}))], &cur, &[]);
+        assert!(
+            matches!(&missing, Err(PatchError::EntityUnknown(message)) if message.contains("missing")),
+            "a patch must reject a missing entity even at its own path: {missing:?}"
+        );
+        let numeric = check_patches(
+            &[set(&["sensors", "123", "topic"], json!("new/topic"))],
+            &cur,
+            &[],
+        );
+        assert_eq!(
+            numeric,
+            Ok(()),
+            "an existing numeric entity ID is not an array index"
+        );
+    }
+
     // ==================================================================
     // 5. Redacted prefix tests
     // ==================================================================

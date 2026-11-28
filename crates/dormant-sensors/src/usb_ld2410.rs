@@ -581,6 +581,19 @@ mod tests {
     }
 
     #[test]
+    fn footer_is_not_a_target_state_in_a_short_frame() {
+        let bytes = [
+            0xF4, 0xF3, 0xF2, 0xF1, 2, 0, 0x02, 0xAA, 0xF8, 0xF7, 0xF6, 0xF5, 0xF4, 0xF3, 0xF2,
+            0xF1, 3, 0, 0x02, 0xAA, 0x00, 0xF8, 0xF7, 0xF6, 0xF5,
+        ];
+        assert_eq!(
+            FrameParser::new().push(&bytes),
+            [Ld2410Frame { target_state: 0x00 }],
+            "only the frame with all three payload bytes may emit presence"
+        );
+    }
+
+    #[test]
     fn corrupt_large_length_does_not_block_following_valid_frame() {
         let mut corrupt = vec![0xF4, 0xF3, 0xF2, 0xF1];
         corrupt.extend_from_slice(&u16::try_from(MAX_BUF_SIZE).unwrap().to_le_bytes());

@@ -2503,6 +2503,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn input_source_reads_distinguish_a_value_from_a_transport_error() {
+        let ident = "i2c-dev:56 DEL DELL U2723QE";
+        let fake = Arc::new(single_display_vcp());
+        fake.expect_get(ident, VCP_POWER, Err("no".into()));
+        let mut ctrl = DdcciController::with_ops(
+            None,
+            80,
+            BlankMode::PowerOff,
+            Arc::clone(&fake) as Arc<dyn VcpOps>,
+            &PanelLocks::new(),
+        );
+        ctrl.probe().await.unwrap();
+
+        fake.expect_get_raw(ident, VCP_INPUT_SOURCE, Ok([0xff, 0xff, 0, 0x11]));
+        assert_eq!(
+            ctrl.read_input_source().await,
+            Ok(Some(0x11)),
+            "the command read must return the decoded input from the panel"
+        );
+
+        fake.expect_get_raw(ident, VCP_INPUT_SOURCE, Err("bus timeout".into()));
+        assert_eq!(
+            ctrl.read_input_source_sampled().await,
+            Err("bus timeout".into()),
+            "a transport error must not be reported as a skipped sample"
+        );
+    }
+
+    #[tokio::test]
     async fn ensure_powered_on_writes_d6_on_only_when_in_standby() {
         let ident = "i2c-dev:56 DEL DELL U2723QE";
         let fake = Arc::new(single_display_vcp());

@@ -1870,6 +1870,27 @@ mod tests {
         )
     }
 
+    #[test]
+    fn shared_handle_publishes_wear_under_the_resolved_panel_key() {
+        let display = DisplayId("mon".into());
+        let mut state = TrackerState::default();
+        state.storage_key.insert(display.clone(), "id-41".into());
+        let mut ledger = fresh_ledger(&display, 0);
+        ledger.identity.key = "id-41".into();
+        ledger.attribute_uniform(Duration::from_secs(3600), 0.5);
+        state.ledgers.insert(display, ledger);
+        let handle = WearHandle::default();
+
+        sync_handle(&state, &handle);
+
+        let snapshot = handle.read().unwrap();
+        assert_eq!(
+            snapshot.get("id-41").map(|ledger| ledger.total_on_hours),
+            Some(0.5),
+            "IPC wear must be current and keyed by panel identity"
+        );
+    }
+
     #[cfg(feature = "render")]
     #[test]
     fn sync_heat_snapshots_publishes_configured_ledgers_only() {

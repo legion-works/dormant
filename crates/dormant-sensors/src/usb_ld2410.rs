@@ -605,6 +605,21 @@ mod tests {
     }
 
     #[test]
+    fn accepts_a_frame_that_fills_the_buffer_exactly() {
+        let mut frame = vec![0xF4, 0xF3, 0xF2, 0xF1];
+        let payload_len = u16::try_from(MAX_BUF_SIZE - 10).unwrap();
+        frame.extend_from_slice(&payload_len.to_le_bytes());
+        frame.extend_from_slice(&[0x02, 0xAA, 0x03]);
+        frame.resize(MAX_BUF_SIZE - 4, 0);
+        frame.extend_from_slice(&[0xF8, 0xF7, 0xF6, 0xF5]);
+        assert_eq!(
+            FrameParser::new().push(&frame),
+            [Ld2410Frame { target_state: 0x03 }],
+            "a frame exactly at the buffer cap must fit"
+        );
+    }
+
+    #[test]
     fn short_frame_no_panic() {
         // Fuzz-ish: data_len 0..=2 with no tail and no following frame.
         // Parser must not panic and must return no frames.

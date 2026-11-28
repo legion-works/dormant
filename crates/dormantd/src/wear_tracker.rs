@@ -3707,6 +3707,35 @@ mod tests {
     }
 
     #[test]
+    fn adoption_warns_for_unreadable_sources_but_not_missing_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = ledger_identity_key("panel");
+        let mut result = LoadResult {
+            ledger: adoption_fixture(&key, 4.0, 1),
+            needs_seed: false,
+            persist_readonly: false,
+        };
+        let sources = ["mon".into()];
+        let missing =
+            capture_tracing(|| adopt_panel_ledgers(dir.path(), &key, &sources, &mut result));
+        assert!(
+            !missing.contains("wear_ledger_adoption_failed"),
+            "a missing source is not an adoption failure"
+        );
+
+        let source = dir
+            .path()
+            .join(format!("wear-{}.json", ledger_identity_key("mon")));
+        std::fs::create_dir(source).unwrap();
+        let unreadable =
+            capture_tracing(|| adopt_panel_ledgers(dir.path(), &key, &sources, &mut result));
+        assert!(
+            unreadable.contains("wear_ledger_adoption_failed"),
+            "an unreadable source must report an adoption failure"
+        );
+    }
+
+    #[test]
     fn adoption_accepts_new_config_history_after_a_later_unresolved_start() {
         let dir = tempfile::tempdir().unwrap();
         let key = ledger_identity_key("AOC:AG326UZD:serial");

@@ -1943,6 +1943,24 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn cache_kernel_io_error_invalidates_without_ddc_prefix() {
+        let cache: HandleCache<TestHandle> = HandleCache::new(test_resolve, CACHE_REVALIDATE_AFTER);
+        let ident = "i2c-dev:1 TST TEST";
+        let result = vcp_transaction(&cache, ident, |_| {
+            Err::<(), String>("get_vcp(0xD6) failed: MacOS kernel I/O error: no device".into())
+        });
+        assert!(result.is_err());
+
+        vcp_transaction(&cache, ident, |_| Ok::<(), String>(())).unwrap();
+        assert_eq!(
+            cache.resolve_count(),
+            2,
+            "a kernel I/O error must invalidate the VCP handle without a DDC/CI prefix"
+        );
+    }
+
     /// A protocol error (unsupported VCP code, checksum mismatch) does NOT
     /// invalidate — the handle is healthy, only the feature is absent. The
     /// next op hits the cache.

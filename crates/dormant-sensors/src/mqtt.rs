@@ -1638,6 +1638,18 @@ mod tests {
         assert!(ids.contains("b"));
     }
 
+    #[tokio::test]
+    async fn source_rejects_an_invalid_broker_url() {
+        let source = MqttSource::new("tcp://localhost:not-a-port".into(), Vec::new(), None);
+        let (tx, _rx) = mpsc::channel(1);
+        let (ctl_tx, _ctl_rx) = mpsc::channel(1);
+        let error = Box::new(source)
+            .run(tx, ctl_tx, CancellationToken::new())
+            .await
+            .expect_err("invalid MQTT broker URL must fail before entering the run loop");
+        assert!(error.to_string().contains("invalid mqtt broker_url"));
+    }
+
     // ── Credential wiring ──────────────────────────────────────────────────
 
     #[test]

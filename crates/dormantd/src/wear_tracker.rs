@@ -3340,6 +3340,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tracker_records_unix_time_for_ledger_timestamps() {
+        fn system_epoch_seconds() -> u64 {
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_secs()
+        }
+
+        let before = system_epoch_seconds();
+        let actual = now_epoch_s();
+        let after = system_epoch_seconds();
+        assert!(
+            (before.min(after)..=before.max(after)).contains(&actual),
+            "ledger timestamps must use the current Unix time, got {actual}"
+        );
+    }
+
     /// The tracker persists through the injected state directory.
     #[tokio::test]
     async fn tracker_persists_to_injected_dir() {

@@ -3617,6 +3617,26 @@ mod async_tests {
         assert_eq!(rx.try_recv().unwrap().topic, "fresh");
     }
 
+    #[test]
+    fn reconnect_drain_counts_records_even_with_empty_payload() {
+        let (tx, mut rx) = mpsc::channel(2);
+        for payload in ["old", ""] {
+            tx.blocking_send(PublishRecord {
+                topic: "stale".into(),
+                payload: payload.into(),
+                qos: 1,
+                retain: true,
+            })
+            .unwrap();
+        }
+
+        assert_eq!(
+            super::mqtt_transport::drain_stale_records(&mut rx),
+            Some(2),
+            "reconnect must count both records and stop at the empty queue"
+        );
+    }
+
     // ── RED: reconnect republishes discovery + snapshot ──────────
 
     #[tokio::test]

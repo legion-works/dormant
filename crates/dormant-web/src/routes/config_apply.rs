@@ -1147,6 +1147,27 @@ field = "/val"
         assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
+    #[tokio::test]
+    async fn patch_cap_accepts_exactly_256_patches() {
+        let dir = tempfile::tempdir().unwrap();
+        write_config(dir.path(), "config_version = 1\n[daemon]\n");
+        let state = test_state(dir.path(), minimal_config(), 8080);
+        let req = ApplyRequest {
+            fingerprint: get_fingerprint(&state),
+            patches: vec![
+                Patch::Set {
+                    path: vec!["daemon".into(), "web_bind".into()],
+                    value: json!("127.0.0.1")
+                };
+                256
+            ],
+        };
+        let response = post_apply(State(state), axum::Json(req))
+            .await
+            .expect("the patch cap must allow exactly 256 patches");
+        assert!(response.applied);
+    }
+
     // ── Missing Content-Type → 415 (existing guard) ─────────────────────────
 
     #[tokio::test]

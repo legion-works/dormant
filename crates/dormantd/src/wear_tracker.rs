@@ -4863,6 +4863,40 @@ mod tests {
     // ── Step 5: persistence (tempdir) ────────────────────────────────────────
 
     #[test]
+    fn tick_resizes_when_either_grid_dimension_changes_alone() {
+        let display = DisplayId("mon".into());
+        let snapshot = snapshot_with(&display, "active", None);
+        for (rows, cols) in [(5, 16), (9, 8)] {
+            let mut state = TrackerState::default();
+            state
+                .ledgers
+                .insert(display.clone(), fresh_ledger(&display, 0));
+            let cfg = WearConfig {
+                grid_rows: rows,
+                grid_cols: cols,
+                ..WearConfig::default()
+            };
+            let _ = tick(
+                &mut state,
+                &snapshot,
+                &HashMap::new(),
+                &cfg,
+                60,
+                Duration::from_secs(60),
+                None,
+                None,
+                &HashMap::new(),
+            );
+            let ledger = &state.ledgers[&display];
+            assert_eq!(
+                (ledger.grid_rows, ledger.grid_cols),
+                (rows, cols),
+                "wear must use the configured grid even if only one dimension changed"
+            );
+        }
+    }
+
+    #[test]
     fn persist_then_load_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let identity = WearIdentity {

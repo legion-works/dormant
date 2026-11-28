@@ -1188,6 +1188,17 @@ mod tests {
     }
 
     #[test]
+    fn advisory_starts_only_after_the_threshold() {
+        let baseline = 1_000;
+        let threshold = Duration::from_secs(3_600);
+        assert!(
+            !advisory_active(None, baseline, threshold, baseline + 3_600),
+            "advisory must not start at the exact threshold"
+        );
+        assert!(advisory_active(None, baseline, threshold, baseline + 3_601));
+    }
+
+    #[test]
     fn advisory_active_uses_observed_dwell_when_more_recent_than_baseline() {
         let now = 1_000_000;
         let old_baseline = now - 10 * 3600;

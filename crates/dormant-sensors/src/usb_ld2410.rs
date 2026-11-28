@@ -444,6 +444,23 @@ mod tests {
         assert_eq!(frames2[0].target_state, 0x02);
     }
 
+    #[test]
+    fn waits_for_both_length_bytes_and_the_complete_footer() {
+        let frame = make_frame(0x02);
+        let last = frame.len() - 1;
+        let [header, truncated, complete] = std::panic::catch_unwind(|| {
+            let mut parser = FrameParser::new();
+            [
+                parser.push(&frame[..4]),
+                parser.push(&frame[4..last]),
+                parser.push(&frame[last..]),
+            ]
+        })
+        .expect("an incomplete frame must not read outside the buffer");
+        assert!(header.is_empty() && truncated.is_empty());
+        assert_eq!(complete, [Ld2410Frame { target_state: 0x02 }]);
+    }
+
     // ── state_dedup_only_flips_emit ────────────────────────────────────────
 
     #[test]

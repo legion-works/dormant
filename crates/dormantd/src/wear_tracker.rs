@@ -3987,6 +3987,47 @@ mod tests {
     }
 
     #[test]
+    fn screensaver_uses_exposure_duration_but_active_uses_the_tick_duration() {
+        let display = DisplayId("mon".into());
+        let mut state = TrackerState::default();
+        state
+            .ledgers
+            .insert(display.clone(), fresh_ledger(&display, 0));
+        let cfg = WearConfig::default();
+        let exposures = HashMap::from([(
+            display.clone(),
+            vec![ScreensaverExposureSlice {
+                span: Duration::from_secs(60),
+                luma: None,
+            }],
+        )]);
+        let screensaver = Some(StageInfo {
+            idx: 0,
+            kind: StageKind::RenderScreensaver,
+        });
+
+        for (phase, stage, expected_seconds) in [("staged", screensaver, 60), ("active", None, 30)]
+        {
+            let actions = tick(
+                &mut state,
+                &snapshot_with(&display, phase, stage),
+                &HashMap::new(),
+                &cfg,
+                60,
+                Duration::from_secs(30),
+                None,
+                None,
+                &exposures,
+            );
+            assert_eq!(
+                find_attribute(&actions, &display).map(|(span, _)| span.as_secs()),
+                Some(expected_seconds),
+                "{phase} must use its own elapsed-time source"
+            );
+        }
+    }
+
+    #[test]
     fn staged_screensaver_uses_monotonic_window_when_wall_clock_diverges() {
         let display = DisplayId("mon".into());
         let mut ledger = fresh_ledger(&display, 0);

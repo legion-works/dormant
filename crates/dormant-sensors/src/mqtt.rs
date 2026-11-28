@@ -1716,6 +1716,57 @@ mod tests {
         assert_eq!(hints, 2, "expected one hint per outage");
     }
 
+    #[tokio::test]
+    async fn scripted_retained_publish_and_offline_lwt_reach_their_channels() {
+        let id = SensorId("desk".into());
+        let source = MqttSource::new(
+            "tcp://localhost:1883".into(),
+            vec![(id.clone(), make_cfg("/occupancy"))],
+            None,
+        );
+        let mut retained = rumqttc::Publish::new(
+            "test/sensor",
+            QoS::AtLeastOnce,
+            br#"{"occupancy":true}"#.to_vec(),
+        );
+        retained.retain = true;
+        let offline = rumqttc::Publish::new(
+            "test/sensor/availability",
+            QoS::AtLeastOnce,
+            b"offline".to_vec(),
+        );
+        let fake = ScriptedEventLoop::new([
+            Event::Incoming(Packet::Publish(retained)),
+            Event::Incoming(Packet::Publish(offline)),
+        ]);
+        let (tx, mut rx) = mpsc::channel(2);
+        let (ctl_tx, mut ctl_rx) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let run =
+            Box::new(source).run_with_event_loop(Box::new(fake), tx, ctl_tx, cancel.clone(), false);
+        let check = async {
+            for state in [SensorState::Present, SensorState::Unavailable] {
+                let event = rx
+                    .recv()
+                    .await
+                    .expect("MQTT publish must emit a presence event");
+                assert_eq!(event.sensor_id, id);
+                assert_eq!(event.state, state, "retained presence then offline LWT");
+            }
+            let Some(ControlMsg::SensorAvailability(edge)) = ctl_rx.recv().await else {
+                panic!("offline LWT must emit a control edge");
+            };
+            assert_eq!(edge.sensor, id);
+            assert!(!edge.online, "offline LWT must clear the online state");
+            cancel.cancel();
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(run, check) })
+                .await
+                .expect("retained publish and offline LWT must reach their receivers");
+        result.expect("source run");
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn scripted_connack_queues_one_batch_and_no_batch_before_connack() {
         let source = MqttSource::new(

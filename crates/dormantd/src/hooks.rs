@@ -2912,6 +2912,30 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn successful_group_kill_does_not_log_a_signal_failure() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let writer = CaptureWriter(captured.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let argv = vec!["/bin/sleep".into(), "5".into()];
+        let error = run_argv_command(&Vec::new(), &argv, Duration::from_millis(200))
+            .await
+            .unwrap_err();
+        assert!(error.starts_with(E_HOOK_TIMEOUT), "{error}");
+        let logs = captured.lock().unwrap();
+        assert!(
+            !logs
+                .iter()
+                .any(|line| line.contains("hook_timeout_kill_failed")),
+            "successful delivery to the process group must not log a kill failure: {logs:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn real_argv_hook_timeout_kills_descendant_and_reaps_leader() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("pids");

@@ -223,7 +223,7 @@ If the fingerprint in the apply request does not match the on-disk file (someone
 
 #### Unsaved-changes guard
 
-While the form has dirty edits, a `beforeunload` browser guard warns before leaving the page. Switching between Config tabs does not discard the edits or show a confirmation dialog.
+While the form has dirty edits, a `beforeunload` browser guard warns before leaving the page. Switching between Config tabs keeps the edits and shows no dialog. Going from Config to another dashboard view asks *"Discard N unsaved changes in Config?"*; cancel stays on Config, and OK discards the edits.
 
 #### Backups
 

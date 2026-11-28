@@ -1081,6 +1081,22 @@ mod tests {
     }
 
     #[test]
+    fn resize_grid_redistributes_wear_when_only_the_row_count_changes() {
+        let mut ledger = WearLedger::new(ident(), PanelType::Unknown, 2, 1, 0);
+        ledger.cells[1].wear_hours = 3.0;
+
+        ledger.resize_grid(3, 1);
+
+        assert_eq!(
+            (ledger.grid_rows, ledger.grid_cols),
+            (3, 1),
+            "a row-only config change must resize the ledger"
+        );
+        let wear: Vec<_> = ledger.cells.iter().map(|cell| cell.wear_hours).collect();
+        assert_eq!(wear, [0.0, 1.0, 2.0]);
+    }
+
+    #[test]
     fn resize_grid_exact_sum_non_aligned_split() {
         // 1×4 → 1×6 with uniform wear. Each old cell is split across
         // two new cells with fractions 2/3 and 1/3 — `2.0/3.0` is not

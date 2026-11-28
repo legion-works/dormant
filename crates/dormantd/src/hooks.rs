@@ -2501,7 +2501,7 @@ mod tests {
             },
             "each hook discarded at the slot deadline must count as failed"
         );
-        assert!(runner.command_argvs().is_empty());
+        assert_eq!(runner.command_argvs(), Vec::<Vec<String>>::new());
     }
 
     #[tokio::test]

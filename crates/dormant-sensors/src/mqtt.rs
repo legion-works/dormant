@@ -1570,6 +1570,15 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_sessions_get_distinct_client_ids() {
+        assert_ne!(
+            MqttSource::client_id(),
+            MqttSource::client_id(),
+            "MQTT sessions must not take over each other's client ID"
+        );
+    }
+
+    #[test]
     fn topic_map_includes_sensor_and_availability() {
         let source = MqttSource::new(
             "tcp://localhost:1883".into(),

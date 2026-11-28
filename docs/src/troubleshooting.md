@@ -69,7 +69,7 @@ The two flags are mutually exclusive with each other and with any doctor subcomm
 | Code | Meaning | Fix |
 |---|---|---|
 | `E_CONFIG_INVALID` | Config file syntax or structure error | Check TOML syntax (`dormantctl validate` shows exactly where). Missing `config_version` key, wrong type for a value, invalid duration format. |
-| `E_CONFIG_UNKNOWN_KEY` | A key in the config is not recognized | Remove the key, or check for typos. Use `--strictness=warn` to see all unknown keys as warnings instead of errors. |
+| `E_CONFIG_UNKNOWN_KEY` | A key in the config is not recognized | Remove the key or check its spelling. Use `dormantctl validate --lenient-keys` to report unknown keys as warnings. |
 | `E_ZONE_CYCLE` | Zone references create a dependency cycle | Zone A cannot reference Zone B if B references A. Flatten nested zone chains. |
 | `E_ZONE_UNKNOWN_MEMBER` | Zone references a sensor or zone that does not exist | Check the member name. Sensor IDs must match `[sensors.<id>]`. Zone references must use `"zone:<id>"` syntax. |
 | `E_CREDS_PERMS` | Credentials file has incorrect permissions | `chmod 600 ~/.config/dormant/credentials.toml` |
@@ -180,7 +180,7 @@ If a display stays blank and a presence-mapped keyboard shortcut does not help â
 dormantctl emergency-wake
 ```
 
-The command tries the daemon's IPC first (2-second timeout). If the daemon is healthy, it pauses every rule indefinitely alongside the wake so nothing re-blanks until you run `dormantctl resume`. If the daemon is wedged or unreachable (the very failure mode this command exists for), `dormantctl` falls back to constructing display controllers directly from your `config.toml` + `credentials.toml` and sending the wake command itself â€” best-effort, one attempt per display.
+The command first tries the daemon's Unix socket or Windows named pipe, with a 2-second timeout. If the daemon responds, it pauses every rule during the wake and keeps the rules paused until you run `dormantctl resume`. If IPC fails, `dormantctl` builds the display controllers from `config.toml` and `credentials.toml` and attempts a direct wake without retries.
 
 For a one-keystroke recovery, bind the command to a global shortcut:
 

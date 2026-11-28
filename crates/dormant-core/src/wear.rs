@@ -849,6 +849,22 @@ mod tests {
     }
 
     #[test]
+    fn merge_preserves_each_adoption_marker_once() {
+        let mut dest = WearLedger::new(ident(), PanelType::Unknown, 1, 1, 100);
+        let mut source = dest.clone();
+        dest.adopted_sources = vec!["config:100:old".into()];
+        source.adopted_sources = vec!["config:100:old".into(), "bus:100:new".into()];
+
+        dest.merge(&source).unwrap();
+
+        assert_eq!(
+            dest.adopted_sources,
+            ["config:100:old", "bus:100:new"],
+            "merge must carry forward source history markers without duplicating them"
+        );
+    }
+
+    #[test]
     fn attribute_uniform_advances_all_cells_and_total() {
         let mut l = WearLedger::new(ident(), PanelType::Unknown, 2, 2, 0);
         l.attribute_uniform(Duration::from_secs(3600), 0.5);

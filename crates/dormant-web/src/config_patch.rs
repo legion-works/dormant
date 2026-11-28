@@ -1640,6 +1640,41 @@ playback_roles = ["Movie"]
     }
 
     #[test]
+    fn source_patch_targets_only_an_existing_index() {
+        let mut cur = minimal_config();
+        let patch = |index| {
+            set(
+                &[
+                    "displays",
+                    "tv",
+                    "screensaver",
+                    "source",
+                    index,
+                    "image_duration",
+                ],
+                json!("12s"),
+            )
+        };
+        let result = check_patches(&[patch("1")], &cur, &[]);
+        assert!(
+            matches!(&result, Err(PatchError::EntityUnknown(message)) if message.contains("index 1")),
+            "the index equal to the source count must be refused: {result:?}"
+        );
+
+        let patches = [patch("0")];
+        check_patches(&patches, &cur, &[]).unwrap();
+        apply_patches(&mut cur, &patches).expect("apply must update the existing source entry");
+        let sources = cur["displays"]["tv"]["screensaver"]["source"]
+            .as_array_of_tables()
+            .unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(
+            sources.get(0).unwrap()["image_duration"].as_str(),
+            Some("12s")
+        );
+    }
+
+    #[test]
     fn existing_entity_accepted() {
         let cur = minimal_config();
         check_ok(

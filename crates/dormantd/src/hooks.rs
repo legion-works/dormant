@@ -2016,6 +2016,91 @@ mod tests {
         assert!(start < ok);
     }
 
+    struct DeadlineLoggingRunner;
+
+    #[async_trait]
+    impl HookRunner for DeadlineLoggingRunner {
+        async fn run_command(
+            &self,
+            _env: &EnvList,
+            argv: &[String],
+            limit: Duration,
+        ) -> HookIoResult {
+            assert_eq!(limit, Duration::from_millis(argv[1].parse().unwrap()));
+            if argv[0] == "timeout" {
+                timeout(limit, std::future::pending::<()>())
+                    .await
+                    .unwrap_err();
+                Err(format!("{E_HOOK_TIMEOUT}: command deadline elapsed"))
+            } else {
+                Err("command failed".into())
+            }
+        }
+
+        async fn publish_mqtt(&self, _: &str, _: &str, _: Duration) -> HookIoResult {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spawned_hook_logs_which_deadline_limited_the_action() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let writer = CaptureWriter(captured.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        for (command, action_ms, budget_ms, event) in [
+            ("timeout", 200u64, 100u64, "hook_slot_timeout"),
+            ("timeout", 100, 100, "hook_timeout"),
+            ("timeout", 100, 200, "hook_timeout"),
+            ("fail", 200, 100, "hook_failed"),
+        ] {
+            let actions = [make_command_action(
+                vec![command.into(), action_ms.min(budget_ms).to_string()],
+                Duration::from_millis(action_ms),
+                None,
+                false,
+            )];
+            let slot = HookSlot {
+                context: ctx_for(Phase::After, Direction::Wake),
+                actions: &actions,
+                deadline: tokio::time::Instant::now() + Duration::from_millis(budget_ms),
+            };
+            let outcome = run_slot(slot, Arc::new(DeadlineLoggingRunner)).await;
+            assert_eq!(
+                outcome,
+                HookOutcome::Completed {
+                    started: 1,
+                    failed: 0,
+                    spawned: 1
+                }
+            );
+            let actual = timeout(Duration::from_secs(1), async {
+                let mut poll = tokio::time::interval(Duration::from_millis(20));
+                loop {
+                    poll.tick().await;
+                    let logs = captured.lock().unwrap();
+                    if let Some(terminal) = ["hook_slot_timeout", "hook_timeout", "hook_failed"]
+                        .into_iter()
+                        .find(|candidate| logs.iter().any(|line| line.contains(candidate)))
+                    {
+                        break terminal;
+                    }
+                }
+            })
+            .await
+            .expect("a spawned hook must report its terminal event");
+            assert_eq!(
+                actual, event,
+                "{command}, entry={action_ms}ms, slot={budget_ms}ms"
+            );
+            captured.lock().unwrap().clear();
+        }
+    }
+
     // ── Pure sequencing ─────────────────────────────────────────────────────
 
     #[test]

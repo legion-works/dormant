@@ -497,6 +497,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn overflow_drops_old_frames_and_preserves_a_split_header() {
+        let mut parser = FrameParser::new();
+        let frame = make_frame(0x02);
+        let mut chunk = vec![0xAB];
+        chunk.extend(make_frame(0x01));
+        chunk.extend(std::iter::repeat_n(0xAB, MAX_BUF_SIZE - 3));
+        chunk.extend_from_slice(&frame[..3]);
+
+        assert!(
+            parser.push(&chunk).is_empty(),
+            "the frame before the buffer cap must be discarded"
+        );
+        assert_eq!(
+            parser.buf.len(),
+            MAX_BUF_SIZE / 2,
+            "the garbage scan must keep only the newest half of the buffer"
+        );
+        assert_eq!(
+            parser.push(&frame[3..]),
+            [Ld2410Frame { target_state: 0x02 }],
+            "trimming must preserve a split header at the end"
+        );
+    }
+
     // ── engineering_or_unknown_frame_types_ignored ─────────────────────────
 
     #[test]

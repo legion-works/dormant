@@ -1880,6 +1880,20 @@ mod tests {
         assert!(health[1].healthy, "fallback succeeded");
     }
 
+    #[tokio::test]
+    async fn wake_health_labels_primary_and_fallback_in_chain_order() {
+        let primary = FakeController::new("primary", vec![BlankMode::PowerOff]);
+        primary.push_wake_result(Err(err("primary")));
+        let fallback = FakeController::new("fallback", vec![BlankMode::PowerOff]);
+        let (exec, _) = executor_with(vec![primary, fallback], default_retry());
+
+        exec.wake().await.unwrap();
+
+        let health = exec.controller_health();
+        assert_eq!(health[0].role, ControllerRole::Primary, "first wake slot");
+        assert_eq!(health[1].role, ControllerRole::Fallback, "second wake slot");
+    }
+
     // ── Must-2a: one health slot per controller across wake retries ─────────
 
     #[tokio::test(start_paused = true)]

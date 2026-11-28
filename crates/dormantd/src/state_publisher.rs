@@ -3571,6 +3571,24 @@ mod async_tests {
     }
 
     #[test]
+    fn birth_requires_the_status_topic_and_online_payload() {
+        let status_topic = "homeassistant/status";
+        for (topic, payload) in [("other/status", "online"), (status_topic, "offline")] {
+            let packet = rumqttc::Packet::Publish(rumqttc::Publish::new(
+                topic,
+                rumqttc::QoS::AtLeastOnce,
+                payload.as_bytes(),
+            ));
+            let mut pending = false;
+            super::mqtt_transport::observe_birth_packet(&packet, status_topic, &mut pending);
+            assert!(
+                !pending,
+                "{topic} with payload {payload} is not an HA birth"
+            );
+        }
+    }
+
+    #[test]
     fn reconnect_drain_discards_stale_records_and_preserves_fresh_record() {
         let (tx, mut rx) = mpsc::channel(4);
         tx.blocking_send(PublishRecord {

@@ -758,6 +758,26 @@ mod tests {
         assert_ne!(a, b);
     }
 
+    #[test]
+    fn write_temp_uses_a_hex_suffix_and_keeps_the_config_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = b"config_version = 1\n";
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, original).unwrap();
+
+        let patch = "config_version = 1\n# replacement\n";
+        let temp = write_temp(dir.path(), patch).unwrap();
+        assert_eq!(temp.parent(), Some(dir.path()));
+        let name = temp.file_name().unwrap().to_str().unwrap();
+        let suffix = name.strip_prefix("config.toml.tmp.").unwrap();
+        assert!(
+            suffix.len() == 4 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "temporary name must end in four hex digits: {name}"
+        );
+        assert_eq!(std::fs::read(temp).unwrap(), patch.as_bytes());
+        assert_eq!(std::fs::read(config).unwrap(), original);
+    }
+
     // ── Happy-path test ─────────────────────────────────────────────────────
 
     #[tokio::test]
@@ -818,6 +838,42 @@ mod tests {
             backup_name.to_str().unwrap().starts_with("config.toml."),
             "backup filename: {backup_name:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apply_replaces_file_and_backs_up_original_bytes() {
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().unwrap();
+        let original = "# old config\nconfig_version = 1\n[daemon]\n";
+        write_config(dir.path(), original);
+        let path = dir.path().join("config.toml");
+        let mut existing_reader = std::fs::File::open(&path).unwrap();
+
+        let state = test_state(dir.path(), minimal_config(), 8080);
+        let req = ApplyRequest {
+            fingerprint: get_fingerprint(&state),
+            patches: vec![Patch::Set {
+                path: vec!["daemon".into(), "web_bind".into()],
+                value: json!("127.0.0.1"),
+            }],
+        };
+        let response = post_apply(State(state), axum::Json(req)).await.unwrap();
+        assert!(response.applied);
+
+        let mut still_open = String::new();
+        existing_reader.read_to_string(&mut still_open).unwrap();
+        assert_eq!(
+            still_open, original,
+            "apply must not overwrite the open file"
+        );
+        assert!(std::fs::read_to_string(path).unwrap().contains("web_bind"));
+
+        let mut backups = std::fs::read_dir(dir.path().join("backups")).unwrap();
+        let backup = backups.next().unwrap().unwrap().path();
+        assert!(backups.next().is_none());
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), original);
     }
 
     // ── Fingerprint mismatch → 409 ──────────────────────────────────────────
@@ -1091,6 +1147,27 @@ field = "/val"
         assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
+    #[tokio::test]
+    async fn patch_cap_accepts_exactly_256_patches() {
+        let dir = tempfile::tempdir().unwrap();
+        write_config(dir.path(), "config_version = 1\n[daemon]\n");
+        let state = test_state(dir.path(), minimal_config(), 8080);
+        let req = ApplyRequest {
+            fingerprint: get_fingerprint(&state),
+            patches: vec![
+                Patch::Set {
+                    path: vec!["daemon".into(), "web_bind".into()],
+                    value: json!("127.0.0.1")
+                };
+                256
+            ],
+        };
+        let response = post_apply(State(state), axum::Json(req))
+            .await
+            .expect("the patch cap must allow exactly 256 patches");
+        assert!(response.applied);
+    }
+
     // ── Missing Content-Type → 415 (existing guard) ─────────────────────────
 
     #[tokio::test]
@@ -1236,6 +1313,35 @@ field = "/val"
             resp.status(),
             StatusCode::PAYLOAD_TOO_LARGE,
             "body > 64KiB should be 413"
+        );
+    }
+
+    #[test]
+    fn sync_file_requires_an_existing_file_and_preserves_its_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml.tmp");
+        assert!(
+            matches!(sync_file(&path), Err(WebError::ConfigReadError(message))
+                if message.starts_with("cannot open for fsync:")),
+            "fsync must report that the temporary file is missing"
+        );
+        assert!(!path.exists(), "fsync must not create the temporary file");
+
+        let before = b"config_version = 1\n";
+        std::fs::write(&path, before).unwrap();
+        sync_file(&path).expect("fsync must open an existing file for writing");
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_dir_reports_missing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = sync_dir(&dir.path().join("missing"));
+        assert!(
+            matches!(&result, Err(WebError::ConfigReadError(message))
+                if message.starts_with("cannot open dir for fsync:")),
+            "directory sync must report that the directory is missing: {result:?}"
         );
     }
 

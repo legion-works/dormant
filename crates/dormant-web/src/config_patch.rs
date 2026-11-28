@@ -1292,6 +1292,22 @@ playback_roles = ["Movie"]
     }
 
     #[test]
+    fn hygiene_allows_eight_segments_but_not_nine() {
+        let mut path = vec![String::from("key"); 8];
+        assert_eq!(
+            check_hygiene(&path),
+            Ok(()),
+            "the hygiene gate must allow exactly eight segments"
+        );
+        path.push("key".into());
+        let result = check_hygiene(&path);
+        assert!(
+            matches!(&result, Err(PatchError::PathDenied(message)) if message.contains("depth 9")),
+            "the hygiene gate must refuse nine segments: {result:?}"
+        );
+    }
+
+    #[test]
     fn hygiene_rejects_interior_nul() {
         let cur = minimal_config();
         let err =
@@ -1640,12 +1656,67 @@ playback_roles = ["Movie"]
     }
 
     #[test]
+    fn source_patch_targets_only_an_existing_index() {
+        let mut cur = minimal_config();
+        let patch = |index| {
+            set(
+                &[
+                    "displays",
+                    "tv",
+                    "screensaver",
+                    "source",
+                    index,
+                    "image_duration",
+                ],
+                json!("12s"),
+            )
+        };
+        let result = check_patches(&[patch("1")], &cur, &[]);
+        assert!(
+            matches!(&result, Err(PatchError::EntityUnknown(message)) if message.contains("index 1")),
+            "the index equal to the source count must be refused: {result:?}"
+        );
+
+        let patches = [patch("0")];
+        check_patches(&patches, &cur, &[]).unwrap();
+        apply_patches(&mut cur, &patches).expect("apply must update the existing source entry");
+        let sources = cur["displays"]["tv"]["screensaver"]["source"]
+            .as_array_of_tables()
+            .unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(
+            sources.get(0).unwrap()["image_duration"].as_str(),
+            Some("12s")
+        );
+    }
+
+    #[test]
     fn existing_entity_accepted() {
         let cur = minimal_config();
         check_ok(
             &[set(&["displays", "tv", "blank_mode"], json!("screen_off"))],
             &cur,
             &[],
+        );
+    }
+
+    #[test]
+    fn set_checks_entity_ids_without_treating_them_as_array_indices() {
+        let cur = doc("[sensors.123]\ntype = 'mqtt'\ntopic = 'presence'\n");
+        let missing = check_patches(&[set(&["sensors", "missing"], json!({}))], &cur, &[]);
+        assert!(
+            matches!(&missing, Err(PatchError::EntityUnknown(message)) if message.contains("missing")),
+            "a patch must reject a missing entity even at its own path: {missing:?}"
+        );
+        let numeric = check_patches(
+            &[set(&["sensors", "123", "topic"], json!("new/topic"))],
+            &cur,
+            &[],
+        );
+        assert_eq!(
+            numeric,
+            Ok(()),
+            "an existing numeric entity ID is not an array index"
         );
     }
 
@@ -1873,6 +1944,27 @@ grace_period = "30s" # trailing grace_period comment
         // Full-string equality: blank_mode line removed, everything else intact.
         let expected = GOLDEN_FIXTURE.replace("blank_mode = \"picture_off\"\n", "");
         assert_eq!(after, expected, "only blank_mode line should be removed");
+    }
+
+    #[test]
+    fn walk_only_creates_missing_structural_tables_for_set() {
+        let mut cur = doc("[displays.tv]\n");
+        let path = p(&["displays", "tv", "screensaver"]);
+        let result = walk_table(cur.as_table_mut(), &path, false);
+        assert!(
+            matches!(result, Err(PatchError::PathDenied(message)) if message == "key not found: screensaver"),
+            "Remove must not create a missing structural table"
+        );
+        assert!(
+            !cur["displays"]["tv"]
+                .as_table()
+                .unwrap()
+                .contains_key("screensaver")
+        );
+
+        walk_table(cur.as_table_mut(), &path, true)
+            .expect("Set must be able to create a missing structural table");
+        assert!(cur["displays"]["tv"]["screensaver"].is_table());
     }
 
     #[test]
@@ -2351,6 +2443,20 @@ capture_is_call = false
     }
 
     #[test]
+    fn create_rejects_locked_key_under_an_allowed_field() {
+        let patch = Patch::CreateEntity {
+            collection: "zones".into(),
+            id: "meeting".into(),
+            value: json!({"weights": {"type": 1}}),
+        };
+        let result = check_patches(&[patch], &minimal_config(), &[]);
+        assert!(
+            matches!(&result, Err(PatchError::PathDenied(message)) if message.contains("locked key 'type'")),
+            "CreateEntity must check inside allowed field values: {result:?}"
+        );
+    }
+
+    #[test]
     fn create_existing_id_is_entity_exists() {
         let cur = minimal_config();
         let err = check_create_entity(
@@ -2380,6 +2486,16 @@ capture_is_call = false
         )
         .unwrap_err();
         assert!(matches!(err, PatchError::PathDenied(_)));
+    }
+
+    #[test]
+    fn container_cannot_be_replaced_by_an_empty_object() {
+        let result = check_patches(&[set(&["daemon"], json!({}))], &minimal_config(), &[]);
+        assert!(
+            matches!(&result, Err(PatchError::PathDenied(message))
+                if message.starts_with("container paths are not patchable")),
+            "a Set must reject table replacement even without locked keys: {result:?}"
+        );
     }
 
     // --- command-execution field exclusion (cold-gate M3 Must-1, spec §4/§11 invariant 2c) ---

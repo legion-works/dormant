@@ -984,6 +984,15 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Arc;
 
+    #[test]
+    fn wake_order_discards_an_owner_at_the_chain_length() {
+        assert_eq!(
+            DisplayExecutor::owner_first_order(Some(1), 1),
+            vec![0],
+            "a stale owner must not be used as a controller index"
+        );
+    }
+
     // ── FakeController ─────────────────────────────────────────────────────
 
     /// Scripted [`DisplayController`] for executor tests — shared via
@@ -1505,6 +1514,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn blank_failure_reports_attempts_before_and_after_reprobe() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        struct Count(Arc<AtomicU64>);
+
+        impl Visit for Count {
+            fn record_u64(&mut self, field: &Field, value: u64) {
+                if field.name() == "eligible" {
+                    self.0.store(value, Ordering::Relaxed);
+                }
+            }
+
+            fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
+        }
+
+        impl Subscriber for Count {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                metadata.fields().field("eligible").is_some()
+            }
+
+            fn event(&self, event: &Event<'_>) {
+                event.record(&mut Self(Arc::clone(&self.0)));
+            }
+
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let controller = FakeController::new("ddcci", vec![BlankMode::PowerOff]);
+        controller.push_blank_result(Err(err("ddcci")));
+        controller.push_blank_result(Err(err("ddcci")));
+        let (exec, _) = executor_with(vec![controller], default_retry());
+        let count = Arc::new(AtomicU64::new(0));
+        let _subscriber = tracing::subscriber::set_default(Count(Arc::clone(&count)));
+
+        exec.blank(BlankMode::PowerOff).await.unwrap_err();
+
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            2,
+            "the failure event must count both the initial and recovery attempts"
+        );
+    }
+
+    #[tokio::test]
     async fn blank_skips_unavailable_and_mode_mismatch() {
         let a = FakeController::new("A", vec![BlankMode::PowerOff]);
         let b = FakeController::new("B", vec![BlankMode::PowerOff]);
@@ -1880,6 +1943,20 @@ mod tests {
         assert!(health[1].healthy, "fallback succeeded");
     }
 
+    #[tokio::test]
+    async fn wake_health_labels_primary_and_fallback_in_chain_order() {
+        let primary = FakeController::new("primary", vec![BlankMode::PowerOff]);
+        primary.push_wake_result(Err(err("primary")));
+        let fallback = FakeController::new("fallback", vec![BlankMode::PowerOff]);
+        let (exec, _) = executor_with(vec![primary, fallback], default_retry());
+
+        exec.wake().await.unwrap();
+
+        let health = exec.controller_health();
+        assert_eq!(health[0].role, ControllerRole::Primary, "first wake slot");
+        assert_eq!(health[1].role, ControllerRole::Fallback, "second wake slot");
+    }
+
     // ── Must-2a: one health slot per controller across wake retries ─────────
 
     #[tokio::test(start_paused = true)]
@@ -2069,6 +2146,26 @@ mod tests {
         );
         assert_eq!(handles[0].count_op("write_input_source"), 1);
         assert_eq!(handles[1].count_op("write_input_source"), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_input_write_does_not_call_the_next_writer() {
+        let first = FakeController::new("first", vec![]);
+        first.push_input_source_write(Err(err("first")));
+        let next = FakeController::new("next", vec![]);
+        next.push_input_source_write(Ok(()));
+        let (executor, _) = executor_with(vec![first, next.clone()], default_retry());
+
+        let failure = executor
+            .write_input_source(InputSourceTarget {
+                write_code: 0x12,
+                expected_readback: dormant_core::traits::InputSourceReadback::Exact(0x12),
+            })
+            .await
+            .expect_err("a writer's I/O failure must stop the chain");
+
+        assert_eq!(failure.controller, "first");
+        assert_eq!(next.count_op("write_input_source"), 0);
     }
 
     // ── T7 fix M1: panel_identity chain-walk ─────────────────────────────────
@@ -2416,6 +2513,33 @@ mod tests {
         let err = wake_task.await.unwrap().unwrap_err();
         assert_eq!(err.controller, "superseded");
         assert_eq!(a.count_op("wake"), 0);
+    }
+
+    #[tokio::test]
+    async fn wake_reprobe_retries_only_the_owner_if_both_controllers_are_unavailable() {
+        for single_pass in [false, true] {
+            let other = FakeController::new("other", vec![BlankMode::PowerOff]);
+            other.set_available(false);
+            let owner = FakeController::new("owner", vec![BlankMode::PowerOff]);
+            let (exec, _) = executor_with(vec![other.clone(), owner.clone()], default_retry());
+            exec.blank(BlankMode::PowerOff).await.unwrap();
+            owner.set_available(false);
+            owner.push_wake_result(Err(err("owner")));
+
+            let result = if single_pass {
+                exec.wake_once().await
+            } else {
+                exec.wake().await
+            };
+            result.expect("the unavailable owner must still be able to wake after reprobe");
+            assert_eq!(
+                other.count_op("wake"),
+                0,
+                "reprobe must not wake an unavailable non-owner (single_pass={single_pass})"
+            );
+            assert_eq!(owner.count_op("wake"), 2);
+            assert_eq!(exec.blank_owner_for_test(), None);
+        }
     }
 
     #[tokio::test]

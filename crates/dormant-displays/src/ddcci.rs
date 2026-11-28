@@ -1289,6 +1289,32 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn d6_probe_waits_only_between_failed_reads() {
+        let ident = "i2c-dev:56 DEL DELL U2723QE";
+        let fake = Arc::new(single_display_vcp());
+        for _ in 0..3 {
+            fake.expect_get(ident, VCP_POWER, Err("unsupported".into()));
+        }
+        let mut ctrl = DdcciController::with_ops(
+            None,
+            80,
+            BlankMode::PowerOff,
+            Arc::clone(&fake) as Arc<dyn VcpOps>,
+            &PanelLocks::new(),
+        );
+
+        let start = tokio::time::Instant::now();
+        ctrl.probe().await.unwrap();
+
+        let elapsed = start.elapsed();
+        assert!(
+            (Duration::from_millis(100)..=Duration::from_millis(105)).contains(&elapsed),
+            "D6 probe must wait twice, not after the last failure; got {elapsed:?}"
+        );
+        assert!(!ctrl.supported_modes().contains(&BlankMode::PowerOff));
+    }
+
     /// `read_state_at` skips the VCP 0xD6 read when `probe()` recorded
     /// `d6_supported = false`. A non-D6 panel returns an unsupported-code
     /// error on every D6 read; without the skip, each 2s coordination tick
@@ -2503,6 +2529,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn input_source_reads_distinguish_a_value_from_a_transport_error() {
+        let ident = "i2c-dev:56 DEL DELL U2723QE";
+        let fake = Arc::new(single_display_vcp());
+        fake.expect_get(ident, VCP_POWER, Err("no".into()));
+        let mut ctrl = DdcciController::with_ops(
+            None,
+            80,
+            BlankMode::PowerOff,
+            Arc::clone(&fake) as Arc<dyn VcpOps>,
+            &PanelLocks::new(),
+        );
+        ctrl.probe().await.unwrap();
+
+        fake.expect_get_raw(ident, VCP_INPUT_SOURCE, Ok([0xff, 0xff, 0, 0x11]));
+        assert_eq!(
+            ctrl.read_input_source().await,
+            Ok(Some(0x11)),
+            "the command read must return the decoded input from the panel"
+        );
+
+        fake.expect_get_raw(ident, VCP_INPUT_SOURCE, Err("bus timeout".into()));
+        assert_eq!(
+            ctrl.read_input_source_sampled().await,
+            Err("bus timeout".into()),
+            "a transport error must not be reported as a skipped sample"
+        );
+    }
+
+    #[tokio::test]
     async fn ensure_powered_on_writes_d6_on_only_when_in_standby() {
         let ident = "i2c-dev:56 DEL DELL U2723QE";
         let fake = Arc::new(single_display_vcp());
@@ -2684,6 +2739,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn input_source_write_requires_readback_to_differ_from_local_input() {
+        let ident = "i2c-dev:56 DEL DELL U2723QE";
+        let fake = Arc::new(single_display_vcp());
+        fake.expect_get(ident, VCP_POWER, Err("no".into()));
+        let mut ctrl = DdcciController::with_ops(
+            None,
+            80,
+            BlankMode::PowerOff,
+            Arc::clone(&fake) as Arc<dyn VcpOps>,
+            &PanelLocks::new(),
+        );
+        ctrl.probe().await.unwrap();
+        let target = InputSourceTarget {
+            write_code: 0x15,
+            expected_readback: InputSourceReadback::DifferentFrom(0x10),
+        };
+
+        fake.expect_set(ident, VCP_INPUT_SOURCE, 0x15, Ok(()));
+        fake.expect_get(ident, VCP_INPUT_SOURCE, Ok(0x10));
+        let error = ctrl
+            .write_input_source(target)
+            .await
+            .expect_err("a readback still on the local input must be rejected");
+        assert!(error.error.contains("expected DifferentFrom(0x10)"));
+
+        fake.expect_set(ident, VCP_INPUT_SOURCE, 0x15, Ok(()));
+        fake.expect_get(ident, VCP_INPUT_SOURCE, Ok(0x11));
+        ctrl.write_input_source(target)
+            .await
+            .expect("a readback on any different input must be accepted");
+    }
+
+    #[tokio::test]
     async fn input_source_write_rejects_genuine_wrong_readback() {
         let ident = "i2c-dev:56 DEL DELL U2723QE";
         let fake = Arc::new({
@@ -2760,6 +2848,41 @@ mod tests {
                 format!("set_vcp({ident}, 0x{VCP_INPUT_SOURCE:02X}, 16)"),
                 format!("get_vcp({ident}, 0x{VCP_INPUT_SOURCE:02X})"),
             ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn input_source_verification_waits_through_the_resync_window() {
+        let ident = "i2c-dev:56 DEL DELL U2723QE";
+        let fake = Arc::new(single_display_vcp());
+        fake.expect_get(ident, VCP_POWER, Err("no".into()));
+        let locks = PanelLocks::new();
+        let mut ctrl = DdcciController::with_ops(
+            None,
+            80,
+            BlankMode::BrightnessZero,
+            Arc::clone(&fake) as Arc<dyn VcpOps>,
+            &locks,
+        );
+        ctrl.probe().await.unwrap();
+        fake.expect_set(ident, VCP_INPUT_SOURCE, 0x10, Ok(()));
+        for _ in 0..4 {
+            fake.expect_get(ident, VCP_INPUT_SOURCE, Err("bus timeout".into()));
+        }
+        fake.expect_get(ident, VCP_INPUT_SOURCE, Ok(0x10));
+
+        let start = tokio::time::Instant::now();
+        ctrl.write_input_source(InputSourceTarget {
+            write_code: 0x10,
+            expected_readback: InputSourceReadback::Exact(0x10),
+        })
+        .await
+        .expect("the fifth verification read must succeed");
+
+        let elapsed = start.elapsed();
+        assert!(
+            (Duration::from_millis(3500)..=Duration::from_millis(3510)).contains(&elapsed),
+            "verification must wait through the 3.5 s resync window, got {elapsed:?}"
         );
     }
 

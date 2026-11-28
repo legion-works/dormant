@@ -2294,6 +2294,41 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn entry_timeout_does_not_discard_remaining_slot_budget() {
+        let runner = Arc::new(ScriptedHookRunner::new());
+        runner.push_command(Err(format!("{E_HOOK_TIMEOUT}: entry deadline elapsed")));
+        runner.push_command(Ok(()));
+        let actions = [
+            make_command_action(
+                vec!["first".into()],
+                Duration::from_millis(100),
+                None,
+                false,
+            ),
+            make_command_action(vec!["next".into()], Duration::from_millis(100), None, true),
+        ];
+        let outcome = run_slot(
+            HookSlot {
+                context: ctx_for(Phase::Before, Direction::Acquire),
+                actions: &actions,
+                deadline: test_deadline(),
+            },
+            runner.clone(),
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            HookOutcome::Completed {
+                started: 2,
+                failed: 1,
+                spawned: 0
+            },
+            "an entry timeout with budget left must not prevent the next hook"
+        );
+        assert_eq!(runner.command_argvs(), [["first"], ["next"]]);
+    }
+
     #[tokio::test]
     async fn run_slot_empty_actions_returns_completed_zero() {
         let actions: Vec<HookAction> = vec![];

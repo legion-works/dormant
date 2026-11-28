@@ -1044,6 +1044,29 @@ mod tests {
         assert_eq!(l.total_on_hours, 0.0);
     }
 
+    #[test]
+    fn resize_grid_resets_wear_if_either_grid_has_one_zero_dimension() {
+        for ((old_rows, old_cols), (rows, cols)) in [
+            ((0, 2), (2, 2)),
+            ((2, 0), (2, 2)),
+            ((2, 2), (0, 2)),
+            ((2, 2), (2, 0)),
+        ] {
+            let mut ledger = WearLedger::new(ident(), PanelType::Unknown, old_rows, old_cols, 0);
+            ledger.attribute_uniform(Duration::from_secs(3600), 1.0);
+            let resize = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ledger.resize_grid(rows, cols);
+            }));
+            assert!(resize.is_ok(), "resize must accept a single zero dimension");
+            assert_eq!(
+                ledger.total_on_hours, 0.0,
+                "a single zero dimension cannot carry prior wear across a resize"
+            );
+            assert_eq!((ledger.grid_rows, ledger.grid_cols), (rows, cols));
+            assert_eq!(ledger.cells.len(), usize::from(rows) * usize::from(cols));
+        }
+    }
+
     // ── #196 / P2-6: wear conservation across grid resize ──────────────────
     //
     // The wear ledger is the product's core data asset. A config edit that

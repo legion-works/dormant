@@ -134,7 +134,7 @@ to stock (per-seat) and back.
 | Add a doctor probe | `dormant-doctor/src/probes/<name>.rs` (new probe) + `dormant-doctor/src/probes/mod.rs` + `dormant-doctor/src/lib.rs` (re-export) + `dormantctl/src/cmd_doctor.rs` (CLI dispatch + subcommand) |
 | Wire doctor into the daemon | `dormantd/src/app.rs` (construct one `DoctorService` shared by IPC + web UI) + `dormant-doctor/src/service.rs` (coalesced singleflight logic) |
 | Change the IPC transport | `dormantd/src/ipc.rs` and `dormantctl/src/client.rs` share protocol types from `dormant-core/src/ipc_proto.rs`. Unix uses a domain socket. Windows uses a local named pipe. `dormantd/src/ipc_pipe_security.rs` sets a protected DACL for the current user. `dormantctl/src/ipc_pipe_security.rs` checks that the current user owns the pipe. `dormantd/src/single_instance.rs` uses `flock` on Unix and `LockFileEx` on Windows. |
-| Add a web route | `dormant-web/src/routes/<name>.rs` (new module) + `dormant-web/src/routes/mod.rs` (mount) + `dormant-web/src/server.rs` (router) |
+| Add a web route | `dormant-web/src/routes/<name>.rs` (new module) + `dormant-web/src/routes/mod.rs` (declare the module) + `dormant-web/src/server.rs` (mount the route) |
 | Add a CLI subcommand | `dormantctl/src/cmd_<name>.rs` (new file) + register variant + dispatch in `dormantctl/src/main.rs`. Short commands that share a handler (e.g. `pause`+`resume`, `blank`+`wake`, `wear enable-sampling`+`disable-sampling`) co-locate in one `cmd_*.rs` |
 | Add a render ladder stage | `dormant-render/src/<module>.rs` (shared pure logic — `command`, `latch`, `settings`, `playlist`, `luma` for luma grid caching, `wear_order` for wear-even playlist ordering, `shift` for pixel-shift raster-walk math) + `dormant-render/src/linux/<impl>.rs` for the Wayland implementation (Linux-only). The cross-platform `LayerShellRenderSink` re-export is in `dormant-render/src/lib.rs` |
 | Adjust screensaver wear-even playlist ordering or luma scanning | `dormant-render/src/{luma,wear_order}.rs` + `dormant-core/src/spatial_grid.rs` + `dormantd/src/wear_tracker.rs` |
@@ -263,9 +263,7 @@ for the full trigger/threshold/cooldown semantics and the config keys.
 
 ## Watchdog and rollback
 
-Three composed mechanisms, kept separate the same way wear-tracking and
-failure-notifications are — pure decision logic with no I/O, driven by a
-thin async/sync shell:
+The watchdog and rollback code separates decision logic from I/O:
 
 - **Pure verdict logic** — `crates/dormantd/src/boot_guard.rs`:
   [`decide`] (the §5.2 crash-loop verdict matrix: `Proceed` /

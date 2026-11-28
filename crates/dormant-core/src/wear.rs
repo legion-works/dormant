@@ -1139,6 +1139,15 @@ mod tests {
     }
 
     #[test]
+    fn adoption_marker_keeps_generation_and_sha256_of_exact_source_bytes() {
+        assert_eq!(
+            ledger_adoption_key("id-6d6f6e:42", b"abc"),
+            "id-6d6f6e:42:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "adoption markers must keep the source key, baseline, and snapshot digest"
+        );
+    }
+
+    #[test]
     fn future_schema_version_is_detectable() {
         let mut l = WearLedger::new(ident(), PanelType::Unknown, 1, 1, 0);
         l.schema_version = 99;

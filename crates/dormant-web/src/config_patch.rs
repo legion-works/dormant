@@ -1947,6 +1947,27 @@ grace_period = "30s" # trailing grace_period comment
     }
 
     #[test]
+    fn walk_only_creates_missing_structural_tables_for_set() {
+        let mut cur = doc("[displays.tv]\n");
+        let path = p(&["displays", "tv", "screensaver"]);
+        let result = walk_table(cur.as_table_mut(), &path, false);
+        assert!(
+            matches!(result, Err(PatchError::PathDenied(message)) if message == "key not found: screensaver"),
+            "Remove must not create a missing structural table"
+        );
+        assert!(
+            !cur["displays"]["tv"]
+                .as_table()
+                .unwrap()
+                .contains_key("screensaver")
+        );
+
+        walk_table(cur.as_table_mut(), &path, true)
+            .expect("Set must be able to create a missing structural table");
+        assert!(cur["displays"]["tv"]["screensaver"].is_table());
+    }
+
+    #[test]
     fn apply_preserves_display_scope_and_shared_input_code() {
         let mut doc = doc(r#"
 config_version = 1

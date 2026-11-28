@@ -671,4 +671,52 @@ mod tests {
         cancel.cancel();
         let _ = handle.await;
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn serial_source_opens_a_pty_and_emits_only_presence_changes() {
+        use tokio::io::AsyncWriteExt;
+        use tokio_serial::{SerialPort, SerialStream};
+
+        let (mut master, slave) = SerialStream::pair().expect("open pseudo-terminal pair");
+        let cfg = UsbLd2410Cfg {
+            port: slave.name().expect("pseudo-terminal slave path"),
+            baud: 115_200,
+            kind: dormant_core::config::schema::SensorKind::Presence,
+            hold_time: None,
+            stale_timeout: None,
+        };
+        drop(slave);
+        let id = SensorId("radar".into());
+        let source = Box::new(UsbLd2410Source::new(id.clone(), cfg));
+        let (tx, mut rx) = mpsc::channel::<PresenceEvent>(4);
+        let (ctl_tx, _ctl_rx) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let check = async {
+            let bytes: Vec<u8> = [0, 1, 2, 0].into_iter().flat_map(make_frame).collect();
+            master
+                .write_all(&bytes)
+                .await
+                .expect("serial source must open its input");
+            for expected in [
+                SensorState::Absent,
+                SensorState::Present,
+                SensorState::Absent,
+            ] {
+                let event = rx.recv().await.expect("radar must emit a presence event");
+                assert_eq!(event.sensor_id, id);
+                assert_eq!(
+                    event.state, expected,
+                    "radar must emit only changes in presence"
+                );
+            }
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(source.run(tx, ctl_tx, cancel.clone()), check)
+        })
+        .await
+        .expect("serial source must emit each presence change before the deadline");
+        result.expect("source run");
+    }
 }

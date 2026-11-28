@@ -1053,6 +1053,27 @@ mod tests {
     }
 
     #[test]
+    fn resize_grid_integrates_partial_rows_and_columns() {
+        let mut ledger = WearLedger::new(ident(), PanelType::Unknown, 2, 2, 0);
+        ledger.cells[3].wear_hours = 9.0;
+
+        let resize = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ledger.resize_grid(3, 3);
+        }));
+        assert!(
+            resize.is_ok(),
+            "resize must accept wear on a lower source row"
+        );
+
+        let wear: Vec<_> = ledger.cells.iter().map(|cell| cell.wear_hours).collect();
+        assert_eq!(
+            wear,
+            [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 0.0, 2.0, 4.0],
+            "bottom-right source wear must map to the four overlapping cells"
+        );
+    }
+
+    #[test]
     fn resize_grid_to_zero_dimension_resets_total() {
         let mut l = WearLedger::new(ident(), PanelType::Unknown, 2, 2, 0);
         l.attribute_uniform(Duration::from_secs(7200), 1.0); // 2.0 total

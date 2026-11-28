@@ -2101,6 +2101,58 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn blocking_hooks_log_targets_and_distinct_failures() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let writer = CaptureWriter(captured.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let runner = Arc::new(ScriptedHookRunner::new());
+        runner.push_command(Err(format!("{E_HOOK_TIMEOUT}: command deadline elapsed")));
+        runner.push_mqtt(Err("MQTT transport closed".into()));
+        let actions = [
+            make_command_action(
+                vec!["example-hook".into()],
+                Duration::from_millis(300),
+                None,
+                false,
+            ),
+            make_mqtt_action(
+                "room/hooks",
+                "ready",
+                Duration::from_millis(400),
+                None,
+                false,
+            ),
+        ];
+        run_slot(
+            HookSlot {
+                context: ctx_for(Phase::Before, Direction::Acquire),
+                actions: &actions,
+                deadline: test_deadline(),
+            },
+            runner,
+        )
+        .await;
+
+        let logs = captured.lock().unwrap();
+        for expected in [
+            ["hook_started", "example-hook", "timeout_ms=300"],
+            ["hook_started", "room/hooks", "timeout_ms=400"],
+            ["hook_timeout", "kind=command", "timeout_ms=300"],
+            ["hook_failed", "kind=mqtt", "MQTT transport closed"],
+        ] {
+            assert!(
+                logs.iter()
+                    .any(|line| expected.iter().all(|field| line.contains(field))),
+                "hook log must report {expected:?}; found {logs:?}"
+            );
+        }
+    }
+
     // ── Pure sequencing ─────────────────────────────────────────────────────
 
     #[test]

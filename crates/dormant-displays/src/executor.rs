@@ -2085,6 +2085,26 @@ mod tests {
         assert_eq!(handles[1].count_op("write_input_source"), 1);
     }
 
+    #[tokio::test]
+    async fn failed_input_write_does_not_call_the_next_writer() {
+        let first = FakeController::new("first", vec![]);
+        first.push_input_source_write(Err(err("first")));
+        let next = FakeController::new("next", vec![]);
+        next.push_input_source_write(Ok(()));
+        let (executor, _) = executor_with(vec![first, next.clone()], default_retry());
+
+        let failure = executor
+            .write_input_source(InputSourceTarget {
+                write_code: 0x12,
+                expected_readback: dormant_core::traits::InputSourceReadback::Exact(0x12),
+            })
+            .await
+            .expect_err("a writer's I/O failure must stop the chain");
+
+        assert_eq!(failure.controller, "first");
+        assert_eq!(next.count_op("write_input_source"), 0);
+    }
+
     // ── T7 fix M1: panel_identity chain-walk ─────────────────────────────────
 
     #[tokio::test]

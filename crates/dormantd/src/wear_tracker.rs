@@ -4221,6 +4221,43 @@ mod tests {
     }
 
     #[test]
+    fn screensaver_with_no_exposure_slices_reports_the_fallback() {
+        let display = DisplayId("mon".into());
+        let mut state = TrackerState::default();
+        state
+            .ledgers
+            .insert(display.clone(), fresh_ledger(&display, 0));
+        let snapshot = snapshot_with(
+            &display,
+            "staged",
+            Some(StageInfo {
+                idx: 0,
+                kind: StageKind::RenderScreensaver,
+            }),
+        );
+        let exposures = HashMap::from([(display.clone(), Vec::new())]);
+        let logs = capture_tracing(|| {
+            let _ = tick(
+                &mut state,
+                &snapshot,
+                &HashMap::new(),
+                &WearConfig::default(),
+                60,
+                Duration::from_secs(60),
+                None,
+                None,
+                &exposures,
+            );
+        });
+        assert!(
+            logs.lines()
+                .any(|line| line.contains("wear_screensaver_luma_fallback")
+                    && line.contains("invalid_exposure_slices")),
+            "an empty exposure window must log a fallback: {logs}"
+        );
+    }
+
+    #[test]
     fn staged_screensaver_pending_luma_uses_uniform_factor_and_warns_once_per_episode() {
         let display = DisplayId("mon".into());
         let mut state = TrackerState::default();

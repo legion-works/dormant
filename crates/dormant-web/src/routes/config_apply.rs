@@ -758,6 +758,26 @@ mod tests {
         assert_ne!(a, b);
     }
 
+    #[test]
+    fn write_temp_uses_a_hex_suffix_and_keeps_the_config_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = b"config_version = 1\n";
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, original).unwrap();
+
+        let patch = "config_version = 1\n# replacement\n";
+        let temp = write_temp(dir.path(), patch).unwrap();
+        assert_eq!(temp.parent(), Some(dir.path()));
+        let name = temp.file_name().unwrap().to_str().unwrap();
+        let suffix = name.strip_prefix("config.toml.tmp.").unwrap();
+        assert!(
+            suffix.len() == 4 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "temporary name must end in four hex digits: {name}"
+        );
+        assert_eq!(std::fs::read(temp).unwrap(), patch.as_bytes());
+        assert_eq!(std::fs::read(config).unwrap(), original);
+    }
+
     // ── Happy-path test ─────────────────────────────────────────────────────
 
     #[tokio::test]

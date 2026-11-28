@@ -2700,6 +2700,55 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn real_argv_hook_timeout_kills_descendant_and_reaps_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("pids");
+        let argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            r#"sleep 10 & printf '%s %s\n' "$$" "$!" > "$1"; wait"#.into(),
+            "hook-probe".into(),
+            marker.to_str().unwrap().into(),
+        ];
+        let error = timeout(
+            Duration::from_secs(5),
+            run_argv_command(&Vec::new(), &argv, Duration::from_secs(2)),
+        )
+        .await
+        .expect("the timeout must stop the hook before the descendant exits")
+        .unwrap_err();
+        assert!(error.starts_with(E_HOOK_TIMEOUT), "{error}");
+
+        let pids = std::fs::read_to_string(marker).expect("the hook must publish both PIDs");
+        let (leader, descendant) = pids.trim().split_once(' ').unwrap();
+        let leader: libc::pid_t = leader.parse().unwrap();
+        assert!(leader > 0);
+        // SAFETY: The positive PID limits the wait to this child. A null status discards it.
+        let waited = unsafe { libc::waitpid(leader, std::ptr::null_mut(), libc::WNOHANG) };
+        let wait_error = io::Error::last_os_error().raw_os_error();
+        assert_eq!(waited, -1, "the runner must reap the hook before returning");
+        assert_eq!(wait_error, Some(libc::ECHILD));
+
+        timeout(Duration::from_secs(1), async {
+            loop {
+                let status = std::process::Command::new("/bin/ps")
+                    .args(["-o", "stat=", "-p", descendant])
+                    .output()
+                    .unwrap();
+                assert!(status.stderr.is_empty(), "could not inspect the descendant");
+                let state = String::from_utf8(status.stdout).unwrap();
+                if state.trim().is_empty() || state.trim_start().starts_with('Z') {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the hook timeout must kill the descendant");
+    }
+
     // ── argv no-shell anchor ────────────────────────────────────────────────
 
     #[test]

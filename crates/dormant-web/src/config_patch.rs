@@ -2382,6 +2382,16 @@ capture_is_call = false
         assert!(matches!(err, PatchError::PathDenied(_)));
     }
 
+    #[test]
+    fn container_cannot_be_replaced_by_an_empty_object() {
+        let result = check_patches(&[set(&["daemon"], json!({}))], &minimal_config(), &[]);
+        assert!(
+            matches!(&result, Err(PatchError::PathDenied(message))
+                if message.starts_with("container paths are not patchable")),
+            "a Set must reject table replacement even without locked keys: {result:?}"
+        );
+    }
+
     // --- command-execution field exclusion (cold-gate M3 Must-1, spec §4/§11 invariant 2c) ---
     #[test]
     fn create_display_with_blank_command_denied() {

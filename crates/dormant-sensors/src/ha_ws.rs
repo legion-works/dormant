@@ -536,6 +536,31 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn failed_connection_marks_every_sensor_unavailable() {
+        let source = HaWsSource::new(
+            "invalid-websocket-url".into(),
+            "test_token".into(),
+            vec![
+                (SensorId("desk".into()), "binary_sensor.desk".into()),
+                (SensorId("door".into()), "binary_sensor.door".into()),
+            ],
+        );
+        let (tx, mut rx) = mpsc::channel(2);
+        let (ctl_tx, _ctl_rx) = mpsc::channel(2);
+        let run = tokio::spawn(Box::new(source).run(tx, ctl_tx, CancellationToken::new()));
+        for id in ["desk", "door"] {
+            let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| panic!("failed connection must report sensor {id}"));
+            assert_eq!(event.sensor_id, SensorId(id.into()));
+            assert_eq!(event.state, SensorState::Unavailable);
+        }
+        run.abort();
+    }
+
     // ── Auth flow ──────────────────────────────────────────────────────────
 
     #[test]

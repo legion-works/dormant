@@ -2443,6 +2443,20 @@ capture_is_call = false
     }
 
     #[test]
+    fn create_rejects_locked_key_under_an_allowed_field() {
+        let patch = Patch::CreateEntity {
+            collection: "zones".into(),
+            id: "meeting".into(),
+            value: json!({"weights": {"type": 1}}),
+        };
+        let result = check_patches(&[patch], &minimal_config(), &[]);
+        assert!(
+            matches!(&result, Err(PatchError::PathDenied(message)) if message.contains("locked key 'type'")),
+            "CreateEntity must check inside allowed field values: {result:?}"
+        );
+    }
+
+    #[test]
     fn create_existing_id_is_entity_exists() {
         let cur = minimal_config();
         let err = check_create_entity(

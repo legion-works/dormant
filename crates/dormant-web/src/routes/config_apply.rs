@@ -1239,6 +1239,23 @@ field = "/val"
         );
     }
 
+    #[test]
+    fn sync_file_requires_an_existing_file_and_preserves_its_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml.tmp");
+        assert!(
+            matches!(sync_file(&path), Err(WebError::ConfigReadError(message))
+                if message.starts_with("cannot open for fsync:")),
+            "fsync must report that the temporary file is missing"
+        );
+        assert!(!path.exists(), "fsync must not create the temporary file");
+
+        let before = b"config_version = 1\n";
+        std::fs::write(&path, before).unwrap();
+        sync_file(&path).expect("fsync must open an existing file for writing");
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
     // ── Backup rotation ─────────────────────────────────────────────────────
 
     #[tokio::test]

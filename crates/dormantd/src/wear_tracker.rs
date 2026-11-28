@@ -4902,6 +4902,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn loading_a_ledger_reports_when_its_runtime_identity_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = adoption_fixture("panel", 4.0, 1);
+        let key = ledger_identity_key("panel");
+        persist_ledger(dir.path(), &key, &ledger).unwrap();
+        let mut identity = ledger.identity;
+        identity.config_display_id = Some("renamed-display".into());
+
+        let log = capture_tracing(|| {
+            let result = load_or_create_ledger(
+                dir.path(),
+                &key,
+                "panel",
+                identity.clone(),
+                ledger.panel_type,
+                ledger.grid_rows,
+                ledger.grid_cols,
+                100,
+                &ObservationHub::new(1),
+            );
+            assert_eq!(result.ledger.identity, identity);
+        });
+        assert!(
+            log.contains("wear_identity_refreshed"),
+            "report a runtime identity change without losing its ledger"
+        );
+    }
+
     /// Issue #94: two `persist_ledger` calls for the SAME key must never
     /// derive the same tmp filename — the old fixed `wear-<key>.json.tmp`
     /// let a shutdown persist race a periodic Persist for the same display

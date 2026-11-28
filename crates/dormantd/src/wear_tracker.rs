@@ -3424,6 +3424,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn final_flush_persists_resolved_keys_and_leaves_readonly_ledgers_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let writable = DisplayId("mon".into());
+        let readonly = DisplayId("future".into());
+        let mut state = TrackerState::default();
+        state.storage_key.insert(writable.clone(), "id-41".into());
+        state.storage_key.insert(readonly.clone(), "id-42".into());
+        let mut ledger = fresh_ledger(&writable, 0);
+        ledger.identity.key = "id-41".into();
+        ledger.attribute_uniform(Duration::from_secs(3600), 0.5);
+        state.ledgers.insert(writable, ledger);
+        state
+            .ledgers
+            .insert(readonly.clone(), fresh_ledger(&readonly, 0));
+        state.persist_readonly.insert(readonly);
+        let readonly_path = dir.path().join("wear-id-42.json");
+        std::fs::write(&readonly_path, "future ledger").unwrap();
+
+        persist_all_dirty(&state, dir.path());
+
+        let saved = std::fs::read_to_string(dir.path().join("wear-id-41.json"))
+            .expect("final flush must save the writable ledger under its resolved key");
+        let ledger: WearLedger = serde_json::from_str(&saved).unwrap();
+        assert_eq!(ledger.total_on_hours, 0.5);
+        assert_eq!(
+            std::fs::read_to_string(readonly_path).unwrap(),
+            "future ledger"
+        );
+    }
+
     // ── T7 fix M1: ledger identity = panel identity, not config key ──────────
 
     /// T7 review priority adjudication A (RED-first without the fix): when

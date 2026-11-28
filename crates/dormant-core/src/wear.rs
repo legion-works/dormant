@@ -1168,6 +1168,15 @@ mod tests {
     }
 
     #[test]
+    fn legacy_identity_key_preserves_underscores() {
+        assert_eq!(
+            sanitize_identity_key("Panel_1"),
+            "panel_1",
+            "legacy ledger lookup must preserve underscores from the identity"
+        );
+    }
+
+    #[test]
     fn ledger_identity_key_is_injective_for_sanitization_collisions() {
         let first = ledger_identity_key("a:b");
         let second = ledger_identity_key("a/b");

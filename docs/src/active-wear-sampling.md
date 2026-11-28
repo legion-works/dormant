@@ -33,7 +33,7 @@ source_poll_interval = "15s"
 
 [wear.active_sampling]
 enabled = true
-sampled_displays = ["monitor", "tv"]
+sampled_displays = ["tv"]
 ```
 
 Verify the sampler can see the TV's input:
@@ -182,7 +182,7 @@ ride the same `source_poll_interval` cycle (one timer, no second poll).
 |---|---|---|---|---|
 | Matched | `matched` | The TV reports `expected_source` AND no watched app is currently visible | Runs | `sampled` (spatial, luma-weighted) |
 | Mismatched | `mismatched` | The TV reports a different source OR a watched app is currently visible (NetFlix, YouTube, etc.) | Skipped | `uniform` tagged `source_mismatch` |
-| Unknown | `unknown` | Both the input probe AND the app probes could not establish a verdict (network/parse/timeout) | Skipped | `uniform` tagged `source_unknown` |
+| Unknown | `unknown` | The input probe returned no usable source and no app reported itself visible | Skipped | `uniform` tagged `source_unknown` |
 
 The gate is fail-safe toward attribution, never toward a zero span: while the
 TV is on another source the panel is still ON and still aging, so the tick
@@ -243,13 +243,10 @@ The probe has three possible outcomes (`Visible`, `NotVisible`, `Unknown`).
 - **`Unknown` (network unreachable, parse failure, timeout) does NOT flip the
   gate on its own.** When the input probe also failed the cycle is fully
   degraded (`Unknown { reason: "poll_failed" }`). When the input probe
-  matched, an `Unknown` app degrades silently to the input-only `Matched`
-  verdict — preserves uniform attribution, never fabricates mismatch.
+  matched, an `Unknown` app leaves the gate `Matched` and sampling continues.
 
-This mirrors the source-gate's own fail-safe analysis: a screen that is
-likely-but-not-certainly not showing our content still ages uniformly; a
-screen that might be showing something we don't own cannot be recorded as
-ours.
+If the app probe cannot detect a visible app while the input still matches,
+the daemon can attribute the local frame even when the TV shows the app.
 
 The poller runs only while the sampler is `Streaming` and bound to the
 matching expectation. Adding, removing, or changing `expected_source` tears

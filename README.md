@@ -34,7 +34,7 @@ OLED panels burn in when they hold a static image. OS idle timers are a blunt fi
 - **Config section rail** — sticky per-tab section navigation with scroll-spy in the web UI
 - Edit coordination, keymaps, input filters, and hooks in the web UI. The dashboard shows switch feedback, event history across reloads, doctor checks, and panel wear.
 - Drive the daemon from a desktop tray with global hotkeys (Linux KDE · macOS menu bar)
-- Probe every sensor and display against live hardware with `dormantctl doctor`
+- Check supported sensors and display controllers with `dormantctl doctor`
 - Recover from a bad config boot: automatic last-known-good rollback, a systemd watchdog, and `dormantctl emergency-wake`
 - **MQTT state publishing** — opt-in retained state + Home Assistant discovery for sensors, zones, and displays
 
@@ -77,7 +77,7 @@ Three binaries: **`dormantd`** (the daemon), **`dormantctl`** (the CLI), and **`
 
 | Source | |
 |---|---|
-| MQTT — Zigbee2MQTT, ESPHome, any broker (auth supported) | Ready |
+| MQTT — Zigbee2MQTT, ESPHome, MQTT 3.1.1 brokers (auth supported) | Ready |
 | Home Assistant WebSocket | Ready |
 | USB-serial LD2410 mmWave radar | Ready |
 

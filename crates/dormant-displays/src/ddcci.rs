@@ -2684,6 +2684,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn input_source_write_requires_readback_to_differ_from_local_input() {
+        let ident = "i2c-dev:56 DEL DELL U2723QE";
+        let fake = Arc::new(single_display_vcp());
+        fake.expect_get(ident, VCP_POWER, Err("no".into()));
+        let mut ctrl = DdcciController::with_ops(
+            None,
+            80,
+            BlankMode::PowerOff,
+            Arc::clone(&fake) as Arc<dyn VcpOps>,
+            &PanelLocks::new(),
+        );
+        ctrl.probe().await.unwrap();
+        let target = InputSourceTarget {
+            write_code: 0x15,
+            expected_readback: InputSourceReadback::DifferentFrom(0x10),
+        };
+
+        fake.expect_set(ident, VCP_INPUT_SOURCE, 0x15, Ok(()));
+        fake.expect_get(ident, VCP_INPUT_SOURCE, Ok(0x10));
+        let error = ctrl
+            .write_input_source(target)
+            .await
+            .expect_err("a readback still on the local input must be rejected");
+        assert!(error.error.contains("expected DifferentFrom(0x10)"));
+
+        fake.expect_set(ident, VCP_INPUT_SOURCE, 0x15, Ok(()));
+        fake.expect_get(ident, VCP_INPUT_SOURCE, Ok(0x11));
+        ctrl.write_input_source(target)
+            .await
+            .expect("a readback on any different input must be accepted");
+    }
+
+    #[tokio::test]
     async fn input_source_write_rejects_genuine_wrong_readback() {
         let ident = "i2c-dev:56 DEL DELL U2723QE";
         let fake = Arc::new({

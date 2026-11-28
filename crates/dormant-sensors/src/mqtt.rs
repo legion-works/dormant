@@ -1008,6 +1008,17 @@ mod tests {
     }
 
     #[test]
+    fn empty_and_slash_fields_both_use_the_json_root() {
+        for field in ["", "/"] {
+            assert_eq!(
+                parse_payload(&make_cfg(field), b"true"),
+                Some(SensorState::Present),
+                "field {field:?} must read a scalar at the JSON root"
+            );
+        }
+    }
+
+    #[test]
     fn custom_field_pointer() {
         let cfg = MqttSensorCfg {
             broker_url: "tcp://localhost:1883".into(),

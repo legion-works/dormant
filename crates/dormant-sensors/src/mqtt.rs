@@ -994,6 +994,20 @@ mod tests {
     }
 
     #[test]
+    fn one_sided_literal_mode_does_not_fall_through_to_json() {
+        let mut cfg = make_cfg("/occupancy");
+        for (on, off) in [(Some("occupied"), None), (None, Some("empty"))] {
+            cfg.payload_on = on.map(str::to_owned);
+            cfg.payload_off = off.map(str::to_owned);
+            assert_eq!(
+                parse_payload(&cfg, br#"{"occupancy":false}"#),
+                None,
+                "a JSON payload must not change presence in one-sided literal mode"
+            );
+        }
+    }
+
+    #[test]
     fn custom_field_pointer() {
         let cfg = MqttSensorCfg {
             broker_url: "tcp://localhost:1883".into(),

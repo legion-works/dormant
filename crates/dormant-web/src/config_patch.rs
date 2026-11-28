@@ -1292,6 +1292,22 @@ playback_roles = ["Movie"]
     }
 
     #[test]
+    fn hygiene_allows_eight_segments_but_not_nine() {
+        let mut path = vec![String::from("key"); 8];
+        assert_eq!(
+            check_hygiene(&path),
+            Ok(()),
+            "the hygiene gate must allow exactly eight segments"
+        );
+        path.push("key".into());
+        let result = check_hygiene(&path);
+        assert!(
+            matches!(&result, Err(PatchError::PathDenied(message)) if message.contains("depth 9")),
+            "the hygiene gate must refuse nine segments: {result:?}"
+        );
+    }
+
+    #[test]
     fn hygiene_rejects_interior_nul() {
         let cur = minimal_config();
         let err =

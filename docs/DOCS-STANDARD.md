@@ -59,8 +59,9 @@ there is no pairing, no peer connection, and no network protocol.
 
 Fragments are deleted in the release commit. The changelog is the archive.
 
-A refactor, test, CI, or docs-only change needs no fragment — the gate fires
-only on `feat:` and `fix:` titles.
+A refactor, test, CI, or docs-only change needs no fragment. The check looks
+for a missing fragment on `feat` and `fix` PR titles, including scoped titles.
+It validates new fragments for all titles.
 
 ## README
 
@@ -170,7 +171,7 @@ derived obligations of one declared fact.
 - the front matter does not parse, or `kind` is not one of the four values
 
 The check reports a warning and does not block the merge. The `skip-changelog`
-label silences it. The pull request description must say
+label skips only the check for a missing fragment. The pull request description must say
 why; a pattern of use is a review trigger.
 
 **At release** — `scripts/release-prep.py` compiles fragments into the changelog
@@ -191,8 +192,8 @@ entry and refuses to proceed when:
 
 Both need to be proven to fail, not only to pass:
 
-- Open a `feat:` pull request with no fragment; CI must fail. Add the fragment;
-  it must pass.
+- Check a `feat:` pull request with no fragment. The script must fail and CI
+  must report a warning. Add a valid fragment and check that the script passes.
 - Run `release-prep.py` against a fragment set containing one `capability` with
   `surfaces: [readme]` and an untouched README; it must refuse.
 - Bare `release-prep.py --check` validates surfaces only, never coverage,

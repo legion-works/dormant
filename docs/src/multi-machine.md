@@ -601,8 +601,7 @@ follow-up dormant pull, the panel is already local and that pull is a no-op.
   dirty without parsing the verdict cache.
 - The debounce reduces but does not eliminate false losses. If cross-machine
   DDC collisions return the same wrong code N times in a row, a false loss can
-  still commit — N=3 makes a false loss ~3× less likely than N=1, not
-  impossible. The `coord_poll_disagreement` signal only fires when consecutive
+  still commit. The `coord_poll_disagreement` signal only fires when consecutive
   observations *differ*; identical wrong readings sail through the debounce.
 - `dormantctl doctor` can report `input_source=skipped` when a controller has
   no usable input-source readback, or `input_source=unreadable` when a read
@@ -615,8 +614,8 @@ the web server binds `127.0.0.1` only. Binding a non-loopback address is
 rejected at startup unless `daemon.web_allow_nonloopback` is explicitly set
 to `true`.
 
-**If `web_allow_nonloopback = true` is set**, the following unauthenticated
-endpoints become reachable from the LAN:
+**If you bind to a LAN address and set `web_allow_nonloopback = true`**, the
+following unauthenticated control endpoints can be reached from the LAN:
 
 - `POST /api/switch` — switch display input
 - `POST /api/push` — push the panel to the peer (write the peer input code; requires `shared_peer_input_write_code`)
@@ -625,9 +624,10 @@ endpoints become reachable from the LAN:
 - `POST /api/pause` / `POST /api/resume` — pause or resume rule processing
 - `POST /api/emergency-wake` — immediate global wake
 - `POST /api/reload` — reload config from disk
-- `POST /api/config/apply` — write a new config
 - `POST /api/doctor` / `POST /api/doctor/exercise/:display` — run probes
-- `POST /api/pair/samsung` — pair with a Samsung TV
+
+Config apply and Samsung pairing still require a loopback Origin with the
+bound port. Origin and Host checks do not authenticate clients.
 
 The blank, switch, pause, and resume routes fire operator-configured hooks
 that run arbitrary commands (including MQTT publishes) — a wider surface than

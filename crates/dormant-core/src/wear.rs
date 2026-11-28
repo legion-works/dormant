@@ -823,6 +823,32 @@ mod tests {
     }
 
     #[test]
+    fn merge_rejects_empty_grids_and_each_shape_mismatch() {
+        let valid = WearLedger::new(ident(), PanelType::Unknown, 1, 1, 0);
+        let empty = WearLedger::new(ident(), PanelType::Unknown, 1, 0, 0);
+        let mut wrong_cell_count = valid.clone();
+        wrong_cell_count.cells.clear();
+        let mut wrong_columns = valid.clone();
+        wrong_columns.grid_cols = 2;
+        let mut wrong_rows = valid.clone();
+        wrong_rows.grid_rows = 2;
+        for (dest, source, case) in [
+            (&empty, &empty, "empty grids"),
+            (&wrong_cell_count, &valid, "wrong destination cell count"),
+            (&valid, &wrong_cell_count, "wrong source cell count"),
+            (&valid, &wrong_columns, "different column counts"),
+            (&valid, &wrong_rows, "different row counts"),
+        ] {
+            let mut merged = dest.clone();
+            assert!(
+                matches!(merged.merge(source), Err(WearMergeError::GridMismatch)),
+                "merge must reject {case}"
+            );
+            assert_eq!(&merged, dest);
+        }
+    }
+
+    #[test]
     fn attribute_uniform_advances_all_cells_and_total() {
         let mut l = WearLedger::new(ident(), PanelType::Unknown, 2, 2, 0);
         l.attribute_uniform(Duration::from_secs(3600), 0.5);

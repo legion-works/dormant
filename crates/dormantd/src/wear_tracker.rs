@@ -5265,6 +5265,29 @@ mod tests {
         assert!(!again.needs_seed);
     }
 
+    #[test]
+    fn legacy_ledger_read_distinguishes_missing_from_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = ledger_identity_key("mon");
+        assert!(
+            matches!(
+                read_ledger_contents(dir.path(), &key, "mon", "mon"),
+                Err(LedgerReadError::Absent)
+            ),
+            "an absent legacy ledger must allow seeding"
+        );
+
+        let legacy = dir.path().join("wear-mon.json");
+        std::fs::write(&legacy, [0xff]).unwrap();
+        assert!(
+            matches!(
+                read_ledger_contents(dir.path(), &key, "mon", "mon"),
+                Err(LedgerReadError::Unreadable { path, .. }) if path == legacy
+            ),
+            "an unreadable legacy ledger must not be treated as absent"
+        );
+    }
+
     #[tokio::test]
     async fn unreadable_ledger_is_never_overwritten_by_persist() {
         let dir = tempfile::tempdir().unwrap();

@@ -1646,21 +1646,13 @@ async fn run(
                     }
                 }
                 capture_now = false;
-                // Re-drain immediately before the gate-skip check: a poller
-                // tick that fires DURING the cadence select above would have
-                // left `runtime.gate_state` stale until the next streaming
-                // arm entry. Reading the freshest observation here closes
-                // the race window.
+                // Apply source changes from the cadence wait before the panel read.
                 drain_gate_changes(
                     &mut runtime,
                     &status_tx,
                     &deps.latest_grids,
                     &deps.display_id,
                 );
-                // Recheck the gate right before capture: a transient
-                // mismatch / unknown must skip the capture even if the
-                // cadence already fired, and the wear tracker must not see
-                // a stale grid promoted to a fresh attribute.
                 let panel_allows = panel_allows_capture(
                     &mut runtime,
                     deps.panel_reader.as_ref(),
@@ -1668,6 +1660,16 @@ async fn run(
                     &status_tx,
                 )
                 .await;
+                // The source poller can publish a new verdict during the panel read.
+                drain_gate_changes(
+                    &mut runtime,
+                    &status_tx,
+                    &deps.latest_grids,
+                    &deps.display_id,
+                );
+                // A mismatched or unknown source skips the capture even when the
+                // cadence fired, so the wear tracker does not see a stale grid
+                // as a new sample.
                 let gate_skip = !panel_allows
                     || matches!(
                         runtime.gate_state.as_ref(),
@@ -3101,6 +3103,131 @@ mod tests {
                 self.0.lock().unwrap().clone()
             })
         }
+    }
+
+    struct PanelAwaitProbe {
+        panel_reads: AtomicUsize,
+        panel_pending: tokio::sync::Notify,
+        release_panel: tokio::sync::Notify,
+        initial_source: &'static str,
+        next_source: &'static str,
+        flip_source: std::sync::atomic::AtomicBool,
+        source_polled: tokio::sync::Notify,
+    }
+
+    impl dormant_displays::connector_panel::ConnectorPanelReader for PanelAwaitProbe {
+        fn identity<'a>(
+            &'a self,
+            connector: &'a str,
+        ) -> dormant_displays::connector_panel::IdentityRead<'a> {
+            Box::pin(async move {
+                assert_eq!(connector, "HDMI-A-1");
+                if self.panel_reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                    self.panel_pending.notify_one();
+                    self.release_panel.notified().await;
+                }
+                Some("AOC:AG326UZD".to_owned())
+            })
+        }
+    }
+
+    #[async_trait]
+    impl source_gate::InputSourceReader for PanelAwaitProbe {
+        async fn input_source(&self, _host: &str) -> Result<String, String> {
+            if self.flip_source.load(Ordering::SeqCst) {
+                // On the current-thread runtime, the poller publishes before the test wakes.
+                self.source_polled.notify_one();
+                Ok(self.next_source.to_owned())
+            } else {
+                Ok(self.initial_source.to_owned())
+            }
+        }
+    }
+
+    async fn capture_count_after_source_flip_during_panel_check(
+        initial_gate: source_gate::SourceGate,
+        initial_source: &'static str,
+        next_source: &'static str,
+    ) -> usize {
+        let dir = tempdir().unwrap();
+        let consent_path = dir.path().join("panel-consent.json");
+        test_tv_consent(&consent_path, "HDMI-A-1");
+        let mut config = gated_tv_config(Duration::from_secs(10));
+        Arc::get_mut(&mut config)
+            .unwrap()
+            .displays
+            .get_mut("tv")
+            .unwrap()
+            .output_panel = Some("AG326UZD".to_owned());
+        let probe = Arc::new(PanelAwaitProbe {
+            panel_reads: AtomicUsize::new(0),
+            panel_pending: tokio::sync::Notify::new(),
+            release_panel: tokio::sync::Notify::new(),
+            initial_source,
+            next_source,
+            flip_source: std::sync::atomic::AtomicBool::new(false),
+            source_polled: tokio::sync::Notify::new(),
+        });
+        let (source, captures, _, _) = service_source([]);
+        let cancel = CancellationToken::new();
+        let (mut deps, _updates, _) =
+            service_deps_for("tv", config, source, consent_path, cancel.clone());
+        deps.panel_reader = probe.clone();
+        deps.source_reader = Some(probe.clone());
+        let (handle, join) = spawn_with_handle(deps);
+        tokio::time::timeout(Duration::from_secs(12), probe.panel_pending.notified())
+            .await
+            .expect("the cadence must start the second panel read");
+        assert_eq!(handle.status().borrow().source_gate, Some(initial_gate));
+        let baseline = captures.load(Ordering::SeqCst);
+
+        probe.flip_source.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(3), probe.source_polled.notified())
+            .await
+            .expect("the source poll must finish while the panel read is pending");
+        probe.release_panel.notify_one();
+
+        // The sampler replies only after the capture decision. The timeout ends before the next tick.
+        let (reply, replied) = oneshot::channel();
+        handle.send(SamplerCommand::Enable { reply }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), replied)
+            .await
+            .expect("the sampler must return to the streaming select")
+            .unwrap();
+        let count = captures.load(Ordering::SeqCst) - baseline;
+        cancel.cancel();
+        join.await.unwrap();
+        count
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn source_mismatch_during_panel_check_skips_capture() {
+        let count = capture_count_after_source_flip_during_panel_check(
+            source_gate::SourceGate::Matched,
+            "HDMI4",
+            "HDMI2",
+        )
+        .await;
+        assert_eq!(
+            count, 0,
+            "a source mismatch during the panel check must skip capture"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn source_match_during_panel_check_allows_capture() {
+        let count = capture_count_after_source_flip_during_panel_check(
+            source_gate::SourceGate::Mismatched {
+                observed: "HDMI2".to_owned(),
+            },
+            "HDMI2",
+            "HDMI4",
+        )
+        .await;
+        assert_eq!(
+            count, 1,
+            "a source match during the panel check must allow capture"
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -458,6 +458,54 @@ mod tests {
         assert_eq!(SESSION_CLOSE_METHOD, "Close");
     }
 
+    struct SessionEndpoint(Arc<std::sync::atomic::AtomicBool>);
+
+    #[zbus::interface(name = "org.freedesktop.portal.Session")]
+    impl SessionEndpoint {
+        fn close(&self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn concrete_session_closer_sends_close_to_the_session_object() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::net::UnixStream;
+        use zbus::connection::Builder;
+
+        let path = "/org/freedesktop/portal/desktop/session/test/claim";
+        let closed = Arc::new(AtomicBool::new(false));
+        let (server, client) = UnixStream::pair().unwrap();
+        let server = Builder::unix_stream(server)
+            .server(zbus::Guid::generate())
+            .unwrap()
+            .p2p()
+            .serve_at(path, SessionEndpoint(Arc::clone(&closed)))
+            .unwrap();
+        let client = Builder::unix_stream(client).p2p();
+        let (_server, client) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::try_join!(server.build(), client.build())
+        })
+        .await
+        .expect("the isolated peer connection must start")
+        .unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            ZbusPortalSessionCloser.close_session(Some(&client), path.try_into().unwrap()),
+        )
+        .await
+        .expect("the portal peer must reply to the close call");
+        assert!(
+            closed.load(Ordering::Relaxed),
+            "the concrete closer must call Close on the exact portal session path"
+        );
+        assert!(
+            matches!(request_path(&client, "dormant_tray_bind"), Err(HotkeyError::DbusError(message)) if message == "session bus has no unique name"),
+            "a peer without a unique name must not produce a portal request path"
+        );
+    }
+
     #[test]
     fn drop_without_registration_does_not_panic() {
         drop(PortalHotkeyRegistrar::new());

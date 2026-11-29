@@ -85,6 +85,9 @@ tokio = { workspace = true, features = [
   "time",
 ] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zbus = { version = "5", features = ["p2p"] }
+
 [package.metadata.dist]
 dist = true
 include = [

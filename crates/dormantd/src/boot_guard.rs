@@ -1530,6 +1530,34 @@ mod tests {
     }
 
     #[test]
+    fn prepare_keeps_only_the_ten_most_recent_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_bytes = b"config_version = 1\n";
+        let config = write_config(dir.path(), config_bytes);
+        let creds = dir.path().join("credentials.toml");
+        let fp = fingerprint_bytes(config_bytes);
+        let now = now_epoch_s();
+        let state = state_with((1..=11).map(|i| entry(now - 12 + i, fp, i)).collect());
+        let state_dir = dir.path().join("state");
+        write_atomic_json(&state_dir, CRASH_LOOP_FILE, &state).unwrap();
+
+        let plan = prepare(&config, &creds, &state_dir, Strictness::Warn, true);
+
+        let stored = load_crash_loop_state(&state_dir);
+        assert_eq!(
+            stored.starts.len(),
+            10,
+            "boot history must stay capped at ten starts"
+        );
+        assert_eq!(
+            &stored.starts[..9],
+            &state.starts[2..],
+            "only the oldest starts may be discarded"
+        );
+        assert_eq!(stored.starts[9].nonce, plan.nonce);
+    }
+
+    #[test]
     fn prepare_counted_rollback_writes_state_and_chooses_lkg() {
         let dir = tempfile::tempdir().unwrap();
         let config_bytes = b"config_version = 1\nbroken = true\n";

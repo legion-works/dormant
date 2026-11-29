@@ -313,4 +313,61 @@ mod tests {
     fn drop_without_registration_does_not_panic() {
         drop(KGlobalAccelHotkeyRegistrar::new());
     }
+
+    struct UnregisterEndpoint(std::sync::Mutex<Vec<(String, String)>>);
+
+    #[zbus::interface(name = "org.kde.KGlobalAccel")]
+    impl UnregisterEndpoint {
+        #[zbus(name = "unregister")]
+        fn unregister(&self, component: String, action: String) -> bool {
+            self.0.lock().unwrap().push((component, action));
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn unregistration_releases_the_claim_on_kglobalaccel() {
+        use std::time::Duration;
+        use tokio::net::UnixStream;
+        use zbus::connection::Builder;
+
+        let (server, client) = UnixStream::pair().unwrap();
+        let server = Builder::unix_stream(server)
+            .server(zbus::Guid::generate())
+            .unwrap()
+            .p2p()
+            .serve_at(
+                "/kglobalaccel",
+                UnregisterEndpoint(std::sync::Mutex::default()),
+            )
+            .unwrap();
+        let client = Builder::unix_stream(client).p2p();
+        let (server, client) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::try_join!(server.build(), client.build())
+        })
+        .await
+        .expect("start the isolated KGlobalAccel peer")
+        .unwrap();
+        let mut registrar = KGlobalAccelHotkeyRegistrar {
+            conn: Some(client),
+            action: Some(("test-component".into(), "test-claim".into())),
+            signal_task: None,
+        };
+
+        tokio::time::timeout(Duration::from_secs(2), registrar.unregister_claim())
+            .await
+            .expect("the KGlobalAccel peer must reply to unregister");
+
+        let endpoint = server
+            .object_server()
+            .interface::<_, UnregisterEndpoint>("/kglobalaccel")
+            .await
+            .unwrap();
+        assert_eq!(
+            *endpoint.get().await.0.lock().unwrap(),
+            [(String::from("test-component"), String::from("test-claim"))],
+            "unregister must send the registered component and action to KGlobalAccel"
+        );
+        assert!(registrar.action.is_none() && registrar.conn.is_none());
+    }
 }

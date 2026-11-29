@@ -3151,6 +3151,42 @@ mod tests {
         join.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn panel_mismatch_discards_only_the_blocked_displays_grid() {
+        let dir = tempdir().unwrap();
+        let consent_path = dir.path().join("panel-consent.json");
+        test_tv_consent(&consent_path, "HDMI-A-1");
+        let mut config = (*gated_tv_config(Duration::from_secs(10))).clone();
+        let display = DisplayId("tv".to_owned());
+        let other_display = DisplayId("oled".to_owned());
+        config.displays.get_mut("tv").unwrap().output_panel = Some("AG326UZD".to_owned());
+        let mut runtime = Runtime::new(&config, &consent_path, &display);
+        runtime.state = SamplingState::Streaming;
+        let (status_tx, _) = watch::channel(initial_status(&config));
+        for id in [&display, &other_display] {
+            replace_latest(
+                &runtime.latest_grids,
+                id,
+                SampledGrid {
+                    grid: dormant_core::spatial_grid::LumaGrid::new(vec![0.5; 16 * 9]).unwrap(),
+                    captured_at: Tick::now(),
+                    phase_at_capture: Phase::Active,
+                },
+            );
+        }
+
+        let reader = PanelReader(Mutex::new(Some("SAM:TV".to_owned())));
+        let mut source = ScriptedCaptureSource::default();
+        assert!(!panel_allows_capture(&mut runtime, &reader, &mut source, &status_tx).await);
+
+        let grids = runtime.latest_grids.read().unwrap();
+        assert!(
+            !grids.contains_key(&display),
+            "a panel mismatch must remove the last sample for the blocked display"
+        );
+        assert!(grids.contains_key(&other_display));
+    }
+
     fn multi_active_config(interval: Duration) -> Arc<Config> {
         let mut config = (*active_config(interval)).clone();
         config.wear.active_sampling.sampled_display = None;
@@ -4273,6 +4309,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn active_sampler_accepts_consent_request_in_wayland_only_session() {
+        let dir = tempdir().unwrap();
+        let consent_path = dir.path().join("consent.json");
+        let config = active_config(Duration::from_secs(10));
+        let mut runtime = Runtime::new(&config, &consent_path, &DisplayId("oled".to_owned()));
+        let (status_tx, _) = watch::channel(initial_status(&config));
+        let mut source = ScriptedCaptureSource {
+            grants: VecDeque::from([ScriptedOutcome::Ready(Err(CaptureError::ConsentDenied))]),
+            ..ScriptedCaptureSource::default()
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let (_command_tx, mut command_rx) = mpsc::channel(1);
+
+        handle_command(
+            &mut runtime,
+            &mut source,
+            &consent_path,
+            SamplerCommand::Enable { reply: reply_tx },
+            &mut command_rx,
+            &status_tx,
+            &CancellationToken::new(),
+            |name| (name == "WAYLAND_DISPLAY").then(|| "wayland-0".to_owned()),
+        )
+        .await;
+
+        assert_eq!(
+            reply_rx.await.unwrap(),
+            ConsentFlowStatus::Denied,
+            "Wayland alone is enough to reach the portal"
+        );
+    }
+
+    #[tokio::test]
     async fn active_sampler_config_disabled_replies_without_opening_consent() {
         let dir = tempdir().unwrap();
         let consent_path = dir.path().join("consent.json");
@@ -5271,6 +5340,53 @@ mod tests {
     }
 
     #[test]
+    fn decide_reenable_notifications_leave_a_live_session_unchanged() {
+        for delta in [
+            ConfigDelta::Enabled(true),
+            ConfigDelta::WearEnabled(true),
+            ConfigDelta::DisplayPresent(true),
+        ] {
+            assert_eq!(
+                decide(
+                    SamplingState::Streaming,
+                    Trigger::ConfigChanged(delta),
+                    true
+                ),
+                Transition {
+                    next: SamplingState::Streaming,
+                    effects: vec![],
+                },
+                "{delta:?} must leave the live session unchanged"
+            );
+        }
+    }
+
+    #[test]
+    fn decide_ignores_inactive_consent_and_capture_events_when_disabled() {
+        for trigger in [
+            Trigger::ConsentDenied,
+            Trigger::ConsentTimedOut,
+            Trigger::WrongMonitor,
+            Trigger::Forget,
+            Trigger::Connected,
+            Trigger::TransportFailed,
+            Trigger::AuthFailed,
+            Trigger::SessionClosed,
+            Trigger::CaptureFailed,
+            Trigger::ConfigChanged(ConfigDelta::LimitsChanged),
+        ] {
+            assert_eq!(
+                decide(SamplingState::Disabled, trigger, true),
+                Transition {
+                    next: SamplingState::Disabled,
+                    effects: vec![],
+                },
+                "{trigger:?} must not restart a disabled sampler or publish a fallback"
+            );
+        }
+    }
+
+    #[test]
     fn decide_pins_every_uniform_reason_literal() {
         assert_eq!(WEAR_SAMPLING_NEEDS_CONSENT, "wear_sampling_needs_consent");
         assert_eq!(
@@ -5797,6 +5913,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn source_gate_logs_poll_failure_separately_from_unknown() {
+        let dir = tempdir().unwrap();
+        let config = gated_tv_config(Duration::from_secs(10));
+        let display = DisplayId("tv".to_owned());
+        let mut runtime = Runtime::new(&config, &dir.path().join("consent.json"), &display);
+        let latest = runtime.latest_grids.clone();
+        let (status_tx, _) = watch::channel(initial_status(&config));
+
+        for (reason, event) in [
+            ("poll_failed", "wear_sampling_source_poll_failed"),
+            ("awaiting_first_poll", "wear_sampling_source_unknown"),
+        ] {
+            let (buffer, _guard) = capture_tracing(tracing::Level::WARN);
+            apply_gate_observation(
+                &mut runtime,
+                &source_gate::SourceGate::Unknown { reason },
+                &status_tx,
+                &latest,
+                &display,
+            );
+
+            let log = traced_output(&buffer);
+            assert!(
+                log.contains(event),
+                "source gate log for {reason} must contain {event}: {log}"
+            );
+        }
+    }
+
     /// Step 2 (RED): the `WearSamplingSourceGate` event must fire
     /// EXACTLY ONCE per full-gate-value change — not per poll. The
     /// spec calls out `unknown -> mismatched -> mismatched -> matched`
@@ -5964,6 +6110,50 @@ mod tests {
         assert!(
             runtime.gate_poller.is_some(),
             "poller MUST spawn once the lifecycle reaches Streaming"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn source_gate_replacing_expectation_invalidates_old_match() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("tv-consent.json");
+        test_tv_consent(&path, "HDMI-A-1");
+        let config = gated_tv_config(Duration::from_secs(10));
+        let display = DisplayId("tv".to_owned());
+        let mut runtime = Runtime::new(&config, &path, &display);
+        let latest = runtime.latest_grids.clone();
+        runtime.state = SamplingState::Streaming;
+        runtime.source_reader = Some(Arc::new(ScriptedSourceReader::new(
+            [],
+            Ok("HDMI4".to_owned()),
+        )));
+        let (status_tx, status) = watch::channel(initial_status(&config));
+        reconcile_gate_poller(&mut runtime, &status_tx);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            runtime.gate_rx.as_mut().unwrap().changed(),
+        )
+        .await
+        .expect("first source poll must complete")
+        .unwrap();
+        drain_gate_changes(&mut runtime, &status_tx, &latest, &display);
+        assert_eq!(
+            status.borrow().source_gate,
+            Some(source_gate::SourceGate::Matched)
+        );
+
+        runtime
+            .display
+            .source_gate_expectation
+            .as_mut()
+            .unwrap()
+            .expected_source = "HDMI2".to_owned();
+        reconcile_gate_poller(&mut runtime, &status_tx);
+
+        assert_eq!(
+            status.borrow().uniform_reason,
+            Some("wear_sampling_source_unknown"),
+            "replacing the expected source must invalidate the old match immediately"
         );
     }
 

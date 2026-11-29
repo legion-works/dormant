@@ -2959,7 +2959,11 @@ gracee_period = "60s"
                 && error.detail.contains("ha_token")),
             "HA sensor without ha_token must be rejected: {errors:?}"
         );
-        assert!(validate(&cfg, &test_capabilities(), &test_creds()).is_empty());
+        let errors = validate(&cfg, &test_capabilities(), &test_creds());
+        assert!(
+            errors.is_empty(),
+            "configured HA token must validate: {errors:?}"
+        );
     }
 
     #[test]

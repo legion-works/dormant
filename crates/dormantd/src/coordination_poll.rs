@@ -2013,6 +2013,66 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn contested_gain_holds_not_owned_until_readback_is_stable() {
+        let mut cfg = config();
+        cfg.coordination.loss_confirmations = 1;
+        cfg.coordination.flap_threshold = 2;
+        cfg.coordination.flap_settle = Duration::from_secs(12);
+        let sink = Arc::new(ScriptedSink::with_inputs(
+            [0x12, 0x11, 0x12, 0x11, 0x11, 0x11, 0x11].map(|code| Ok(Some(code))),
+        ));
+        let (_cfg, _exec, mut ctl, state, cancel) = setup_with_config(cfg, sink);
+        let id = DisplayId("shared".into());
+
+        tick().await;
+        assert!(matches!(
+            ctl.try_recv(),
+            Ok(ControlMsg::OwnershipPoll { .. })
+        ));
+        assert!(matches!(
+            ctl.try_recv(),
+            Ok(ControlMsg::PublishDaemonEvent(_))
+        ));
+
+        for _ in 0..4 {
+            tick().await;
+            let snapshot = state.snapshot();
+            assert!(
+                !snapshot[&id].owned,
+                "a contested panel must stay not-owned"
+            );
+            assert!(
+                snapshot[&id].contested,
+                "raw input changes restart the quiet window"
+            );
+            assert!(
+                ctl.try_recv().is_err(),
+                "contested readback must not trigger a wake"
+            );
+        }
+
+        tick().await;
+        let snapshot = state.snapshot();
+        assert!(
+            !snapshot[&id].contested,
+            "the full quiet window ends the hold"
+        );
+        assert!(
+            !snapshot[&id].owned,
+            "settling alone does not grant ownership"
+        );
+        assert!(ctl.try_recv().is_err());
+
+        tick().await;
+        assert!(state.snapshot()[&id].owned);
+        assert!(matches!(
+            ctl.try_recv(),
+            Ok(ControlMsg::OwnershipPoll { .. })
+        ));
+        cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn stray_not_mine_reading_does_not_poke() {
         // Issue #134 anchor: a single not-mine reading must NOT commit a
         // loss and must NOT trigger a control-channel poke, even after two

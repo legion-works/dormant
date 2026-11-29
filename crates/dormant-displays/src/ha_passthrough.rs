@@ -555,6 +555,24 @@ flag = false
         );
     }
 
+    #[test]
+    fn service_error_tail_preserves_utf8_and_the_latest_diagnostic() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let parser = std::thread::spawn(move || {
+            let tail = std::panic::catch_unwind(|| truncate_body("oldénew", 4)).ok();
+            send.send(tail).unwrap();
+        });
+        let tail = receive
+            .recv_timeout(Duration::from_secs(2))
+            .expect("keep only the latest diagnostic at a UTF-8 boundary: truncation must finish");
+        parser.join().unwrap();
+        assert_eq!(
+            tail.as_deref(),
+            Some("new"),
+            "keep only the latest diagnostic at a UTF-8 boundary"
+        );
+    }
+
     #[tokio::test]
     async fn is_available_2xx_true() {
         let mock = MockServer::start().await;

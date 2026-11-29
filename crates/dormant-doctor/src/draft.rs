@@ -1133,6 +1133,15 @@ mod tests {
     }
 
     #[test]
+    fn scrub_ipv4_literals_does_not_accept_empty_octets() {
+        assert_eq!(
+            scrub_ipv4_literals("version 1..2.3"),
+            "version 1..2.3",
+            "empty octets are not IP addresses"
+        );
+    }
+
+    #[test]
     fn scrub_ipv4_literals_handles_multiple_occurrences() {
         let out = scrub_ipv4_literals("10.0.0.1 and 10.0.0.2");
         assert_eq!(out, "[redacted-ip] and [redacted-ip]");

@@ -3151,6 +3151,42 @@ mod tests {
         join.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn panel_mismatch_discards_only_the_blocked_displays_grid() {
+        let dir = tempdir().unwrap();
+        let consent_path = dir.path().join("panel-consent.json");
+        test_tv_consent(&consent_path, "HDMI-A-1");
+        let mut config = (*gated_tv_config(Duration::from_secs(10))).clone();
+        let display = DisplayId("tv".to_owned());
+        let other_display = DisplayId("oled".to_owned());
+        config.displays.get_mut("tv").unwrap().output_panel = Some("AG326UZD".to_owned());
+        let mut runtime = Runtime::new(&config, &consent_path, &display);
+        runtime.state = SamplingState::Streaming;
+        let (status_tx, _) = watch::channel(initial_status(&config));
+        for id in [&display, &other_display] {
+            replace_latest(
+                &runtime.latest_grids,
+                id,
+                SampledGrid {
+                    grid: dormant_core::spatial_grid::LumaGrid::new(vec![0.5; 16 * 9]).unwrap(),
+                    captured_at: Tick::now(),
+                    phase_at_capture: Phase::Active,
+                },
+            );
+        }
+
+        let reader = PanelReader(Mutex::new(Some("SAM:TV".to_owned())));
+        let mut source = ScriptedCaptureSource::default();
+        assert!(!panel_allows_capture(&mut runtime, &reader, &mut source, &status_tx).await);
+
+        let grids = runtime.latest_grids.read().unwrap();
+        assert!(
+            !grids.contains_key(&display),
+            "a panel mismatch must remove the last sample for the blocked display"
+        );
+        assert!(grids.contains_key(&other_display));
+    }
+
     fn multi_active_config(interval: Duration) -> Arc<Config> {
         let mut config = (*active_config(interval)).clone();
         config.wear.active_sampling.sampled_display = None;

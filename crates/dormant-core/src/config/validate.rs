@@ -751,6 +751,17 @@ pub fn validate_with_input_source_readers(
     let sensor_set: HashSet<&str> = cfg.sensors.keys().map(String::as_str).collect();
     let zone_names: HashSet<&str> = cfg.zones.keys().map(String::as_str).collect();
 
+    if creds.ha_token.is_none() {
+        for (sensor_id, sensor) in &cfg.sensors {
+            if matches!(sensor, super::schema::SensorConfig::Ha(_)) {
+                errors.push(ValidationError {
+                    what: "missing credential".into(),
+                    detail: format!("sensor '{sensor_id}' uses ha but no ha_token is configured"),
+                });
+            }
+        }
+    }
+
     // A held presence state must remain believable for its entire hold. Once
     // the stale timeout wins, the sweeper marks the sensor unavailable and
     // the pending absence hold is discarded.

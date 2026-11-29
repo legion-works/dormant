@@ -498,6 +498,95 @@ mod tests {
     }
 
     #[test]
+    fn process_path_defaults_follow_environment() {
+        use std::process::Command;
+
+        const ROOT: &str = "DORMANT_TEST_PROCESS_PATH_ROOT";
+        let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) else {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "paths::tests::process_path_defaults_follow_environment",
+                ])
+                .env(ROOT, root)
+                .env("XDG_CONFIG_HOME", root.join("config"))
+                .env("XDG_RUNTIME_DIR", root.join("runtime"))
+                .env("XDG_STATE_HOME", root.join("state"))
+                .env("LOCALAPPDATA", root.join("local"))
+                .env("USERNAME", "test-user")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "isolated path test did not pass:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        };
+
+        let config = root.join("config/dormant/config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, "config_version = 1\n").unwrap();
+        assert_eq!(
+            default_config_candidates().first(),
+            Some(&config),
+            "XDG config override must be first"
+        );
+        assert_eq!(
+            resolve_config_path(None).unwrap(),
+            config,
+            "existing XDG config must resolve"
+        );
+        let explicit = root.join("explicit.toml");
+        assert_eq!(
+            resolve_config_path(Some(&explicit)).unwrap(),
+            explicit,
+            "explicit config must win even before it exists"
+        );
+
+        let (state, socket, lock) = match std::env::consts::OS {
+            "windows" => (
+                root.join("local/dormant/state"),
+                PathBuf::from(r"\\.\pipe\dormant-test-user"),
+                root.join("local/dormant/dormant.lock"),
+            ),
+            "macos" => (
+                root.join("state/dormant"),
+                root.join("state/dormant/dormant.sock"),
+                root.join("state/dormant/dormant.lock"),
+            ),
+            _ => (
+                root.join("state/dormant"),
+                root.join("runtime/dormant.sock"),
+                root.join("runtime/dormant.lock"),
+            ),
+        };
+        assert_eq!(state_dir(), state, "state root must follow host precedence");
+        assert_eq!(
+            resolve_socket_path(None),
+            socket,
+            "default IPC endpoint must follow host precedence"
+        );
+        assert_eq!(
+            default_lock_path(),
+            lock,
+            "instance lock must follow host precedence"
+        );
+    }
+
+    #[test]
+    fn injected_state_dir_prefers_xdg_over_home() {
+        assert_eq!(
+            state_dir_from_env(Some("/chosen-state".into()), Some("/home/user".into())),
+            PathBuf::from("/chosen-state/dormant"),
+            "the explicit XDG state override must reach downstream callers",
+        );
+    }
+
+    #[test]
     fn sibling_credentials_beside_config() {
         let p = sibling_credentials(std::path::Path::new("/etc/dormant/config.toml"));
         assert_eq!(p, PathBuf::from("/etc/dormant/credentials.toml"));
@@ -803,6 +892,19 @@ mod tests {
         assert!(
             !p.to_string_lossy().contains(r"DOMAIN\alice"),
             "raw backslash leaked into pipe name: {p:?}"
+        );
+    }
+
+    #[test]
+    fn windows_pipe_name_sanitizes_slash_and_control_characters() {
+        let env = PathEnv {
+            username: Some("DOMAIN/alice\n".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            default_socket_path_with(TargetOs::Windows, &env),
+            PathBuf::from(r"\\.\pipe\dormant-DOMAIN_alice_"),
+            "slash and control characters must not enter the pipe name",
         );
     }
 

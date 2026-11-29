@@ -8776,4 +8776,18 @@ displays = ["panel"]
         assert_eq!(unknown.len(), 1, "only the unknown root needs a warning");
         assert_eq!(unknown[0].key_path, "otherkey");
     }
+
+    #[test]
+    fn degraded_blank_mode_must_be_supported_by_controller() {
+        let errors = validate_str(
+            "config_version = 1\n[displays.panel]\ncontrollers = ['kwin-dpms']\nblank_mode = 'power_off'\ndegraded_mode = 'brightness_zero'\n",
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.what == "unsupported degraded mode"
+                    && error.detail.contains("BrightnessZero")),
+            "unsupported degraded mode must be rejected: {errors:?}"
+        );
+    }
 }

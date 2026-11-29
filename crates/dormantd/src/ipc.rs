@@ -488,8 +488,8 @@ async fn run_pipe(
 }
 
 /// Handle one client connection: read line-delimited JSON, dispatch, write
-/// responses.  Lines are capped at [`MAX_LINE_BYTES`]; oversized lines get an
-/// error response and the connection stays usable.
+/// responses.  Lines are capped at [`MAX_LINE_BYTES`]; an oversized line, like
+/// any other read error, closes the connection without a response.
 #[allow(
     clippy::too_many_lines,
     reason = "IPC variants deliberately remain visible in one exhaustive dispatch match."
@@ -1226,7 +1226,8 @@ where
         // Check if we already have a complete line in buf (from a prior read).
         if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             if pos > MAX_LINE_BYTES {
-                // Drain the oversized line so the connection stays usable.
+                // Remove the oversized line from the buffer. The caller closes
+                // the connection on this error.
                 buf.drain(..=pos);
                 anyhow::bail!("line exceeds maximum length of {MAX_LINE_BYTES} bytes");
             }

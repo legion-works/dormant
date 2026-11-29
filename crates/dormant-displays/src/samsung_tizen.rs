@@ -107,6 +107,11 @@ const WS_PORT: u16 = 8002;
 /// Tizen REST device-info port.
 const REST_PORT: u16 = 8001;
 
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_REST_PORT: u16;
+}
+
 /// WebSocket path template for the remote-control channel.
 const WS_PATH: &str = "/api/v2/channels/samsung.remote.control";
 
@@ -570,7 +575,11 @@ impl TvTransport for RealTvTransport {
     }
 
     async fn get_power_state(&self, host: &str) -> Option<String> {
-        let url = format!("http://{host}:{REST_PORT}{REST_PATH}");
+        #[cfg(not(test))]
+        let port = REST_PORT;
+        #[cfg(test)]
+        let port = TEST_REST_PORT.try_with(|&port| port).unwrap_or(REST_PORT);
+        let url = format!("http://{host}:{port}{REST_PATH}");
         let client = reqwest::Client::builder()
             .timeout(REST_TIMEOUT)
             .build()
@@ -1978,6 +1987,31 @@ mod tests {
         ctrl.wake().await.unwrap();
         let keys = fake.take_sent_keys();
         assert_eq!(keys, vec!["KEY_RETURN"]);
+    }
+
+    #[tokio::test]
+    async fn real_transport_reads_power_state_from_rest() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "device": { "PowerState": "standby" }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let power = TEST_REST_PORT
+            .scope(server.address().port(), probe_power_state("127.0.0.1"))
+            .await;
+
+        assert_eq!(
+            power.as_deref(),
+            Some("standby"),
+            "REST power state must come from the TV response"
+        );
     }
 
     /// T7 fix M1: `panel_identity()` is `"samsung:<host>"` — panel-derived

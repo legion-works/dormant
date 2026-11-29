@@ -2012,6 +2012,48 @@ mod tests {
         assert!(output.is_empty(), "do not send an oversized response");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn events_subscribes_reports_lag_and_ends_when_the_engine_closes() {
+        use dormant_core::rules::{ControlMsg, DaemonEvent};
+        use serde_json::json;
+        use tokio::io::AsyncReadExt as _;
+
+        let (ctl_tx, mut ctl_rx) = mpsc::channel(1);
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        let handler = tokio::spawn(async move { super::handle_events(&ctl_tx, &mut server).await });
+        let Some(ControlMsg::SubscribeEvents(reply)) = ctl_rx.recv().await else {
+            panic!("events must ask the engine for a subscription");
+        };
+        let (events, receiver) = tokio::sync::broadcast::channel(1);
+        events.send(DaemonEvent::ConfigReloaded).unwrap();
+        events.send(DaemonEvent::ConfigReloaded).unwrap();
+        drop(events);
+        reply.send(receiver).unwrap();
+
+        let mut wire = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.read_to_string(&mut wire),
+        )
+        .await
+        .expect("closing the event source must close the client stream")
+        .unwrap();
+        let messages: Vec<serde_json::Value> = wire
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("parse event frame"))
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                json!({"event": "subscribed"}),
+                json!({"event": "stream_lagged", "skipped": 1}),
+                json!({"event": "config_reloaded"}),
+            ],
+            "send the subscription, lag and remaining event in order"
+        );
+        handler.await.unwrap();
+    }
+
     // ── Fix C (#138): exit code stability ─────────────────────────────────
 
     /// `SwitchOutcome::WriteFailed` → `IpcResponse::error(...)` — the error

@@ -8931,4 +8931,15 @@ topic = "shared"
             );
         }
     }
+
+    #[test]
+    fn shared_display_accepts_different_explicit_local_read_and_write_codes() {
+        let errors = validate_str(
+            "config_version = 1\n[displays.panel]\ncontrollers = ['ddcci']\nblank_mode = 'power_off'\nscope = 'shared'\nshared_input_code = 17\nshared_input_write_code = 21\n",
+        );
+        assert!(
+            errors.is_empty(),
+            "an explicit write code alongside its read code must be accepted: {errors:?}"
+        );
+    }
 }

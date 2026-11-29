@@ -1202,6 +1202,17 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_type_error_explains_the_disk_format() {
+        let error = serde_json::from_str::<Fingerprint>("[]").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("a fingerprint object `{len, hash64}` or the bare string \"unreadable\""),
+            "a bad fingerprint type must report the supported disk format: {error}"
+        );
+    }
+
+    #[test]
     fn record_discount_atomic_and_idempotent() {
         let dir = tempfile::tempdir().unwrap();
         record_discount(dir.path(), 42);

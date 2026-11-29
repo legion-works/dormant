@@ -457,6 +457,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stderr_tail_does_not_split_a_multibyte_character() {
+        let tail = std::panic::catch_unwind(|| truncate_utf8("xéyz".as_bytes(), 3)).ok();
+        assert_eq!(
+            tail.as_deref(),
+            Some("yz"),
+            "stderr tail must advance to the next UTF-8 boundary without panicking"
+        );
+    }
+
     /// Must 1 — stderr pipe deadlock. A flood of >pipe-buffer bytes to stderr
     /// without concurrent draining used to wedge `child.wait()` and trip the
     /// timeout for an otherwise-successful command. With the concurrent drain

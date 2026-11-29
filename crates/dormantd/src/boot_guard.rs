@@ -1558,6 +1558,38 @@ mod tests {
     }
 
     #[test]
+    fn prepare_retries_the_operator_config_after_a_quiet_period() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_bytes = b"config_version = 1\n";
+        let config = write_config(dir.path(), config_bytes);
+        let creds = dir.path().join("credentials.toml");
+        let state_dir = dir.path().join("state");
+        let fp = fingerprint_bytes(config_bytes);
+        let previous = now_epoch_s() - CRASH_LOOP_WINDOW.as_secs() - 1;
+        let mut state = state_with(vec![entry(previous, fp, 101)]);
+        state.rollback_active = true;
+        state.rolled_back_from = Some(fp);
+        write_atomic_json(&state_dir, CRASH_LOOP_FILE, &state).unwrap();
+        std::fs::write(
+            lkg_path(&state_dir),
+            b"config_version = 1\n# previously stable\n",
+        )
+        .unwrap();
+
+        let plan = prepare(&config, &creds, &state_dir, Strictness::Warn, true);
+
+        assert_eq!(plan.chosen_config, config);
+        assert!(
+            matches!(plan.deferred_events.as_slice(), [DeferredEvent::RollbackRetry { message }]
+                if plan.pending_message.as_ref() == Some(message)),
+            "quiet retry must surface the same warning in the event and pending banner"
+        );
+        let state = load_crash_loop_state(&state_dir);
+        assert!(!state.rollback_active);
+        assert_eq!(state.rolled_back_from, None);
+    }
+
+    #[test]
     fn prepare_counted_rollback_writes_state_and_chooses_lkg() {
         let dir = tempfile::tempdir().unwrap();
         let config_bytes = b"config_version = 1\nbroken = true\n";

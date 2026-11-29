@@ -821,19 +821,19 @@ pub mod mqtt_transport {
                         // Other early events — keep retrying. We do NOT
                         // attempt to forward records until ConnAck lands.
                         tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(self.backoff_max);
+                        backoff = next_backoff(backoff, self.backoff_max);
                         continue 'connect_loop;
                     }
                     Ok(Err(_)) => {
                         tracing::debug!(event = "publish_connect_error");
                         tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(self.backoff_max);
+                        backoff = next_backoff(backoff, self.backoff_max);
                         continue 'connect_loop;
                     }
                     Err(_) => {
                         tracing::debug!(event = "publish_connect_timeout");
                         tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(self.backoff_max);
+                        backoff = next_backoff(backoff, self.backoff_max);
                         continue 'connect_loop;
                     }
                 }
@@ -975,7 +975,7 @@ pub mod mqtt_transport {
                 }
                 // Dropped — reconnect with backoff.
                 tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(self.backoff_max);
+                backoff = next_backoff(backoff, self.backoff_max);
             }
         }
     }
@@ -990,6 +990,22 @@ pub mod mqtt_transport {
         async fn poll_event(&mut self) -> Result<Event, ConnectionError> {
             self.poll().await
         }
+    }
+
+    fn next_backoff(current: Duration, max: Duration) -> Duration {
+        (current * 2).min(max)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn reconnect_backoff_doubles_until_capped() {
+        let max = Duration::from_secs(5);
+        assert_eq!(
+            next_backoff(Duration::from_millis(100), max),
+            Duration::from_millis(200),
+            "a retry must double its delay"
+        );
+        assert_eq!(next_backoff(Duration::from_secs(4), max), max);
     }
 
     /// Event-loop drain until a [`Packet::PubAck`] lands for the most

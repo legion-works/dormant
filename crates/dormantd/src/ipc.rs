@@ -1602,6 +1602,57 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn legacy_wear_requests_require_at_most_one_selected_display() {
+        use dormant_core::ipc_proto::WearSamplingStatus;
+
+        let registry = crate::active_sampler::SharedSamplerRegistry::default();
+        let gate = ConsentGate::default();
+        for count in 0..=2 {
+            let selected: super::SelectedDisplays = Arc::new(move || {
+                ["oled-a", "tv"]
+                    .into_iter()
+                    .take(count)
+                    .map(str::to_owned)
+                    .collect()
+            });
+            let responses = [
+                (
+                    "enable",
+                    super::handle_wear_enable_unit(&registry, &selected, &consent_outputs(), &gate)
+                        .await,
+                ),
+                (
+                    "status",
+                    super::handle_wear_status_unit(&registry, &selected),
+                ),
+                (
+                    "disable",
+                    super::handle_wear_disable_unit(&registry, false, &selected).await,
+                ),
+            ];
+            for (action, response) in responses {
+                if count == 2 {
+                    assert_eq!(
+                        response.error.as_deref(),
+                        Some(
+                            "E_CONFIG_INVALID: multiple displays configured — use the per-display request"
+                        ),
+                        "legacy {action} must require an explicit display when two are selected"
+                    );
+                } else {
+                    assert_eq!(
+                        response.wear_sampling,
+                        Some(WearSamplingStatus::Error(
+                            "wear_sampling_unsupported".to_owned()
+                        )),
+                        "legacy {action} must allow {count} selected displays without a sampler"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn sampler_status_views_keep_two_display_lifecycles_independent() {
         let now = dormant_core::types::Tick::now();

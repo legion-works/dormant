@@ -54,21 +54,7 @@ pub fn config_watcher(config_path: &Path) -> Result<ConfigWatcher> {
 
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         let Ok(event) = res else { return };
-        if !matches!(
-            event.kind,
-            EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
-        ) {
-            return;
-        }
-        // Fire only for the file we care about. If the event carries no
-        // paths, fire anyway (better a spurious reload than a missed one).
-        let relevant = event.paths.is_empty()
-            || event.paths.iter().any(|p| {
-                p == &target
-                    || (target_name.is_some()
-                        && p.file_name().map(std::ffi::OsString::from) == target_name)
-            });
-        if relevant {
+        if is_config_change(&event, &target, target_name.as_deref()) {
             let _ = tx.blocking_send(());
         }
     })
@@ -84,6 +70,25 @@ pub fn config_watcher(config_path: &Path) -> Result<ConfigWatcher> {
         _watcher: Some(watcher),
         rx,
     })
+}
+
+fn is_config_change(
+    event: &notify::Event,
+    target: &Path,
+    target_name: Option<&std::ffi::OsStr>,
+) -> bool {
+    if !matches!(
+        event.kind,
+        EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
+    ) {
+        return false;
+    }
+    // Reload on a pathless change because its source is unknown.
+    event.paths.is_empty()
+        || event
+            .paths
+            .iter()
+            .any(|p| p == target || (target_name.is_some() && p.file_name() == target_name))
 }
 
 /// A suppressed watcher whose receiver will never fire (test seam).
@@ -606,6 +611,58 @@ topic = "zigbee2mqtt/desk"
                 "desk"
             )
             .reported
+        );
+    }
+}
+
+#[cfg(test)]
+mod watcher_tests {
+    use super::*;
+    use notify::event::{AccessKind, CreateKind, ModifyKind, RemoveKind};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn watcher_filters_events_by_kind_and_config_path() {
+        let target = Path::new("canonical.toml");
+        let alias = Some(OsStr::new("config.toml"));
+        let create = EventKind::Create(CreateKind::File);
+        let by_path = |kind, path: &str| notify::Event::new(kind).add_path(PathBuf::from(path));
+
+        assert!(
+            is_config_change(&by_path(create, "canonical.toml"), target, alias),
+            "a canonical path match must reload even if the names differ"
+        );
+        assert!(
+            is_config_change(
+                &by_path(EventKind::Modify(ModifyKind::Any), "config.toml"),
+                target,
+                alias
+            ),
+            "a watched filename match must reload even if the paths differ"
+        );
+        assert!(
+            is_config_change(
+                &notify::Event::new(EventKind::Remove(RemoveKind::File)),
+                target,
+                alias
+            ),
+            "a pathless change must reload"
+        );
+        assert!(
+            !is_config_change(&by_path(create, "unrelated.toml"), target, alias),
+            "an unrelated file change must not reload"
+        );
+        assert!(
+            !is_config_change(&by_path(create, ".."), target, None),
+            "two missing filenames must not count as a filename match"
+        );
+        assert!(
+            !is_config_change(
+                &by_path(EventKind::Access(AccessKind::Any), "canonical.toml"),
+                target,
+                alias
+            ),
+            "access to the watched file must not reload"
         );
     }
 }

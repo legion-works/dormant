@@ -230,17 +230,24 @@ mod tests {
             .route("/doctor/exercise/{display}", post(post_exercise))
             .with_state(state);
 
-        let response = app
-            .oneshot(
-                Request::post("/doctor/exercise/missing")
-                    .header("content-type", "application/json")
-                    .body(Body::from("{}"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        for _ in 0..2 {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post("/doctor/exercise/missing")
+                        .header("content-type", "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
 
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "an unknown display must return 404 and not keep the exercise guard"
+            );
+        }
     }
 
     #[tokio::test]

@@ -263,6 +263,24 @@ mod tests {
     use proptest::prelude::*;
 
     #[test]
+    fn srgb_transfer_matches_endpoints_and_knee() {
+        for (encoded, expected, tolerance) in [
+            (0.0, 0.0, f32::EPSILON),
+            (0.04044, 0.003_130_031, 1e-9),
+            (0.04045, 0.003_130_805, 1e-9),
+            (0.04046, 0.003_131_595, 3e-9),
+            (0.5, 0.214_041_14, f32::EPSILON),
+            (1.0, 1.0, f32::EPSILON),
+        ] {
+            let linear = srgb_to_linear(encoded);
+            assert!(
+                (linear - expected).abs() < tolerance,
+                "sRGB {encoded}: expected linear {expected}, got {linear}"
+            );
+        }
+    }
+
+    #[test]
     fn resample_area_identity_is_exact() {
         let values: Vec<f32> = (0_u16..144).map(|value| f32::from(value) / 10.0).collect();
         assert_eq!(resample_area(&values, 9, 16, 9, 16), Some(values));
@@ -275,6 +293,48 @@ mod tests {
             let result = resample_area(&values, rows, cols, 9, 16).unwrap();
             assert!(result.iter().all(|value| (*value - 0.375).abs() < 1e-6));
         }
+    }
+
+    #[test]
+    fn resample_area_weights_partial_rows_and_columns() {
+        for (src_rows, src_cols, dst_rows, dst_cols) in [(1, 3, 1, 2), (3, 1, 2, 1)] {
+            let output = resample_area(&[0.0, 3.0, 6.0], src_rows, src_cols, dst_rows, dst_cols);
+            assert_eq!(
+                output.as_deref(),
+                Some([1.0, 5.0].as_slice()),
+                "{src_rows}x{src_cols} to {dst_rows}x{dst_cols} must resample with one unchanged axis"
+            );
+        }
+        let output = resample_area(&[0.0, 3.0, 6.0, 9.0, 12.0, 15.0], 2, 3, 3, 2);
+        assert_eq!(
+            output.as_deref(),
+            Some([1.0, 5.0, 5.5, 9.5, 10.0, 14.0].as_slice()),
+            "a 2x3 to 3x2 resample must preserve asymmetric overlap weights"
+        );
+    }
+
+    #[test]
+    fn resample_area_rejects_zero_dimensions_and_malformed_values() {
+        assert_eq!(
+            resample_area(&[], 0, 1, 1, 1),
+            None,
+            "a source with zero rows cannot supply any luma"
+        );
+        assert_eq!(
+            resample_area(&[0.0], 1, 1, 1, 0),
+            None,
+            "a destination with zero columns cannot hold any luma"
+        );
+        assert_eq!(
+            resample_area(&[0.0, 1.0], 1, 1, 1, 1),
+            None,
+            "a surplus source cell must be rejected even for identity resampling"
+        );
+        assert_eq!(
+            resample_area(&[f32::INFINITY], 1, 1, 1, 1),
+            None,
+            "non-finite source luma must be rejected even for identity resampling"
+        );
     }
 
     #[test]
@@ -317,18 +377,18 @@ mod tests {
 
     #[test]
     fn reduce_rgba8_matches_srgb_branch_boundary() {
-        let low = [10_u8, 10, 10, 255];
-        let high = [11_u8, 11, 11, 255];
-        for pixel in [low, high] {
+        for (pixel, expected) in [
+            ([10_u8, 10, 10, 255], 0.003_035_27),
+            ([11_u8, 11, 11, 255], 0.003_346_536),
+        ] {
             let rgba = pixel.repeat(16 * 9);
             let grid = reduce_rgba8_to_luma_grid(&rgba, 16, 9, 64, 9, 16).unwrap();
-            let channel = f32::from(rgba[0]) / 255.0;
-            let expected = if channel <= 0.04045 {
-                channel / 12.92
-            } else {
-                ((channel + 0.055) / 1.055).powf(2.4)
-            };
-            assert!((grid.cells[0] - expected).abs() < 1e-6);
+            assert!(
+                (grid.cells[0] - expected).abs() < 1e-8,
+                "RGBA8 gray {} must have linear luma {expected}, got {}",
+                pixel[0],
+                grid.cells[0]
+            );
         }
     }
 
@@ -348,15 +408,31 @@ mod tests {
 
     #[test]
     fn reduce_rgba8_covers_non_divisible_source_dimensions() {
-        let mut rgba = vec![0_u8; 17 * 10 * 4];
-        for row in 0..10 {
-            for col in 0..17 {
-                let offset = (row * 17 + col) * 4;
-                rgba[offset..offset + 4].copy_from_slice(&[255, 255, 255, 255]);
-            }
+        let mut rgba = [0, 0, 0, 255].repeat(35 * 20);
+        for (x, y, pixel) in [
+            (2, 2, [255, 255, 255, 255]),
+            (3, 2, [255, 0, 0, 255]),
+            (2, 3, [0, 255, 0, 255]),
+            (3, 3, [0, 0, 255, 255]),
+            (34, 19, [255, 255, 255, 255]),
+        ] {
+            let offset = (y * 35 + x) * 4;
+            rgba[offset..offset + 4].copy_from_slice(&pixel);
         }
-        let grid = reduce_rgba8_to_luma_grid(&rgba, 17, 10, 17 * 4, 9, 16).unwrap();
-        assert!(grid.cells.iter().all(|value| (*value - 1.0).abs() < 1e-6));
+        let grid = reduce_rgba8_to_luma_grid(&rgba, 35, 20, 140, 9, 16).unwrap();
+        let mut expected = [0.0; 144];
+        expected[0] = 1.0 / 9.0;
+        expected[1] = 0.2126 / 6.0;
+        expected[16] = 0.7152 / 6.0;
+        expected[17] = 0.0722 / 4.0;
+        expected[143] = 0.25;
+        assert_eq!(grid.cells.len(), expected.len());
+        for (cell, (actual, expected)) in grid.cells.iter().zip(expected).enumerate() {
+            assert!(
+                (actual - expected).abs() < 1e-7,
+                "35x20 pixel placement: cell {cell} expected {expected}, got {actual}"
+            );
+        }
     }
 
     #[test]
@@ -387,6 +463,26 @@ mod tests {
         assert!(reduce_rgba8_to_luma_grid(&rgba[..rgba.len() - 1], 16, 9, 64, 9, 16).is_err());
         assert!(reduce_rgba8_to_luma_grid(&rgba, 16, 9, 63, 9, 16).is_err());
         assert!(reduce_rgba8_to_luma_grid(&rgba, 16, 9, 64, 0, 16).is_err());
+    }
+
+    #[test]
+    fn reduce_rgba8_reports_which_dimension_is_invalid() {
+        for (width, height, rows, cols) in
+            [(0, 9, 9, 16), (16, 0, 9, 16), (16, 9, 0, 16), (16, 9, 9, 0)]
+        {
+            assert_eq!(
+                reduce_rgba8_to_luma_grid(&[], width, height, 64, rows, cols),
+                Err(GridError::InvalidDimensions),
+                "zero dimension in {width}x{height} input, {rows}x{cols} grid"
+            );
+        }
+        for (rows, cols) in [(8, 16), (9, 15)] {
+            assert_eq!(
+                reduce_rgba8_to_luma_grid(&[], 16, 9, 64, rows, cols),
+                Err(GridError::InvalidOutputDimensions { rows, cols }),
+                "unsupported output dimensions {rows}x{cols}"
+            );
+        }
     }
 
     #[test]

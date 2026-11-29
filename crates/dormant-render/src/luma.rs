@@ -195,10 +195,10 @@ pub enum LumaScanError {
 #[cfg(test)]
 mod tests {
     use super::{LumaCache, WearTag, flat_grid_for_tag, linear_luma, srgb_to_linear};
-    use dormant_core::spatial_grid::{LUMA_GRID_COLS, LUMA_GRID_ROWS};
+    use dormant_core::spatial_grid::{LUMA_GRID_COLS, LUMA_GRID_ROWS, reduce_rgba8_to_luma_grid};
     use image::{ImageBuffer, Rgba};
     use std::fs;
-    use std::time::Duration;
+    use std::time::{Duration, UNIX_EPOCH};
     use tempfile::tempdir;
 
     #[test]
@@ -267,6 +267,42 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn scanner_and_frame_reduction_agree_on_linear_alpha_and_cell_edges() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("colored-edges.png");
+        let rgba = ImageBuffer::from_fn(64, 36, |x, y| {
+            Rgba(match (x, y) {
+                (3, 3) => [64_u8, 128, 192, 128],
+                (4, 3) => [64, 128, 192, 255],
+                (3, 4) => [64, 128, 192, 0],
+                (63, 35) => [0, 255, 0, 255],
+                _ => [0, 0, 0, 255],
+            })
+        });
+        rgba.save(&path).unwrap();
+        let scanned = LumaCache::new().scan_path(&path).unwrap();
+        let reduced = reduce_rgba8_to_luma_grid(rgba.as_raw(), 64, 36, 256, 9, 16).unwrap();
+
+        let mut expected = [0.0; 144];
+        expected[0] = 0.102_069_22 / 16.0;
+        expected[1] = 0.203_341_02 / 16.0;
+        expected[143] = 0.7152 / 16.0;
+        for (cell, expected) in expected.into_iter().enumerate() {
+            let scanned = scanned.cells[cell];
+            let reduced = reduced.cells[cell];
+            assert!(
+                (scanned - expected).abs() < 1e-7,
+                "screensaver cell {cell}: expected linear-alpha mean {expected}, got {scanned}"
+            );
+            assert!(
+                (reduced - scanned).abs() < 1e-7,
+                "active frame cell {cell}: expected screensaver mean {scanned}, got {reduced}"
+            );
+        }
+    }
+
     #[test]
     fn scanner_handles_images_smaller_than_the_luma_grid() {
         let dir = tempdir().unwrap();
@@ -310,6 +346,57 @@ mod tests {
         let second = cache.scan_path(&path).unwrap();
         assert_ne!(first, second);
     }
+
+    #[test]
+    fn cache_reuses_same_mtime_through_canonical_path_only() {
+        let dir = tempdir().unwrap();
+        let first = dir.path().join("first.png");
+        let second = dir.path().join("second.png");
+        let subdir = dir.path().join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        let alias = subdir.join("..").join("first.png");
+        let mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for (path, rgba) in [(&first, [0_u8, 0, 0, 255]), (&second, [255, 255, 255, 255])] {
+            ImageBuffer::from_pixel(16, 9, Rgba(rgba))
+                .save(path)
+                .unwrap();
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        }
+        assert_eq!(
+            fs::metadata(&first).unwrap().modified().unwrap(),
+            fs::metadata(&second).unwrap().modified().unwrap(),
+            "fixture paths must have the same mtime"
+        );
+
+        let cache = LumaCache::new();
+        let dark = cache.scan_path(&first).unwrap();
+        let bright = cache.scan_path(&second).unwrap();
+        assert_ne!(
+            dark, bright,
+            "different image paths with the same mtime must not share a cache entry"
+        );
+
+        fs::write(&first, b"not a PNG").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&first)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        let cached = cache
+            .scan_path(&alias)
+            .expect("a matching canonical path and mtime must bypass decoding");
+        assert_eq!(
+            cached, dark,
+            "the alias must return the original cached grid"
+        );
+    }
+
     #[test]
     fn scanner_returns_error_when_file_vanishes_between_scans() {
         let dir = tempdir().unwrap();

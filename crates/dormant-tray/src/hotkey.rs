@@ -575,6 +575,54 @@ mod tests {
         fn request_quit(&self) {}
     }
 
+    #[derive(Default)]
+    struct RecordingCapabilities(StdMutex<Vec<dormant_core::ipc_proto::IpcRequest>>);
+
+    impl DispatchCapabilities for RecordingCapabilities {
+        fn send_ipc(
+            &self,
+            _: &Path,
+            request: &dormant_core::ipc_proto::IpcRequest,
+        ) -> anyhow::Result<()> {
+            self.0.lock().unwrap().push(request.clone());
+            Ok(())
+        }
+
+        fn open_web(&self, _: u16) -> anyhow::Result<()> {
+            panic!("a switch hotkey must not open the web UI")
+        }
+
+        fn request_quit(&self) {
+            panic!("a switch hotkey must not quit the tray");
+        }
+    }
+
+    #[tokio::test]
+    async fn switch_hotkey_dispatches_the_current_reported_target() {
+        let socket = Path::new("unused");
+        let mut tray = TrayState::new(socket.into());
+        tray.snapshot = Some(snap_with_kvm(kvm_status("Meta+F12", &["monitor"])));
+        tray.unreachable = false;
+        let (_refresh, changed) = watch::channel(());
+        let manager =
+            HotkeyManager::new(Arc::new(tokio::sync::Mutex::new(tray)), changed, None, None);
+        let recorded = Arc::new(RecordingCapabilities::default());
+        let capabilities: Arc<dyn DispatchCapabilities> = recorded.clone();
+
+        manager
+            .dispatch_action(switch_to_local_action("monitor"), socket, &capabilities)
+            .await;
+
+        assert!(
+            matches!(
+                recorded.0.lock().unwrap().as_slice(),
+                [dormant_core::ipc_proto::IpcRequest::SwitchToLocal { display, force: false }]
+                    if display == "monitor"
+            ),
+            "a switch hotkey must send one non-forced switch for its reported display"
+        );
+    }
+
     /// Spawn a manager and immediately publish a snapshot on its watch
     /// channel so the manager processes it.
     async fn start_manager(

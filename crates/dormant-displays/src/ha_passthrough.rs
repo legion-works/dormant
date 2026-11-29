@@ -455,6 +455,22 @@ flag = false
     }
 
     #[tokio::test]
+    async fn controller_advertises_its_name_and_configured_modes() {
+        let server = MockServer::start().await;
+        let controller = test_controller(&server);
+        assert_eq!(
+            controller.name(),
+            "ha-passthrough",
+            "report the Home Assistant controller name"
+        );
+        assert_eq!(
+            controller.supported_modes(),
+            vec![BlankMode::PowerOff],
+            "advertise the configured blank modes"
+        );
+    }
+
+    #[tokio::test]
     async fn blank_with_trailing_slash_base_url() {
         // Trailing slash on base_url must be trimmed so the path doesn't
         // become `//api/services/...`.
@@ -499,6 +515,17 @@ flag = false
     }
 
     #[tokio::test]
+    async fn debug_identifies_the_controller_without_the_bearer_token() {
+        let server = MockServer::start().await;
+        let debug = format!("{:?}", test_controller(&server));
+        assert!(
+            debug.contains("HaPassthroughController") && debug.contains("***"),
+            "debug output must identify the controller and show a redacted token"
+        );
+        assert!(!debug.contains("test-token"));
+    }
+
+    #[tokio::test]
     async fn non_2xx_maps_cmdfailure_with_status() {
         let mock = MockServer::start().await;
 
@@ -525,6 +552,24 @@ flag = false
             err.error.contains("Service Unavailable"),
             "error should contain body tail: {}",
             err.error
+        );
+    }
+
+    #[test]
+    fn service_error_tail_preserves_utf8_and_the_latest_diagnostic() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let parser = std::thread::spawn(move || {
+            let tail = std::panic::catch_unwind(|| truncate_body("oldénew", 4)).ok();
+            send.send(tail).unwrap();
+        });
+        let tail = receive
+            .recv_timeout(Duration::from_secs(2))
+            .expect("keep only the latest diagnostic at a UTF-8 boundary: truncation must finish");
+        parser.join().unwrap();
+        assert_eq!(
+            tail.as_deref(),
+            Some("new"),
+            "keep only the latest diagnostic at a UTF-8 boundary"
         );
     }
 

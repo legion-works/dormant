@@ -1025,6 +1025,7 @@ mod tests {
         /// Scripted [`DisplayController::read_usage_hours`] response — used
         /// by the T5 chain-walk test (test 2).
         usage_hours: Option<u32>,
+        sampled_state: Option<PanelState>,
         /// Scripted [`DisplayController::panel_identity`] response — used
         /// by the T7 chain-walk test.
         panel_identity: Option<String>,
@@ -1037,6 +1038,7 @@ mod tests {
         /// Scripted [`DisplayController::write_input_source`] responses.
         input_source_writes: VecDeque<Result<(), CmdFailure>>,
         power_checks: VecDeque<Result<bool, String>>,
+        command_input_source: Option<u8>,
     }
 
     impl FakeController {
@@ -1243,6 +1245,10 @@ mod tests {
             self.inner.lock().unwrap().usage_hours
         }
 
+        async fn read_state_sampled(&self) -> Option<PanelState> {
+            self.inner.lock().unwrap().sampled_state.clone()
+        }
+
         async fn read_input_source_sampled(&self) -> Result<Option<u8>, String> {
             self.inner
                 .lock()
@@ -1256,6 +1262,10 @@ mod tests {
             let mut state = self.inner.lock().unwrap();
             state.log.push((self.name.to_string(), "ensure_powered_on"));
             state.power_checks.pop_front().unwrap_or(Ok(false))
+        }
+
+        async fn read_input_source(&self) -> Result<Option<u8>, String> {
+            Ok(self.inner.lock().unwrap().command_input_source)
         }
 
         async fn write_input_source(&self, _target: InputSourceTarget) -> Result<(), CmdFailure> {
@@ -2106,6 +2116,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn command_input_source_chain_walks_to_reader_at_command_priority() {
+        let first = FakeController::new("no-readback", vec![]);
+        let second = FakeController::new("reader", vec![]);
+        second.inner.lock().unwrap().command_input_source = Some(17);
+        second.push_input_source(Ok(Some(19)));
+        let (exec, _) = executor_with(vec![first, second], default_retry());
+
+        assert_eq!(
+            exec.read_input_source().await.unwrap(),
+            Some(17),
+            "command-priority readback must return the fallback controller's input"
+        );
+    }
+
+    #[tokio::test]
     async fn input_source_chain_returns_reader_error() {
         let reader = FakeController::new("reader", vec![BlankMode::PowerOff]);
         reader.push_input_source(Err("read failed".into()));
@@ -2166,6 +2191,32 @@ mod tests {
 
         assert_eq!(failure.controller, "first");
         assert_eq!(next.count_op("write_input_source"), 0);
+    }
+
+    #[tokio::test]
+    async fn reprobe_attempts_the_whole_chain_and_returns_the_last_error() {
+        let first = FakeController::new("first", vec![]);
+        let last = FakeController::new("last", vec![]);
+        first.set_probe_result(Err(DormantError::DisplayIo {
+            controller: "first".into(),
+            detail: "first failure".into(),
+        }));
+        last.set_probe_result(Err(DormantError::DisplayIo {
+            controller: "last".into(),
+            detail: "last failure".into(),
+        }));
+        let (exec, _) = executor_with(vec![first.clone(), last.clone()], default_retry());
+
+        let error = exec
+            .reprobe()
+            .await
+            .expect_err("a reprobe with no successful controller must fail");
+        assert!(
+            error.contains("last failure"),
+            "expected last failure: {error}"
+        );
+        assert_eq!(first.count_op("reprobe"), 1);
+        assert_eq!(last.count_op("reprobe"), 1);
     }
 
     // ── T7 fix M1: panel_identity chain-walk ─────────────────────────────────
@@ -2913,6 +2964,24 @@ mod tests {
             elapsed >= Duration::from_millis(20),
             "read_state must have actually waited for the held lock, not \
              raced past it: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sampled_panel_state_reaches_a_controller_that_can_read_it() {
+        let unsupported = FakeController::new("unsupported", vec![]);
+        let reader = FakeController::new("reader", vec![]);
+        let state = PanelState {
+            power: None,
+            brightness: Some(37),
+        };
+        reader.inner.lock().unwrap().sampled_state = Some(state.clone());
+        let (exec, _) = executor_with(vec![unsupported, reader], default_retry());
+
+        assert_eq!(
+            exec.read_state_sampled().await,
+            Some(state),
+            "a successful fallback sample must propagate to the caller"
         );
     }
 

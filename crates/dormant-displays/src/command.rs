@@ -120,10 +120,7 @@ impl CommandController {
                             local.extend_from_slice(&chunk[..n]);
                             // Bound the buffer to the last STDERR_DRAIN_CAP
                             // bytes — the tail is what carries the diagnostic.
-                            if local.len() > STDERR_DRAIN_CAP {
-                                let drop = local.len() - STDERR_DRAIN_CAP;
-                                local.drain(..drop);
-                            }
+                            cap_stderr_tail(&mut local);
                         }
                     }
                 }
@@ -227,6 +224,13 @@ impl DisplayController for CommandController {
     }
 }
 
+fn cap_stderr_tail(bytes: &mut Vec<u8>) {
+    if bytes.len() > STDERR_DRAIN_CAP {
+        let drop = bytes.len() - STDERR_DRAIN_CAP;
+        bytes.drain(..drop);
+    }
+}
+
 /// Keep the last `max` *characters* (best-effort) of `bytes` as valid UTF-8.
 ///
 /// "Tail" semantics: the end of stderr usually carries the diagnostic that
@@ -326,6 +330,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn configured_commands_are_available_to_the_executor() {
+        let controller = CommandController::new(
+            shell::ok(),
+            shell::ok(),
+            vec![BlankMode::PowerOff],
+            Duration::from_secs(5),
+        );
+        assert!(
+            controller.is_available().await,
+            "configured commands must be eligible for executor fallback"
+        );
+    }
+
+    #[tokio::test]
     async fn exit1_err_with_code_and_stderr() {
         let c = CommandController::new(
             shell::stderr_then_exit("boom", 7),
@@ -350,6 +368,22 @@ mod tests {
             "error should include stderr tail: {}",
             err.error
         );
+    }
+
+    #[tokio::test]
+    async fn wake_runs_the_configured_wake_command_and_reports_failure() {
+        let controller = CommandController::new(
+            shell::ok(),
+            shell::stderr_then_exit("wake-fixture", 19),
+            vec![BlankMode::PowerOff],
+            Duration::from_secs(5),
+        );
+        let failure = controller
+            .wake()
+            .await
+            .expect_err("a failed wake command must not report success");
+        assert!(failure.error.contains("exit code 19"));
+        assert!(failure.error.contains("wake-fixture"));
     }
 
     #[tokio::test]
@@ -378,6 +412,22 @@ mod tests {
         assert!(err.error.contains("not in declared modes"));
     }
 
+    #[test]
+    fn stderr_drain_bounds_memory_and_retains_the_tail() {
+        let tail = vec![b't'; STDERR_DRAIN_CAP];
+        let mut stderr = vec![b'p'; 1024];
+        stderr.extend_from_slice(&tail);
+
+        cap_stderr_tail(&mut stderr);
+
+        assert_eq!(
+            stderr.len(),
+            STDERR_DRAIN_CAP,
+            "the stderr buffer must stay bounded"
+        );
+        assert_eq!(stderr, tail);
+    }
+
     #[tokio::test]
     async fn stderr_tail_keeps_last_200_chars() {
         // A long failing command: the tail of stderr (the diagnostic that
@@ -404,6 +454,16 @@ mod tests {
             stderr_chunk.len() <= STDERR_TAIL,
             "stderr chunk should be <= {STDERR_TAIL} chars, got {}",
             stderr_chunk.len()
+        );
+    }
+
+    #[test]
+    fn stderr_tail_does_not_split_a_multibyte_character() {
+        let tail = std::panic::catch_unwind(|| truncate_utf8("xéyz".as_bytes(), 3)).ok();
+        assert_eq!(
+            tail.as_deref(),
+            Some("yz"),
+            "stderr tail must advance to the next UTF-8 boundary without panicking"
         );
     }
 

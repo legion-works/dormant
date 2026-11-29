@@ -107,6 +107,11 @@ const WS_PORT: u16 = 8002;
 /// Tizen REST device-info port.
 const REST_PORT: u16 = 8001;
 
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_REST_PORT: u16;
+}
+
 /// WebSocket path template for the remote-control channel.
 const WS_PATH: &str = "/api/v2/channels/samsung.remote.control";
 
@@ -570,7 +575,11 @@ impl TvTransport for RealTvTransport {
     }
 
     async fn get_power_state(&self, host: &str) -> Option<String> {
-        let url = format!("http://{host}:{REST_PORT}{REST_PATH}");
+        #[cfg(not(test))]
+        let port = REST_PORT;
+        #[cfg(test)]
+        let port = TEST_REST_PORT.try_with(|&port| port).unwrap_or(REST_PORT);
+        let url = format!("http://{host}:{port}{REST_PATH}");
         let client = reqwest::Client::builder()
             .timeout(REST_TIMEOUT)
             .build()
@@ -1664,6 +1673,7 @@ struct FakeTvTransport {
     /// simulates a stale socket: the key send returned `Ok` at the TCP
     /// level but no frame arrives afterward (the #208 silent-drop window).
     liveness_results: StdMutex<Vec<bool>>,
+    liveness_deadline: StdMutex<Option<tokio::time::Instant>>,
 }
 
 #[allow(dead_code)]
@@ -1743,8 +1753,9 @@ impl TvTransport for FakeTvTransport {
         self.connect_default.lock().unwrap().unwrap_or(true)
     }
 
-    async fn socket_alive_after_send(&self, _deadline: tokio::time::Instant) -> bool {
+    async fn socket_alive_after_send(&self, deadline: tokio::time::Instant) -> bool {
         self.call_log.lock().unwrap().push("liveness");
+        *self.liveness_deadline.lock().unwrap() = Some(deadline);
         let mut results = self.liveness_results.lock().unwrap();
         if results.is_empty() {
             true
@@ -1980,6 +1991,31 @@ mod tests {
         assert_eq!(keys, vec!["KEY_RETURN"]);
     }
 
+    #[tokio::test]
+    async fn real_transport_reads_power_state_from_rest() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "device": { "PowerState": "standby" }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let power = TEST_REST_PORT
+            .scope(server.address().port(), probe_power_state("127.0.0.1"))
+            .await;
+
+        assert_eq!(
+            power.as_deref(),
+            Some("standby"),
+            "REST power state must come from the TV response"
+        );
+    }
+
     /// T7 fix M1: `panel_identity()` is `"samsung:<host>"` — panel-derived
     /// (keyed on the TV's network endpoint), not config-derived, so a
     /// `[displays.*]` rename does not orphan the wear ledger.
@@ -1988,6 +2024,23 @@ mod tests {
         let fake = Arc::new(FakeTvTransport::new());
         let ctrl = test_controller(fake);
         assert_eq!(ctrl.panel_identity().as_deref(), Some("samsung:192.0.2.7"));
+    }
+
+    #[test]
+    fn debug_identifies_tizen_without_the_connection_token() {
+        let controller = SamsungTizenController::with_transport(
+            "127.0.0.1".into(),
+            "fixture-tv-token".into(),
+            None,
+            false,
+            Arc::new(FakeTvTransport::new()),
+        );
+        let debug = format!("{controller:?}");
+        assert!(
+            debug.contains("SamsungTizenController") && debug.contains("***"),
+            "debug output must identify Tizen and show a redacted token"
+        );
+        assert!(!debug.contains("fixture-tv-token"));
     }
 
     #[tokio::test]
@@ -2010,6 +2063,15 @@ mod tests {
         assert_eq!(macs, vec!["aa:bb:cc:dd:ee:ff"]);
         let keys = fake.take_sent_keys();
         assert_eq!(keys, vec!["KEY_RETURN"]);
+    }
+
+    #[tokio::test]
+    async fn real_transport_rejects_invalid_wol_mac() {
+        let transport = RealTvTransport::new();
+        assert!(
+            transport.send_wol("invalid").await.is_err(),
+            "malformed wake-on-LAN MAC must fail before sending"
+        );
     }
 
     /// `BrightnessZero` is supported by samsung-tizen (via port-1516 backlight).
@@ -2683,6 +2745,19 @@ mod tests {
         assert_eq!(fake.take_sent_keys(), vec![KEY_PICTURE_OFF, KEY_RETURN]);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn wake_gives_heartbeat_a_future_deadline() {
+        let fake = Arc::new(FakeTvTransport::new());
+        let controller = test_controller(Arc::clone(&fake));
+        let start = tokio::time::Instant::now();
+        controller.wake().await.unwrap();
+        assert_eq!(
+            *fake.liveness_deadline.lock().unwrap(),
+            Some(start + WAKE_LIVENESS_WAIT),
+            "wake must allow time for a heartbeat after sending the key"
+        );
+    }
+
     #[tokio::test]
     async fn blank_unreachable_errors_when_policy_disabled() {
         // With policy disabled, unreachable TV still tries to send key.
@@ -2791,6 +2866,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn real_transport_checks_tcp_connection_result() {
+        let listening = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let transport = RealTvTransport::new();
+
+        assert!(
+            transport
+                .tcp_connect_ok(
+                    "127.0.0.1",
+                    listening.local_addr().unwrap().port(),
+                    CONNECT_TIMEOUT
+                )
+                .await,
+            "a listening TCP port must be reachable"
+        );
+        assert!(
+            !transport
+                .tcp_connect_ok(
+                    "127.0.0.1",
+                    closed.local_addr().unwrap().port(),
+                    CONNECT_TIMEOUT
+                )
+                .await,
+            "a bound TCP port with no listener must be unreachable"
+        );
+        assert!(
+            probe_reachable("127.0.0.1", listening.local_addr().unwrap().port()).await,
+            "the doctor probe must report a listening TCP port as reachable"
+        );
+        assert!(
+            !probe_reachable("127.0.0.1", closed.local_addr().unwrap().port()).await,
+            "the doctor probe must report an unlistening TCP port as unreachable"
+        );
+    }
+
+    #[tokio::test]
     async fn is_available_when_tcp_connects() {
         let fake = Arc::new(FakeTvTransport::with_connect_results(vec![true]));
         let ctrl = test_controller(fake);
@@ -2806,16 +2918,8 @@ mod tests {
 
     // ── TLS rcgen handshake test ────────────────────────────────────────────
 
-    /// Verify that the `NoVerify` verifier + `RealTvTransport::tls_config()`
-    /// successfully completes a TLS handshake with a self-signed certificate
-    /// generated by `rcgen`.
-    #[tokio::test]
     #[cfg(feature = "rcgen-test")]
-    async fn tls_handshake_with_self_signed_cert() {
-        use tokio::net::TcpListener;
-        use tokio_rustls::TlsAcceptor;
-
-        // Generate a self-signed certificate.
+    fn self_signed_tls_acceptor() -> tokio_rustls::TlsAcceptor {
         let cert_params =
             rcgen::CertificateParams::new(["localhost".into()]).expect("rcgen params");
         let key_pair = rcgen::KeyPair::generate().expect("rcgen keypair");
@@ -2826,7 +2930,6 @@ mod tests {
         let cert_der = cert.der().clone();
         let key_der = key_pair.serialize_der();
 
-        // Set up a TLS acceptor with the self-signed cert.
         let provider: Arc<rustls::crypto::CryptoProvider> =
             rustls::crypto::ring::default_provider().into();
         let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
@@ -2836,13 +2939,24 @@ mod tests {
             .with_single_cert(
                 vec![rustls::pki_types::CertificateDer::from(cert_der.to_vec())],
                 rustls::pki_types::PrivateKeyDer::Pkcs8(
-                    rustls::pki_types::PrivatePkcs8KeyDer::from(key_der.clone()),
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(key_der),
                 ),
             )
             .expect("server config");
 
         server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        tokio_rustls::TlsAcceptor::from(Arc::new(server_config))
+    }
+
+    /// Verify that the `NoVerify` verifier + `RealTvTransport::tls_config()`
+    /// successfully completes a TLS handshake with a self-signed certificate
+    /// generated by `rcgen`.
+    #[tokio::test]
+    #[cfg(feature = "rcgen-test")]
+    async fn tls_handshake_with_self_signed_cert() {
+        use tokio::net::TcpListener;
+
+        let acceptor = self_signed_tls_acceptor();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2872,6 +2986,63 @@ mod tests {
             .await
             .expect("mock TLS server did not observe the expected handshake within 5s")
             .expect("mock TLS server task panicked");
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "rcgen-test")]
+    async fn real_transport_sends_key_and_token_over_self_signed_wss() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_hdr_async;
+        use tokio_tungstenite::tungstenite::handshake::server::{
+            Callback, ErrorResponse, Request, Response,
+        };
+
+        struct CheckToken;
+
+        impl Callback for CheckToken {
+            fn on_request(
+                self,
+                request: &Request,
+                response: Response,
+            ) -> Result<Response, ErrorResponse> {
+                assert!(
+                    request
+                        .uri()
+                        .query()
+                        .unwrap()
+                        .contains("&token=fixture-token")
+                );
+                Ok(response)
+            }
+        }
+
+        let acceptor = self_signed_tls_acceptor();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut transport = RealTvTransport::new();
+        transport.ws_port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let stream = acceptor.accept(stream).await.unwrap();
+            let mut ws = accept_hdr_async(stream, CheckToken).await.unwrap();
+            let payload = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let key: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(key["params"]["DataOfCmd"], "KEY_PICTURE_OFF");
+        });
+
+        let sent = tokio::spawn(async move {
+            transport
+                .send_key("127.0.0.1", "fixture-token", KEY_PICTURE_OFF)
+                .await
+        })
+        .await;
+        assert!(
+            matches!(sent, Ok(Ok(()))),
+            "WSS must accept the TV's self-signed certificate: {sent:?}"
+        );
+        timeout(Duration::from_secs(5), server)
+            .await
+            .expect("TV did not receive the key within 5s")
+            .unwrap();
     }
 
     /// TLS-posture pin, behavioral half (S6): `pair_tls_config()` — what
@@ -2983,6 +3154,54 @@ mod tests {
             .expect("mock WS server task panicked");
     }
 
+    #[tokio::test]
+    async fn websocket_reader_reports_heartbeat_then_peer_disconnect() {
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (heartbeat, send_heartbeat) = oneshot::channel();
+        let (disconnect, wait_to_disconnect) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+            send_heartbeat.await.unwrap();
+            ws.send(Message::Text("heartbeat".into())).await.unwrap();
+            wait_to_disconnect.await.unwrap();
+            drop(ws);
+        });
+
+        let transport = RealTvTransport::for_test(port);
+        transport
+            .send_key("127.0.0.1", "test-token", KEY_RETURN)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let (alive, ()) = tokio::join!(
+            biased;
+            transport.socket_alive_after_send(deadline),
+            async { heartbeat.send(()).unwrap() },
+        );
+        assert!(alive, "a frame after the key must confirm socket liveness");
+
+        disconnect.send(()).unwrap();
+        server.await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let closed = timeout(
+            Duration::from_secs(2),
+            transport.socket_alive_after_send(deadline),
+        )
+        .await;
+        assert_eq!(
+            closed.ok(),
+            Some(false),
+            "a peer close must end liveness checking before the deadline"
+        );
+    }
+
     // ── Reconnect on send failure ────────────────────────────────────────────
 
     /// The reconnect-on-send-failure path in `ws_send_with_retry`:
@@ -3045,6 +3264,35 @@ mod tests {
             .await
             .expect("mock WS server did not observe priming + reconnect within 5s")
             .expect("mock WS server task panicked");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_websocket_waits_for_the_liveness_deadline() {
+        let transport = RealTvTransport::new();
+        let start = tokio::time::Instant::now();
+        let wait = Duration::from_millis(300);
+        let alive = timeout(
+            Duration::from_secs(1),
+            transport.socket_alive_after_send(start + wait),
+        )
+        .await;
+        assert_eq!(
+            alive.ok(),
+            Some(false),
+            "a silent socket must not confirm wake"
+        );
+        assert!(
+            start.elapsed() >= wait,
+            "wait for the full liveness deadline"
+        );
+
+        let now = tokio::time::Instant::now();
+        assert!(!transport.socket_alive_after_send(now).await);
+        assert_eq!(
+            now.elapsed(),
+            Duration::ZERO,
+            "stop polling at the deadline"
+        );
     }
 
     // ── Reader-task lifecycle (cancellation token) ──────────────────────────
@@ -3265,6 +3513,16 @@ mod tests {
         assert!(
             state.is_stale(Duration::from_millis(500)),
             "after rewinding last_seen 60s, freshness check must report stale"
+        );
+    }
+
+    #[test]
+    fn websocket_age_equal_to_silence_limit_is_fresh() {
+        let state = WsReaderState::fresh();
+        *state.last_seen.lock().unwrap() = Instant::now() + Duration::from_secs(60);
+        assert!(
+            !state.is_stale(Duration::ZERO),
+            "elapsed time equal to the silence limit must not trigger reconnect"
         );
     }
 

@@ -1497,6 +1497,22 @@ mod tests {
     }
 
     #[test]
+    fn successive_boots_use_distinct_discount_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_config(dir.path(), b"config_version = 1\n");
+        let creds = dir.path().join("credentials.toml");
+        let state_dir = dir.path().join("state");
+
+        let first = prepare(&config, &creds, &state_dir, Strictness::Warn, true);
+        let second = prepare(&config, &creds, &state_dir, Strictness::Warn, true);
+
+        assert_ne!(
+            first.nonce, second.nonce,
+            "each boot needs its own discount key"
+        );
+    }
+
+    #[test]
     fn prepare_records_start_and_writes_crash_loop_state() {
         let dir = tempfile::tempdir().unwrap();
         let config = write_config(dir.path(), b"config_version = 1\n");

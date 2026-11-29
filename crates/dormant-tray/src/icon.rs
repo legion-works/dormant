@@ -599,6 +599,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn blend_pixel_composites_two_translucent_straight_alpha_pixels() {
+        let mut pixel = argb(128, 3, 2, 4);
+        blend_pixel(&mut pixel, 1, 0, 0, argb(128, 30, 210, 150));
+
+        assert_eq!(
+            pixel,
+            argb(191, 21, 141, 101),
+            "straight-alpha compositing must preserve both pixels' visible contributions"
+        );
+    }
+
     /// Icon blobs must be baked into the binary at compile time, not read
     /// from the filesystem at runtime.  Cargo sets `OUT_DIR` during build
     /// and test runs but never for an installed binary — an `IconSet::load`

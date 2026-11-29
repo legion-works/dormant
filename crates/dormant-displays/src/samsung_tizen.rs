@@ -2800,6 +2800,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn real_transport_checks_tcp_connection_result() {
+        let listening = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let transport = RealTvTransport::new();
+
+        assert!(
+            transport
+                .tcp_connect_ok(
+                    "127.0.0.1",
+                    listening.local_addr().unwrap().port(),
+                    CONNECT_TIMEOUT
+                )
+                .await,
+            "a listening TCP port must be reachable"
+        );
+        assert!(
+            !transport
+                .tcp_connect_ok(
+                    "127.0.0.1",
+                    closed.local_addr().unwrap().port(),
+                    CONNECT_TIMEOUT
+                )
+                .await,
+            "a bound TCP port with no listener must be unreachable"
+        );
+        assert!(
+            probe_reachable("127.0.0.1", listening.local_addr().unwrap().port()).await,
+            "the doctor probe must report a listening TCP port as reachable"
+        );
+        assert!(
+            !probe_reachable("127.0.0.1", closed.local_addr().unwrap().port()).await,
+            "the doctor probe must report an unlistening TCP port as unreachable"
+        );
+    }
+
+    #[tokio::test]
     async fn is_available_when_tcp_connects() {
         let fake = Arc::new(FakeTvTransport::with_connect_results(vec![true]));
         let ctrl = test_controller(fake);

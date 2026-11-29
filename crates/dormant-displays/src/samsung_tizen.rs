@@ -1673,6 +1673,7 @@ struct FakeTvTransport {
     /// simulates a stale socket: the key send returned `Ok` at the TCP
     /// level but no frame arrives afterward (the #208 silent-drop window).
     liveness_results: StdMutex<Vec<bool>>,
+    liveness_deadline: StdMutex<Option<tokio::time::Instant>>,
 }
 
 #[allow(dead_code)]
@@ -1752,8 +1753,9 @@ impl TvTransport for FakeTvTransport {
         self.connect_default.lock().unwrap().unwrap_or(true)
     }
 
-    async fn socket_alive_after_send(&self, _deadline: tokio::time::Instant) -> bool {
+    async fn socket_alive_after_send(&self, deadline: tokio::time::Instant) -> bool {
         self.call_log.lock().unwrap().push("liveness");
+        *self.liveness_deadline.lock().unwrap() = Some(deadline);
         let mut results = self.liveness_results.lock().unwrap();
         if results.is_empty() {
             true
@@ -2724,6 +2726,19 @@ mod tests {
         // KEY_PICTURE_OFF (blank) then KEY_RETURN (wake) — the wake key was
         // sent (TCP buffered, Ok) but lost.
         assert_eq!(fake.take_sent_keys(), vec![KEY_PICTURE_OFF, KEY_RETURN]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wake_gives_heartbeat_a_future_deadline() {
+        let fake = Arc::new(FakeTvTransport::new());
+        let controller = test_controller(Arc::clone(&fake));
+        let start = tokio::time::Instant::now();
+        controller.wake().await.unwrap();
+        assert_eq!(
+            *fake.liveness_deadline.lock().unwrap(),
+            Some(start + WAKE_LIVENESS_WAIT),
+            "wake must allow time for a heartbeat after sending the key"
+        );
     }
 
     #[tokio::test]

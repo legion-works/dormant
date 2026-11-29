@@ -3095,6 +3095,35 @@ mod tests {
             .expect("mock WS server task panicked");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn silent_websocket_waits_for_the_liveness_deadline() {
+        let transport = RealTvTransport::new();
+        let start = tokio::time::Instant::now();
+        let wait = Duration::from_millis(300);
+        let alive = timeout(
+            Duration::from_secs(1),
+            transport.socket_alive_after_send(start + wait),
+        )
+        .await;
+        assert_eq!(
+            alive.ok(),
+            Some(false),
+            "a silent socket must not confirm wake"
+        );
+        assert!(
+            start.elapsed() >= wait,
+            "wait for the full liveness deadline"
+        );
+
+        let now = tokio::time::Instant::now();
+        assert!(!transport.socket_alive_after_send(now).await);
+        assert_eq!(
+            now.elapsed(),
+            Duration::ZERO,
+            "stop polling at the deadline"
+        );
+    }
+
     // ── Reader-task lifecycle (cancellation token) ──────────────────────────
 
     /// When the transport replaces its cached socket (reconnect), the old

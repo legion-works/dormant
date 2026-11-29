@@ -1653,6 +1653,41 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn wear_requests_reject_an_unselected_display_even_if_its_sampler_exists() {
+        let (registry, mut oled_a_rx, _tv_rx) = consent_test_registry();
+        oled_a_rx.close();
+        let selected: super::SelectedDisplays = Arc::new(|| vec!["tv".to_owned()]);
+        let responses = [
+            (
+                "enable",
+                handle_wear_enable_for(
+                    &registry,
+                    "oled-a",
+                    &selected,
+                    &consent_outputs(),
+                    &ConsentGate::default(),
+                )
+                .await,
+            ),
+            (
+                "status",
+                super::handle_wear_status_for(&registry, "oled-a", &selected),
+            ),
+            (
+                "disable",
+                super::handle_wear_disable_for(&registry, "oled-a", true, &selected).await,
+            ),
+        ];
+        for (action, response) in responses {
+            assert_eq!(
+                response.error.as_deref(),
+                Some("E_CONFIG_INVALID: display 'oled-a' is not a selected wear-sampling display"),
+                "{action} must reject a sampler whose display is not selected"
+            );
+        }
+    }
+
     #[test]
     fn sampler_status_views_keep_two_display_lifecycles_independent() {
         let now = dormant_core::types::Tick::now();

@@ -1756,6 +1756,29 @@ mod tests {
     }
 
     #[test]
+    fn discount_counts_at_the_exact_window_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let nonce = 42;
+        let file = dir.path().join("discount-42");
+        let modified_at = 1_000_000;
+        let stamp = std::time::UNIX_EPOCH + Duration::from_secs(modified_at);
+        std::fs::File::create(&file)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        let boundary = modified_at + CRASH_LOOP_WINDOW.as_secs();
+
+        assert_eq!(
+            collect_and_sweep_discounts(dir.path(), boundary),
+            HashSet::from([nonce]),
+            "discount must still apply at the exact window boundary"
+        );
+        assert!(file.exists(), "in-window discount must remain on disk");
+        assert!(collect_and_sweep_discounts(dir.path(), boundary + 1).is_empty());
+        assert!(!file.exists(), "expired discount must be swept");
+    }
+
+    #[test]
     fn prepare_sweeps_stale_discount_files() {
         let dir = tempfile::tempdir().unwrap();
         let config = write_config(dir.path(), b"config_version = 1\n");

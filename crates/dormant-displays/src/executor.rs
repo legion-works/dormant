@@ -2193,6 +2193,32 @@ mod tests {
         assert_eq!(next.count_op("write_input_source"), 0);
     }
 
+    #[tokio::test]
+    async fn reprobe_attempts_the_whole_chain_and_returns_the_last_error() {
+        let first = FakeController::new("first", vec![]);
+        let last = FakeController::new("last", vec![]);
+        first.set_probe_result(Err(DormantError::DisplayIo {
+            controller: "first".into(),
+            detail: "first failure".into(),
+        }));
+        last.set_probe_result(Err(DormantError::DisplayIo {
+            controller: "last".into(),
+            detail: "last failure".into(),
+        }));
+        let (exec, _) = executor_with(vec![first.clone(), last.clone()], default_retry());
+
+        let error = exec
+            .reprobe()
+            .await
+            .expect_err("a reprobe with no successful controller must fail");
+        assert!(
+            error.contains("last failure"),
+            "expected last failure: {error}"
+        );
+        assert_eq!(first.count_op("reprobe"), 1);
+        assert_eq!(last.count_op("reprobe"), 1);
+    }
+
     // ── T7 fix M1: panel_identity chain-walk ─────────────────────────────────
 
     #[tokio::test]

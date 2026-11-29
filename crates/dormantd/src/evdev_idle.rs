@@ -183,6 +183,8 @@ enum ReaderMessage {
     Failed(PathBuf, std::io::Error),
 }
 
+const READER_QUEUE_CAPACITY: usize = 64;
+
 #[allow(
     clippy::too_many_lines,
     reason = "one select loop owns reader fan-in, hotplug reconciliation, and cancellation"
@@ -194,7 +196,7 @@ async fn run_readers(
     activity_tx: Option<FilteredActivityTx>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let (message_tx, mut message_rx) = mpsc::channel(64);
+    let (message_tx, mut message_rx) = mpsc::channel(READER_QUEUE_CAPACITY);
     let mut readers = HashMap::new();
     for device in initial {
         insert_reader(&mut readers, device, &message_tx, &cancel);
@@ -304,19 +306,23 @@ fn insert_reader(
     let task_path = path.clone();
     let handle = tokio::spawn(async move {
         loop {
-            tokio::select! {
+            let message = tokio::select! {
                 () = run_cancel.cancelled() => return,
                 event = stream.next_event_type() => match event {
                     Ok(event) if is_activity_event_type(event) => {
-                        if tx.send(ReaderMessage::Activity(task_path.clone())).await.is_err() {
-                            return;
-                        }
+                        ReaderMessage::Activity(task_path.clone())
                     }
-                    Ok(_) => {}
-                    Err(error) => {
-                        let _ = tx.send(ReaderMessage::Failed(task_path.clone(), error)).await;
-                        return;
-                    }
+                    Ok(_) => continue,
+                    Err(error) => ReaderMessage::Failed(task_path.clone(), error),
+                }
+            };
+            let failed = matches!(message, ReaderMessage::Failed(..));
+            // The supervisor can join this reader without taking more messages.
+            tokio::select! {
+                biased;
+                () = run_cancel.cancelled() => return,
+                result = tx.send(message) => if failed || result.is_err() {
+                    return;
                 }
             }
         }
@@ -433,6 +439,45 @@ mod tests {
             mouse_events.is_closed(),
             "a successful probe must stop every evdev reader"
         );
+    }
+
+    #[tokio::test]
+    async fn evdev_readers_stop_with_full_fan_in_queue() {
+        let ((_, _, keyboard), keys) = fake_device("keyboard", evdev::EventType::KEY);
+        let ((_, _, mouse), mouse_events) = fake_device("mouse", evdev::EventType::RELATIVE);
+        let cancel = CancellationToken::new();
+        let readers = run_readers(
+            || None,
+            DEADLINE,
+            vec![keyboard, mouse],
+            None,
+            cancel.clone(),
+        );
+        tokio::pin!(readers);
+        assert!(futures_util::poll!(&mut readers).is_pending());
+
+        tokio::time::timeout(DEADLINE, async {
+            for _ in 0..=READER_QUEUE_CAPACITY {
+                keys.send(evdev::EventType::KEY).await.unwrap();
+            }
+            drop(keys.reserve_many(keys.max_capacity()).await.unwrap());
+            mouse_events.send(evdev::EventType::RELATIVE).await.unwrap();
+            drop(
+                mouse_events
+                    .reserve_many(mouse_events.max_capacity())
+                    .await
+                    .unwrap(),
+            );
+        })
+        .await
+        .expect("both readers must consume input while fan-in is paused");
+
+        // The probe can take one message before it stops. Block two readers.
+        cancel.cancel();
+        let _ = tokio::time::timeout(DEADLINE, &mut readers)
+            .await
+            .expect("evdev readers must stop even when the fan-in queue is full");
+        assert!(keys.is_closed() && mouse_events.is_closed());
     }
 
     #[test]

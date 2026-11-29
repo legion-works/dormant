@@ -863,18 +863,13 @@ mod gamma_restore_ordering_tests {
         daemon.await.unwrap();
     }
 
-    /// Test 13 (Task 8 plan): `emergency_wake_times_out_wedged_ipc_then_runs_direct_and_final_restore`
-    /// — a "wedged" daemon that accepts the connection but never replies.
-    /// `tokio::time::pause()` + a background task that advances virtual
-    /// time past `IPC_TIMEOUT` lets `tokio::time::timeout` inside
-    /// `try_ipc_emergency_wake` actually fire deterministically, without a
-    /// real multi-second sleep.
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn emergency_wake_times_out_wedged_ipc_then_runs_direct_and_final_restore() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("wedged.sock");
         let listener = UnixListener::bind(&sock).unwrap();
+        let (received_tx, received_rx) = tokio::sync::oneshot::channel();
 
         // Wedged server: accepts, reads the request, then NEVER replies —
         // holds the connection open forever.
@@ -883,7 +878,12 @@ mod gamma_restore_ordering_tests {
             let (reader, _writer) = tokio::io::split(stream);
             let mut reader = BufReader::new(reader);
             let mut line = String::new();
-            let _ = reader.read_line(&mut line).await;
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<IpcRequest>(&line).unwrap(),
+                IpcRequest::EmergencyWake
+            );
+            received_tx.send(()).unwrap();
             // Never write a response — simulate a wedged daemon holding
             // the socket open. Park forever (virtual time paused, so this
             // never actually blocks the test).

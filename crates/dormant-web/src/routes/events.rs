@@ -316,6 +316,7 @@ mod tests {
 
     struct TestHarness {
         event_tx: broadcast::Sender<DaemonEvent>,
+        event_history: Arc<crate::event_ring::EventRing>,
         observations: dormant_core::observation::ObservationHub,
         cancel: CancellationToken,
         addr: SocketAddr,
@@ -391,8 +392,10 @@ mod tests {
             }
         });
 
+        let event_history = Arc::clone(&state.inner.event_history);
         let app = Router::new()
             .route("/api/events", get(ws_events))
+            .route("/api/events/recent", get(get_recent))
             .with_state(state);
 
         let listener = tokio::net::TcpListener::bind(bind)
@@ -410,10 +413,34 @@ mod tests {
 
         TestHarness {
             event_tx,
+            event_history,
             observations,
             cancel,
             addr,
         }
+    }
+
+    #[tokio::test]
+    async fn recent_events_default_limit_is_one_hundred() {
+        let h = harness().await;
+        for _ in 0..101 {
+            h.event_history.push(DaemonEvent::ConfigReloaded);
+        }
+        let url = format!("http://{}/api/events/recent", h.addr);
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap()
+            .get(url)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let body = response.json::<serde_json::Value>().await.unwrap();
+        let events = body["events"].as_array().expect("recent events array");
+        assert_eq!(events.len(), 100, "omitting limit must return 100 events");
     }
 
     impl TestHarness {
@@ -440,6 +467,33 @@ mod tests {
             .expect("WS error");
         let text = msg.to_text().expect("expected text frame");
         serde_json::from_str(text).expect("invalid JSON frame")
+    }
+
+    async fn wait_for_subscription(signal: &mut mpsc::Receiver<()>) {
+        timeout(Duration::from_secs(2), signal.recv())
+            .await
+            .expect("event stream did not request its subscription")
+            .expect("engine stopped before confirming the event subscription");
+    }
+
+    #[tokio::test]
+    async fn dropped_subscription_reply_reports_engine_unavailable() {
+        let (ctl_tx, mut ctl_rx) = mpsc::channel(1);
+        let (result, ()) = tokio::join!(resubscribe_events(&ctl_tx), async {
+            let Some(ControlMsg::SubscribeEvents(reply)) =
+                timeout(Duration::from_secs(2), ctl_rx.recv())
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected SubscribeEvents");
+            };
+            drop(reply);
+        });
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "engine not available",
+            "early WS subscription failures must have a diagnostic"
+        );
     }
 
     #[tokio::test]
@@ -696,37 +750,35 @@ mod tests {
         let url = format!("ws://{addr}/api/events");
         let (mut ws, _resp) = tokio_tungstenite::connect_async(&url).await.unwrap();
 
-        for i in 0u32..20 {
-            let _ = event_tx.send(DaemonEvent::SensorChanged {
-                sensor: dormant_core::types::SensorId(format!("s{i}")),
-                state: SensorState::Present,
-            });
-        }
-
-        let mut saw_lagged = false;
-        let deadline = tokio::time::sleep(Duration::from_secs(3));
-        tokio::pin!(deadline);
-
-        loop {
-            tokio::select! {
-                msg = ws.next() => {
-                    let msg = msg.expect("stream ended").expect("WS error");
-                    let text = msg.to_text().expect("text frame");
-                    let v: serde_json::Value = text.parse().expect("JSON");
-                    if v["event"] == "stream_lagged" {
-                        assert!(v["skipped"].as_u64().is_some(),
-                            "stream_lagged must include 'skipped' count");
-                        saw_lagged = true;
-                        break;
-                    }
-                }
-                () = &mut deadline => {
-                    break;
-                }
+        timeout(Duration::from_secs(2), async {
+            while event_tx.receiver_count() == 0 {
+                tokio::task::yield_now().await;
             }
+        })
+        .await
+        .expect("event stream did not subscribe before the burst");
+
+        for i in 0u32..20 {
+            event_tx
+                .send(DaemonEvent::SensorChanged {
+                    sensor: dormant_core::types::SensorId(format!("s{i}")),
+                    state: SensorState::Present,
+                })
+                .unwrap();
         }
 
-        assert!(saw_lagged, "expected a stream_lagged frame within 3s");
+        assert_eq!(
+            recv_json(&mut ws).await,
+            serde_json::json!({"event": "stream_lagged", "skipped": 18}),
+            "lag frame must report exactly the events lost in the burst"
+        );
+        for sensor in ["s18", "s19"] {
+            assert_eq!(
+                recv_json(&mut ws).await,
+                serde_json::json!({"event": "sensor_changed", "sensor": sensor, "state": "present"}),
+                "the stream must resume with the retained events in order"
+            );
+        }
         let _ = ws.close(None).await;
     }
 
@@ -1053,7 +1105,7 @@ mod tests {
         // otherwise the gen2 broadcast's ring buffer would hold an event
         // no subscriber has ever seen (broadcast receivers only deliver
         // messages sent after they subscribe).
-        let _ = resub_signal_rx.recv().await;
+        wait_for_subscription(&mut resub_signal_rx).await;
 
         // Drain the config_reload_rejected frame emitted by the recovery
         // arm BEFORE the resubscribe completed.
@@ -1388,7 +1440,7 @@ mod tests {
         let (mut ws, _resp) = tokio_tungstenite::connect_async(&url).await.unwrap();
 
         // Wait for the initial subscription to land.
-        let _ = resub_signal_rx.recv().await;
+        wait_for_subscription(&mut resub_signal_rx).await;
 
         // Step 1: normal validation Reject — gen1 stays alive.  On the
         // OLD sticky-flag code this would set `resubscribe_on_close =
@@ -1412,7 +1464,7 @@ mod tests {
         // (events stays = gen2 receiver).  On the OLD design a
         // SECOND resubscribe from the Reloaded arm is still queued
         // and will drop the receiver we just installed.
-        let _ = resub_signal_rx.recv().await;
+        wait_for_subscription(&mut resub_signal_rx).await;
 
         // Sleep long enough for the handler to re-enter its select!,
         // pick up Reloaded, and (on the OLD design) enter the second
@@ -1650,7 +1702,7 @@ mod tests {
         assert_eq!(reject_frame["detail"], "rebuild rejected");
 
         // Wait until resubscribed to gen2.
-        let _ = resub_signal_rx.recv().await;
+        wait_for_subscription(&mut resub_signal_rx).await;
 
         // gen2 events arrive after recovery.
         let _ = gen2_tx.send(DaemonEvent::ZoneChanged {

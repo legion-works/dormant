@@ -6000,6 +6000,50 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn source_gate_replacing_expectation_invalidates_old_match() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("tv-consent.json");
+        test_tv_consent(&path, "HDMI-A-1");
+        let config = gated_tv_config(Duration::from_secs(10));
+        let display = DisplayId("tv".to_owned());
+        let mut runtime = Runtime::new(&config, &path, &display);
+        let latest = runtime.latest_grids.clone();
+        runtime.state = SamplingState::Streaming;
+        runtime.source_reader = Some(Arc::new(ScriptedSourceReader::new(
+            [],
+            Ok("HDMI4".to_owned()),
+        )));
+        let (status_tx, status) = watch::channel(initial_status(&config));
+        reconcile_gate_poller(&mut runtime, &status_tx);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            runtime.gate_rx.as_mut().unwrap().changed(),
+        )
+        .await
+        .expect("first source poll must complete")
+        .unwrap();
+        drain_gate_changes(&mut runtime, &status_tx, &latest, &display);
+        assert_eq!(
+            status.borrow().source_gate,
+            Some(source_gate::SourceGate::Matched)
+        );
+
+        runtime
+            .display
+            .source_gate_expectation
+            .as_mut()
+            .unwrap()
+            .expected_source = "HDMI2".to_owned();
+        reconcile_gate_poller(&mut runtime, &status_tx);
+
+        assert_eq!(
+            status.borrow().uniform_reason,
+            Some("wear_sampling_source_unknown"),
+            "replacing the expected source must invalidate the old match immediately"
+        );
+    }
+
     /// Step 4 (RED): adding a `source_gate_expectation` to a runtime that
     /// was already streaming without one must be fail-safe IMMEDIATELY.
     /// The previous spatial grid (if any) must be cleared, the status

@@ -783,13 +783,7 @@ pub mod mqtt_transport {
                             let _ = lifecycle_tx.send(TransportLifecycle::Disconnected).await;
                             return Ok(());
                         };
-                        if drained > 0 {
-                            tracing::debug!(
-                                event = "publish_stale_records_dropped",
-                                drained,
-                                "stale records from aborted flush dropped on reconnect"
-                            );
-                        }
+                        report_stale_records(drained);
                         // First connect: emit Connected.
                         if lifecycle_tx
                             .send(TransportLifecycle::Connected)
@@ -1006,6 +1000,16 @@ pub mod mqtt_transport {
             "a retry must double its delay"
         );
         assert_eq!(next_backoff(Duration::from_secs(4), max), max);
+    }
+
+    pub(super) fn report_stale_records(drained: usize) {
+        if drained > 0 {
+            tracing::debug!(
+                event = "publish_stale_records_dropped",
+                drained,
+                "stale records from aborted flush dropped on reconnect"
+            );
+        }
     }
 
     /// Event-loop drain until a [`Packet::PubAck`] lands for the most
@@ -2058,6 +2062,31 @@ mod tests {
             captured.matches("publish_id_collision").count(),
             1,
             "{captured}"
+        );
+    }
+
+    #[test]
+    fn reconnect_reports_stale_record_drops_only_for_nonempty_drains() {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(TraceCapture(buffer.clone()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            mqtt_transport::report_stale_records(0);
+            mqtt_transport::report_stale_records(2);
+        });
+
+        let output = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            output.matches("publish_stale_records_dropped").count(),
+            1,
+            "only a nonempty drain must log a drop: {output}"
+        );
+        assert!(
+            output.contains("drained=2"),
+            "only a nonempty drain must log a drop: {output}"
         );
     }
 

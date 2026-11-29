@@ -5038,6 +5038,51 @@ mod tests {
     }
 
     #[test]
+    fn persist_and_snapshot_fire_at_the_interval_boundary() {
+        let display = DisplayId("mon".into());
+        let cfg = WearConfig {
+            persist_interval: Duration::from_secs(120),
+            ..WearConfig::default()
+        };
+        let mut state = TrackerState::default();
+        state
+            .ledgers
+            .insert(display.clone(), fresh_ledger(&display, 1000));
+        state.last_persist_epoch_s.insert(display.clone(), 1000);
+        let snapshot = snapshot_with(&display, "active", None);
+
+        for (now, due) in [(1119, false), (1120, true), (1121, false), (1241, true)] {
+            let actions = tick(
+                &mut state,
+                &snapshot,
+                &HashMap::new(),
+                &cfg,
+                now,
+                Duration::from_secs(60),
+                None,
+                None,
+                &HashMap::new(),
+            );
+            assert_eq!(
+                actions.iter().any(|action| matches!(
+                    action,
+                    TrackerAction::Persist { display: target } if target == &display
+                )),
+                due,
+                "persist only when the full interval has elapsed (epoch {now})"
+            );
+            assert_eq!(
+                actions.iter().any(|action| matches!(
+                    action,
+                    TrackerAction::EmitSnapshot { display: target, .. } if target == &display
+                )),
+                due,
+                "publish the snapshot on the same tick as the persist (epoch {now})"
+            );
+        }
+    }
+
+    #[test]
     fn disabled_produces_no_actions() {
         let display = DisplayId("mon".into());
         let mut state = TrackerState::default();

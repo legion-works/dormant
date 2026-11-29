@@ -8768,4 +8768,12 @@ displays = ["panel"]
             "blank_data is a display ID here, so its typo must be rejected: {result:?}"
         );
     }
+
+    #[test]
+    fn unknown_parent_does_not_match_display_ladder_key_pattern() {
+        let value = toml::from_str("[otherkey.room.ladder]\nkind_typo = 'power_off'").unwrap();
+        let unknown = collect_unknown_keys(&value);
+        assert_eq!(unknown.len(), 1, "only the unknown root needs a warning");
+        assert_eq!(unknown[0].key_path, "otherkey");
+    }
 }

@@ -1820,6 +1820,10 @@ fn prune_stale_wear_temps(dir: &Path) {
     let Some(cutoff) = std::time::SystemTime::now().checked_sub(Duration::from_secs(3600)) else {
         return;
     };
+    prune_wear_temps_before(dir, cutoff);
+}
+
+fn prune_wear_temps_before(dir: &Path, cutoff: std::time::SystemTime) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -1868,6 +1872,27 @@ mod tests {
             16,
             now,
         )
+    }
+
+    #[test]
+    fn shared_handle_publishes_wear_under_the_resolved_panel_key() {
+        let display = DisplayId("mon".into());
+        let mut state = TrackerState::default();
+        state.storage_key.insert(display.clone(), "id-41".into());
+        let mut ledger = fresh_ledger(&display, 0);
+        ledger.identity.key = "id-41".into();
+        ledger.attribute_uniform(Duration::from_secs(3600), 0.5);
+        state.ledgers.insert(display, ledger);
+        let handle = WearHandle::default();
+
+        sync_handle(&state, &handle);
+
+        let snapshot = handle.read().unwrap();
+        assert_eq!(
+            snapshot.get("id-41").map(|ledger| ledger.total_on_hours),
+            Some(0.5),
+            "IPC wear must be current and keyed by panel identity"
+        );
     }
 
     #[cfg(feature = "render")]
@@ -2114,11 +2139,41 @@ mod tests {
             // max level must be raised explicitly or debug-level events
             // are silently dropped before ever reaching the writer.
             .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
             .with_writer(CaptureWriter(buf.clone()))
             .finish();
         tracing::subscriber::with_default(subscriber, f);
         let bytes = buf.lock().unwrap().clone();
         String::from_utf8(bytes).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn panel_readback_is_skipped_when_blanked_but_used_during_grace() {
+        let display = DisplayId("mon".into());
+        let sink = dormant_core::fakes::ExerciseSink::new();
+        let readback = PanelState {
+            brightness: Some(34),
+            ..PanelState::default()
+        };
+        sink.push_read_state(Some(readback.clone()));
+        let sink: Arc<dyn CommandSink> = Arc::new(sink);
+        let executors = HashMap::from([(display.clone(), sink)]);
+        let cfg = WearConfig::default();
+
+        let blanked =
+            collect_samples(&snapshot_with(&display, "blanked", None), &executors, &cfg).await;
+        assert_eq!(
+            blanked.get(&display),
+            Some(&None),
+            "a blanked display must not read brightness"
+        );
+        let grace =
+            collect_samples(&snapshot_with(&display, "grace", None), &executors, &cfg).await;
+        assert_eq!(
+            grace.get(&display),
+            Some(&Some(readback)),
+            "a display in grace must use its controller readback"
+        );
     }
 
     #[test]
@@ -2281,6 +2336,48 @@ mod tests {
                 TrackerAction::SampledSelection { display: selected, sample: selected_sample }
                     if selected == &display && selected_sample == &sample
             )));
+        }
+    }
+
+    #[test]
+    fn sampled_wear_requires_both_enabled_sampling_and_a_selected_display() {
+        let display = DisplayId("mon".into());
+        let snapshot = snapshot_with(&display, "active", None);
+        let grids = HashMap::from([(
+            display.clone(),
+            SampledGrid {
+                grid: LumaGrid::new(vec![0.0; 9 * 16]).unwrap(),
+                captured_at: Tick::now(),
+                phase_at_capture: dormant_core::state_machine::Phase::Active,
+            },
+        )]);
+        for (enabled, selected) in [(false, "mon"), (true, "other")] {
+            let mut state = TrackerState::default();
+            state
+                .ledgers
+                .insert(display.clone(), fresh_ledger(&display, 0));
+            let mut cfg = WearConfig {
+                fallback_brightness: 0.5,
+                ..WearConfig::default()
+            };
+            cfg.active_sampling.enabled = enabled;
+            cfg.active_sampling.sampled_display = Some(selected.into());
+
+            let _ = tick_with_grids(
+                &mut state,
+                &snapshot,
+                &HashMap::new(),
+                &cfg,
+                3600,
+                Duration::from_secs(60),
+                &grids,
+                &HashMap::new(),
+                &HashMap::new(),
+            );
+            assert!(
+                (state.ledgers[&display].total_on_hours - 0.5 / 60.0).abs() < 1e-12,
+                "a grid must not suppress uniform wear unless sampling is enabled for this display"
+            );
         }
     }
 
@@ -2480,6 +2577,30 @@ mod tests {
                     .all(|cell| (cell.wear_hours - (60.0 / 3600.0)).abs() < 1e-9)
             );
         }
+    }
+
+    #[test]
+    fn sampled_luma_fallback_warns_on_the_first_failed_sample() {
+        let display = DisplayId("mon".into());
+        let mut latches = HashMap::new();
+        let mut actions = Vec::new();
+        let mut ledger = fresh_ledger(&display, 0);
+
+        let log = capture_tracing(|| {
+            sampled_uniform_fallback(
+                &mut latches,
+                &display,
+                Duration::from_secs(60),
+                0.5,
+                &mut actions,
+                &mut ledger,
+            );
+        });
+
+        assert!(
+            log.contains("wear_sampled_luma_fallback"),
+            "the first failed sample in an episode must warn immediately: {log}"
+        );
     }
 
     #[test]
@@ -3274,6 +3395,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tracker_records_unix_time_for_ledger_timestamps() {
+        fn system_epoch_seconds() -> u64 {
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_secs()
+        }
+
+        let before = system_epoch_seconds();
+        let actual = now_epoch_s();
+        let after = system_epoch_seconds();
+        assert!(
+            (before.min(after)..=before.max(after)).contains(&actual),
+            "ledger timestamps must use the current Unix time, got {actual}"
+        );
+    }
+
     /// The tracker persists through the injected state directory.
     #[tokio::test]
     async fn tracker_persists_to_injected_dir() {
@@ -3340,6 +3476,37 @@ mod tests {
             "ledger must persist under the WearTrackerDeps::dir injected at spawn ({}) — it \
              never appeared",
             injected_dir.path().display()
+        );
+    }
+
+    #[test]
+    fn final_flush_persists_resolved_keys_and_leaves_readonly_ledgers_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let writable = DisplayId("mon".into());
+        let readonly = DisplayId("future".into());
+        let mut state = TrackerState::default();
+        state.storage_key.insert(writable.clone(), "id-41".into());
+        state.storage_key.insert(readonly.clone(), "id-42".into());
+        let mut ledger = fresh_ledger(&writable, 0);
+        ledger.identity.key = "id-41".into();
+        ledger.attribute_uniform(Duration::from_secs(3600), 0.5);
+        state.ledgers.insert(writable, ledger);
+        state
+            .ledgers
+            .insert(readonly.clone(), fresh_ledger(&readonly, 0));
+        state.persist_readonly.insert(readonly);
+        let readonly_path = dir.path().join("wear-id-42.json");
+        std::fs::write(&readonly_path, "future ledger").unwrap();
+
+        persist_all_dirty(&state, dir.path());
+
+        let saved = std::fs::read_to_string(dir.path().join("wear-id-41.json"))
+            .expect("final flush must save the writable ledger under its resolved key");
+        let ledger: WearLedger = serde_json::from_str(&saved).unwrap();
+        assert_eq!(ledger.total_on_hours, 0.5);
+        assert_eq!(
+            std::fs::read_to_string(readonly_path).unwrap(),
+            "future ledger"
         );
     }
 
@@ -3963,6 +4130,47 @@ mod tests {
     }
 
     #[test]
+    fn screensaver_uses_exposure_duration_but_active_uses_the_tick_duration() {
+        let display = DisplayId("mon".into());
+        let mut state = TrackerState::default();
+        state
+            .ledgers
+            .insert(display.clone(), fresh_ledger(&display, 0));
+        let cfg = WearConfig::default();
+        let exposures = HashMap::from([(
+            display.clone(),
+            vec![ScreensaverExposureSlice {
+                span: Duration::from_secs(60),
+                luma: None,
+            }],
+        )]);
+        let screensaver = Some(StageInfo {
+            idx: 0,
+            kind: StageKind::RenderScreensaver,
+        });
+
+        for (phase, stage, expected_seconds) in [("staged", screensaver, 60), ("active", None, 30)]
+        {
+            let actions = tick(
+                &mut state,
+                &snapshot_with(&display, phase, stage),
+                &HashMap::new(),
+                &cfg,
+                60,
+                Duration::from_secs(30),
+                None,
+                None,
+                &exposures,
+            );
+            assert_eq!(
+                find_attribute(&actions, &display).map(|(span, _)| span.as_secs()),
+                Some(expected_seconds),
+                "{phase} must use its own elapsed-time source"
+            );
+        }
+    }
+
+    #[test]
     fn staged_screensaver_uses_monotonic_window_when_wall_clock_diverges() {
         let display = DisplayId("mon".into());
         let mut ledger = fresh_ledger(&display, 0);
@@ -4111,6 +4319,43 @@ mod tests {
                 (cell.wear_hours - cfg.screensaver_factor * f64::from(luma) / 60.0).abs() < 1e-12
             );
         }
+    }
+
+    #[test]
+    fn screensaver_with_no_exposure_slices_reports_the_fallback() {
+        let display = DisplayId("mon".into());
+        let mut state = TrackerState::default();
+        state
+            .ledgers
+            .insert(display.clone(), fresh_ledger(&display, 0));
+        let snapshot = snapshot_with(
+            &display,
+            "staged",
+            Some(StageInfo {
+                idx: 0,
+                kind: StageKind::RenderScreensaver,
+            }),
+        );
+        let exposures = HashMap::from([(display.clone(), Vec::new())]);
+        let logs = capture_tracing(|| {
+            let _ = tick(
+                &mut state,
+                &snapshot,
+                &HashMap::new(),
+                &WearConfig::default(),
+                60,
+                Duration::from_secs(60),
+                None,
+                None,
+                &exposures,
+            );
+        });
+        assert!(
+            logs.lines()
+                .any(|line| line.contains("wear_screensaver_luma_fallback")
+                    && line.contains("invalid_exposure_slices")),
+            "an empty exposure window must log a fallback: {logs}"
+        );
     }
 
     #[test]
@@ -4299,6 +4544,29 @@ mod tests {
         assert_eq!(
             slices.iter().map(|slice| slice.span).collect::<Vec<_>>(),
             [Duration::from_secs(30), Duration::from_secs(30),]
+        );
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn exposure_at_the_tick_end_does_not_add_a_zero_duration_slice() {
+        let display = DisplayId("mon".into());
+        let start = Instant::now();
+        let span = Duration::from_secs(5);
+        let end = start + span;
+        let reports = [start, end, end].map(|observed_at| ScreensaverItemReport {
+            display_id: display.clone(),
+            uri: None,
+            luma: None,
+            observed_at,
+        });
+
+        let slices = split_exposure_slices(&reports, start, end).unwrap();
+
+        assert_eq!(
+            slices.iter().map(|slice| slice.span).collect::<Vec<_>>(),
+            [span],
+            "reports at the tick end must not add a zero-duration exposure"
         );
     }
 
@@ -4775,6 +5043,51 @@ mod tests {
     }
 
     #[test]
+    fn persist_and_snapshot_fire_at_the_interval_boundary() {
+        let display = DisplayId("mon".into());
+        let cfg = WearConfig {
+            persist_interval: Duration::from_secs(120),
+            ..WearConfig::default()
+        };
+        let mut state = TrackerState::default();
+        state
+            .ledgers
+            .insert(display.clone(), fresh_ledger(&display, 1000));
+        state.last_persist_epoch_s.insert(display.clone(), 1000);
+        let snapshot = snapshot_with(&display, "active", None);
+
+        for (now, due) in [(1119, false), (1120, true), (1121, false), (1241, true)] {
+            let actions = tick(
+                &mut state,
+                &snapshot,
+                &HashMap::new(),
+                &cfg,
+                now,
+                Duration::from_secs(60),
+                None,
+                None,
+                &HashMap::new(),
+            );
+            assert_eq!(
+                actions.iter().any(|action| matches!(
+                    action,
+                    TrackerAction::Persist { display: target } if target == &display
+                )),
+                due,
+                "persist only when the full interval has elapsed (epoch {now})"
+            );
+            assert_eq!(
+                actions.iter().any(|action| matches!(
+                    action,
+                    TrackerAction::EmitSnapshot { display: target, .. } if target == &display
+                )),
+                due,
+                "publish the snapshot on the same tick as the persist (epoch {now})"
+            );
+        }
+    }
+
+    #[test]
     fn disabled_produces_no_actions() {
         let display = DisplayId("mon".into());
         let mut state = TrackerState::default();
@@ -4837,6 +5150,40 @@ mod tests {
     }
 
     // ── Step 5: persistence (tempdir) ────────────────────────────────────────
+
+    #[test]
+    fn tick_resizes_when_either_grid_dimension_changes_alone() {
+        let display = DisplayId("mon".into());
+        let snapshot = snapshot_with(&display, "active", None);
+        for (rows, cols) in [(5, 16), (9, 8)] {
+            let mut state = TrackerState::default();
+            state
+                .ledgers
+                .insert(display.clone(), fresh_ledger(&display, 0));
+            let cfg = WearConfig {
+                grid_rows: rows,
+                grid_cols: cols,
+                ..WearConfig::default()
+            };
+            let _ = tick(
+                &mut state,
+                &snapshot,
+                &HashMap::new(),
+                &cfg,
+                60,
+                Duration::from_secs(60),
+                None,
+                None,
+                &HashMap::new(),
+            );
+            let ledger = &state.ledgers[&display];
+            assert_eq!(
+                (ledger.grid_rows, ledger.grid_cols),
+                (rows, cols),
+                "wear must use the configured grid even if only one dimension changed"
+            );
+        }
+    }
 
     #[test]
     fn persist_then_load_round_trips() {
@@ -4952,6 +5299,21 @@ mod tests {
     /// `tmp_filename` output, and must NOT match a final ledger or any
     /// unrelated file — a false positive here would delete a live ledger.
     #[test]
+    fn tmp_sweep_keeps_a_file_at_the_exact_cutoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("wear-boundary.json.tmp.1.1");
+        std::fs::write(&file, "ledger bytes").unwrap();
+        let cutoff = file.metadata().unwrap().modified().unwrap();
+
+        prune_wear_temps_before(dir.path(), cutoff);
+
+        assert!(
+            file.exists(),
+            "a file at the cutoff is not older than the cutoff"
+        );
+    }
+
+    #[test]
     fn is_wear_persist_tmp_matches_only_persist_tmp_files() {
         assert!(is_wear_persist_tmp("wear-x.json.tmp.123.0"));
         assert!(is_wear_persist_tmp(&tmp_filename("mon")));
@@ -4959,6 +5321,50 @@ mod tests {
         assert!(!is_wear_persist_tmp("wear-x.json.corrupt.100"));
         assert!(!is_wear_persist_tmp("config.toml.tmp.fresh"));
         assert!(!is_wear_persist_tmp("unrelated.txt"));
+    }
+
+    #[test]
+    fn tmp_sweep_removes_only_old_persistence_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join("wear-old.json.tmp.1.1");
+        let recent = dir.path().join("wear-recent.json.tmp.1.2");
+        let unrelated = dir.path().join("backup.json.tmp.1.3");
+        let final_ledger = dir.path().join("wear-old.json");
+        for path in [&stale, &recent, &unrelated, &final_ledger] {
+            std::fs::write(path, "ledger bytes").unwrap();
+        }
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(7200);
+        for path in [&stale, &unrelated, &final_ledger] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
+        }
+
+        let log = capture_tracing(|| {
+            let sweep = std::panic::catch_unwind(|| prune_stale_wear_temps(dir.path()));
+            assert!(
+                sweep.is_ok(),
+                "the sweep must count one removal without overflow"
+            );
+        });
+
+        assert!(!stale.exists(), "the old persistence file must be removed");
+        for path in [&recent, &unrelated, &final_ledger] {
+            assert!(path.exists(), "the sweep must leave {}", path.display());
+        }
+        assert!(
+            log.lines()
+                .any(|line| line.contains("wear_tmp_pruned") && line.contains("count=1")),
+            "the sweep must report that it removed one file: {log}"
+        );
+        let log = capture_tracing(|| prune_stale_wear_temps(dir.path()));
+        assert!(
+            !log.contains("wear_tmp_pruned"),
+            "a sweep without removals must not report a removal: {log}"
+        );
     }
 
     #[test]

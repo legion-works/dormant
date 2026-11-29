@@ -1013,6 +1013,23 @@ mod tests {
     }
 
     #[test]
+    fn hamilton_gives_extra_nanoseconds_to_the_largest_remainders_in_row_order() {
+        let mut nanos = [10; 4];
+        let distribution = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            hamilton_distribute(&mut nanos, &[3, 2, 2, 1], 42, 40, 4);
+        }));
+        assert!(
+            distribution.is_ok(),
+            "distribution must accept two extra nanoseconds across four cells"
+        );
+        assert_eq!(
+            nanos,
+            [11, 11, 10, 10],
+            "the largest remainder wins first, then the first cell tied at the cutoff"
+        );
+    }
+
+    #[test]
     fn resize_grid_maps_spatial_density_not_flat_redistribution() {
         // P16 — pins the semantics, not just conservation
         // 1×2 grid with UNEVEN wear: left cell 4.0h, right cell 0.0h.
@@ -1036,12 +1053,56 @@ mod tests {
     }
 
     #[test]
+    fn resize_grid_integrates_partial_rows_and_columns() {
+        let mut ledger = WearLedger::new(ident(), PanelType::Unknown, 2, 2, 0);
+        ledger.cells[3].wear_hours = 9.0;
+
+        let resize = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ledger.resize_grid(3, 3);
+        }));
+        assert!(
+            resize.is_ok(),
+            "resize must accept wear on a lower source row"
+        );
+
+        let wear: Vec<_> = ledger.cells.iter().map(|cell| cell.wear_hours).collect();
+        assert_eq!(
+            wear,
+            [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 0.0, 2.0, 4.0],
+            "bottom-right source wear must map to the four overlapping cells"
+        );
+    }
+
+    #[test]
     fn resize_grid_to_zero_dimension_resets_total() {
         let mut l = WearLedger::new(ident(), PanelType::Unknown, 2, 2, 0);
         l.attribute_uniform(Duration::from_secs(7200), 1.0); // 2.0 total
         l.resize_grid(0, 0);
         assert_eq!(l.cells, Vec::<WearCell>::new());
         assert_eq!(l.total_on_hours, 0.0);
+    }
+
+    #[test]
+    fn resize_grid_resets_wear_if_either_grid_has_one_zero_dimension() {
+        for ((old_rows, old_cols), (rows, cols)) in [
+            ((0, 2), (2, 2)),
+            ((2, 0), (2, 2)),
+            ((2, 2), (0, 2)),
+            ((2, 2), (2, 0)),
+        ] {
+            let mut ledger = WearLedger::new(ident(), PanelType::Unknown, old_rows, old_cols, 0);
+            ledger.attribute_uniform(Duration::from_secs(3600), 1.0);
+            let resize = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ledger.resize_grid(rows, cols);
+            }));
+            assert!(resize.is_ok(), "resize must accept a single zero dimension");
+            assert_eq!(
+                ledger.total_on_hours, 0.0,
+                "a single zero dimension cannot carry prior wear across a resize"
+            );
+            assert_eq!((ledger.grid_rows, ledger.grid_cols), (rows, cols));
+            assert_eq!(ledger.cells.len(), usize::from(rows) * usize::from(cols));
+        }
     }
 
     // ── #196 / P2-6: wear conservation across grid resize ──────────────────
@@ -1055,6 +1116,22 @@ mod tests {
 
     fn cell_sum(l: &WearLedger) -> f64 {
         l.cells.iter().map(|c| c.wear_hours).sum()
+    }
+
+    #[test]
+    fn resize_grid_redistributes_wear_when_only_the_row_count_changes() {
+        let mut ledger = WearLedger::new(ident(), PanelType::Unknown, 2, 1, 0);
+        ledger.cells[1].wear_hours = 3.0;
+
+        ledger.resize_grid(3, 1);
+
+        assert_eq!(
+            (ledger.grid_rows, ledger.grid_cols),
+            (3, 1),
+            "a row-only config change must resize the ledger"
+        );
+        let wear: Vec<_> = ledger.cells.iter().map(|cell| cell.wear_hours).collect();
+        assert_eq!(wear, [0.0, 1.0, 2.0]);
     }
 
     #[test]
@@ -1126,6 +1203,15 @@ mod tests {
         );
         let long = "x".repeat(100);
         assert_eq!(sanitize_identity_key(&long).len(), 64);
+    }
+
+    #[test]
+    fn legacy_identity_key_preserves_underscores() {
+        assert_eq!(
+            sanitize_identity_key("Panel_1"),
+            "panel_1",
+            "legacy ledger lookup must preserve underscores from the identity"
+        );
     }
 
     #[test]

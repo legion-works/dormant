@@ -374,6 +374,25 @@ mod tests {
     }
 
     #[test]
+    fn targeted_actions_reject_a_prefix_of_a_reported_display() {
+        let mut snapshot = two_display_snapshot();
+        snapshot.displays = vec![display("desk-left"), display("desk-right")];
+
+        for action in [
+            Action::BlankOne("desk".into()),
+            Action::WakeOne("desk".into()),
+            Action::SwitchToLocal("desk".into()),
+        ] {
+            assert!(
+                matches!(
+                    plan_action(&action, Some(&snapshot), false),
+                    DispatchPlan::Ignore
+                ),
+                "{action:?} must not match a reported display by prefix"
+            );
+        }
+    }
+
     fn unreachable_suppresses_mutation_but_not_open_or_quit() {
         assert!(matches!(
             plan_action(&Action::Resume, None, true),

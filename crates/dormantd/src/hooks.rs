@@ -3151,6 +3151,25 @@ mod tests {
         assert_eq!(transport.connect_count(), 1);
     }
 
+    #[tokio::test]
+    async fn mqtt_publisher_does_not_retry_failed_publish_on_fresh_connection() {
+        let transport = Arc::new(ScriptedMqttTransport::new(vec![
+            Ok(vec![Err("initial publish failed".to_string())]),
+            Ok(vec![Ok(())]),
+        ]));
+        let publisher =
+            MqttPublisher::with_transport("mqtt://broker:1883".into(), None, transport.clone());
+
+        let result = publisher
+            .publish("test/topic", "payload", Duration::from_secs(1))
+            .await;
+
+        assert_eq!(transport.connect_count(), 1, "only cached failures retry");
+        assert!(
+            matches!(result, Err(MqttPublishError::Io(message)) if message == "initial publish failed")
+        );
+    }
+
     #[test]
     fn hook_engine_reconfigure_replaces_mqtt_publisher_configuration() {
         let initial = Arc::new(MqttPublisher::new(

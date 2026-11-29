@@ -307,21 +307,13 @@ async fn listen_for_activation(
         .await
         .map_err(|error| HotkeyError::DbusError(format!("signal subscribe: {error}")))?;
     while let Some(signal) = stream.next().await {
-        let body = signal.body();
-        let (message_session, shortcut_id, _timestamp, _options): (
-            ObjectPath<'_>,
-            String,
-            u64,
-            HashMap<String, Value>,
-        ) = match body.deserialize() {
-            Ok(value) => value,
+        match is_claim_activation(&signal, &session) {
+            Ok(true) => {}
+            Ok(false) => continue,
             Err(error) => {
                 warn!(error = %error, "ignored malformed portal Activated signal");
                 continue;
             }
-        };
-        if message_session.as_str() != session.as_str() || shortcut_id != "claim_panel" {
-            continue;
         }
         if tx.send(switch_to_local_action(target)).is_err() {
             break;
@@ -329,6 +321,17 @@ async fn listen_for_activation(
         debug!(%target, "switch hotkey activated via portal");
     }
     Ok(())
+}
+
+fn is_claim_activation(signal: &zbus::Message, session: &ObjectPath<'_>) -> zbus::Result<bool> {
+    let body = signal.body();
+    let (message_session, shortcut_id, _timestamp, _options): (
+        ObjectPath<'_>,
+        String,
+        u64,
+        HashMap<String, Value>,
+    ) = body.deserialize()?;
+    Ok(message_session.as_str() == session.as_str() && shortcut_id == "claim_panel")
 }
 
 #[cfg(test)]
@@ -449,6 +452,28 @@ mod tests {
             matches!(decode_response(&response_message(2)), Err(HotkeyError::DbusError(error)) if error == "portal request failed: response=2"),
             "portal response code two must report a failure"
         );
+    }
+
+    #[test]
+    fn portal_activation_requires_both_the_session_and_shortcut_id() {
+        let expected_session = ObjectPath::try_from("/session/expected").unwrap();
+        for (path, id, expected) in [
+            ("/session/expected", "claim_panel", true),
+            ("/session/expected", "other", false),
+            ("/session/other", "claim_panel", false),
+        ] {
+            let message_session = ObjectPath::try_from(path).unwrap();
+            let options = HashMap::<String, OwnedValue>::new();
+            let signal = zbus::Message::signal(PATH, INTERFACE, "Activated")
+                .unwrap()
+                .build(&(message_session, id, 0u64, options))
+                .unwrap();
+            assert_eq!(
+                is_claim_activation(&signal, &expected_session).unwrap(),
+                expected,
+                "a portal signal must match both session and shortcut: {path}, {id}"
+            );
+        }
     }
 
     #[test]

@@ -370,4 +370,108 @@ mod tests {
         );
         assert!(registrar.action.is_none() && registrar.conn.is_none());
     }
+
+    struct NameOwnerEndpoint {
+        client: &'static str,
+        owner: zbus::names::OwnedUniqueName,
+        matches: std::sync::Mutex<std::collections::HashSet<String>>,
+    }
+
+    impl NameOwnerEndpoint {
+        fn new() -> Self {
+            Self {
+                client: ":1.41",
+                owner: ":1.42".try_into().unwrap(),
+                matches: std::sync::Mutex::default(),
+            }
+        }
+    }
+
+    #[zbus::interface(name = "org.freedesktop.DBus")]
+    impl NameOwnerEndpoint {
+        fn hello(&self) -> &'static str {
+            self.client
+        }
+
+        fn get_name_owner(&self, name: &str) -> zbus::names::OwnedUniqueName {
+            assert_eq!(name, "org.kde.kglobalaccel");
+            self.owner.clone()
+        }
+
+        fn add_match(&self, rule: &str) {
+            self.matches.lock().unwrap().insert(rule.into());
+        }
+
+        fn remove_match(&self, rule: &str) {
+            self.matches.lock().unwrap().remove(rule);
+        }
+    }
+
+    #[tokio::test]
+    async fn activation_accepts_only_the_registered_component_and_action() {
+        use std::time::Duration;
+        use tokio::net::UnixStream;
+        use zbus::connection::Builder;
+
+        let deadline = Duration::from_secs(2);
+        let (server, client) = UnixStream::pair().unwrap();
+        let server = Builder::unix_stream(server)
+            .server(zbus::Guid::generate())
+            .unwrap()
+            .p2p()
+            .serve_at("/org/freedesktop/DBus", NameOwnerEndpoint::new())
+            .unwrap();
+        let client = Builder::unix_stream(client).p2p();
+        let (server, client) = tokio::time::timeout(deadline, async {
+            tokio::try_join!(server.build(), client.build())
+        })
+        .await
+        .expect("start the isolated KGlobalAccel signal peer")
+        .unwrap();
+
+        let path = "/component/dormant_tray";
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let listener = tokio::spawn(listen_for_activation(
+            client,
+            path.try_into().unwrap(),
+            "display",
+            tx,
+            ready_tx,
+        ));
+        let ready = tokio::time::timeout(deadline, ready_rx).await;
+        assert!(
+            matches!(ready, Ok(Ok(Ok(())))),
+            "the KGlobalAccel activation listener must subscribe before reporting ready: {ready:?}"
+        );
+
+        for (component, action) in [
+            ("other-component-1", ACTION),
+            ("other-component-2", ACTION),
+            (COMPONENT, "other-action-1"),
+            (COMPONENT, "other-action-2"),
+            (COMPONENT, ACTION),
+        ] {
+            let message = zbus::Message::signal(path, COMPONENT_INTERFACE, "globalShortcutPressed")
+                .unwrap()
+                .sender(":1.42")
+                .unwrap()
+                .build(&(component, action, 0_i64))
+                .unwrap();
+            server.send(&message).await.unwrap();
+        }
+        server.close().await.unwrap();
+        tokio::time::timeout(deadline, listener)
+            .await
+            .expect("the listener must stop when the peer closes")
+            .unwrap()
+            .unwrap();
+
+        let actions: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(
+            actions,
+            [Action::SwitchToLocal("display".into())],
+            "only the registered component and action may dispatch a switch"
+        );
+    }
 }

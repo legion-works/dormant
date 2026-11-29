@@ -415,6 +415,17 @@ mod tests {
     }
 
     #[test]
+    fn desaturate_uses_all_three_color_channels() {
+        let mut pixel = argb(80, 90, 120, 60);
+        desaturate(&mut pixel);
+        assert_eq!(
+            pixel,
+            argb(80, 90, 105, 75),
+            "the grey midpoint must include all three channels without changing alpha"
+        );
+    }
+
+    #[test]
     fn pause_badge_writes_yellow_in_bottom_right_quadrant() {
         // 24×24 fixture with one fully-opaque white pixel per location.
         let size = 24u32;

@@ -793,12 +793,19 @@ mod tests {
 
     #[test]
     fn valid_dump_at_the_size_limit_is_accepted() {
-        let mut dump = " ".repeat(super::MAX_INPUT_LEN - 2);
+        const FOUR_MIB: usize = 4_194_304;
+        let mut dump = " ".repeat(FOUR_MIB - 2);
         dump.push_str("[]");
         assert_eq!(
             classify(&dump, &default_cfg()),
             Ok(KindStates::default()),
             "the size limit accepts a dump exactly at the cap"
+        );
+        dump.push(' ');
+        assert_eq!(
+            classify(&dump, &default_cfg()),
+            Err(ClassifyError::TooLarge),
+            "the size limit rejects a dump one byte above four MiB"
         );
     }
 
@@ -836,9 +843,10 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 mod poller_tests {
     use super::{
-        AudioDeps, AudioRule, FailureKind, TickOutcome, production_reap_probe, run_loop,
-        run_loop_with_reap_cap, run_tick,
+        AudioDeps, AudioRule, FailureKind, ReapOutcome, ReapProbe, TickOutcome,
+        production_reap_probe, run_loop, run_loop_with_reap_cap, run_tick,
     };
+    use crate::inhibitor_test_trace::InhibitorEvents;
     use dormant_core::config::schema::AudioConfig;
     use dormant_core::rules::{ControlMsg, InhibitorKind};
     use dormant_core::types::RuleId;
@@ -846,8 +854,9 @@ mod poller_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, oneshot};
     use tokio_util::sync::CancellationToken;
+    use tracing::instrument::WithSubscriber as _;
 
     const MOVIE: &str = include_str!("../tests/fixtures/pw_dump/movie.json");
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
@@ -1048,6 +1057,125 @@ mod poller_tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reap_capacity_counts_only_children_that_have_not_exited() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_script(dir.path(), "pw-dump", "#!/bin/sh\nexec sleep 100000\n");
+        for child_exited in [false, true] {
+            let (ctl, _updates) = mpsc::channel(4);
+            let deps = AudioDeps {
+                ctl,
+                cfg: cfg(&script, Duration::from_millis(100), Duration::ZERO),
+                rules: Vec::new(),
+            };
+            let cancel = CancellationToken::new();
+            let worker_cancel = cancel.clone();
+            let (count_tx, count_rx) = oneshot::channel();
+            let task = tokio::spawn(async move {
+                let mut probe: ReapProbe = Box::new(move |child| {
+                    Box::pin(async move {
+                        if child_exited {
+                            child.start_kill().unwrap();
+                            child.wait().await.unwrap();
+                        }
+                        ReapOutcome::Unreapable
+                    })
+                });
+                let mut first_check = true;
+                let mut count_tx = Some(count_tx);
+                let mut cap = |count| {
+                    if std::mem::take(&mut first_check) {
+                        return false;
+                    }
+                    if let Some(tx) = count_tx.take() {
+                        let _ = tx.send(count);
+                    }
+                    true
+                };
+                run_loop_with_reap_cap(deps, &mut probe, worker_cancel, &mut cap).await;
+            });
+            let occupied = tokio::time::timeout(Duration::from_secs(2), count_rx)
+                .await
+                .expect("the poller must check reap capacity after a timed-out probe")
+                .unwrap();
+            cancel.cancel();
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                occupied,
+                usize::from(!child_exited),
+                "only a live unreaped child must occupy reap capacity"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn poller_reports_parse_errors_failures_and_timeouts_separately() {
+        let dir = tempfile::tempdir().unwrap();
+        for (case, body, expected) in [
+            ("invalid", "#!/bin/sh\nprintf invalid\n", [1, 0, 0]),
+            ("nonzero", "#!/bin/sh\nexit 1\n", [0, 1, 0]),
+            ("timeout", "#!/bin/sh\nexec sleep 100000\n", [0, 1, 2]),
+        ] {
+            let script = write_script(dir.path(), case, body);
+            let (ctl, _updates) = mpsc::channel(4);
+            let deps = AudioDeps {
+                ctl,
+                cfg: cfg(&script, Duration::from_millis(100), Duration::ZERO),
+                rules: Vec::new(),
+            };
+            let cancel = CancellationToken::new();
+            let worker_cancel = cancel.clone();
+            let events = InhibitorEvents::default();
+            let (done_tx, done_rx) = oneshot::channel();
+            let task = tokio::spawn(
+                async move {
+                    let mut done_tx = Some(done_tx);
+                    let mut checks = 0;
+                    let mut cap = |_| {
+                        checks += 1;
+                        if checks < 3 {
+                            return false;
+                        }
+                        if let Some(tx) = done_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        true
+                    };
+                    let mut probe = production_reap_probe();
+                    run_loop_with_reap_cap(deps, &mut probe, worker_cancel, &mut cap).await;
+                }
+                .with_subscriber(events.subscriber()),
+            );
+            tokio::time::timeout(Duration::from_secs(3), done_rx)
+                .await
+                .expect("the poller must complete two probe ticks")
+                .unwrap();
+            cancel.cancel();
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                events.count("audio_parse_failed"),
+                expected[0],
+                "the poller must warn once about invalid dumps ({case})"
+            );
+            assert_eq!(
+                events.count("audio_inhibitor_unreachable"),
+                expected[1],
+                "the poller must warn once about probe failures ({case})"
+            );
+            assert_eq!(
+                events.count("audio_poll_overrun"),
+                expected[2],
+                "the poller must report overruns only for timed-out probes ({case})"
+            );
+        }
     }
 
     #[tokio::test]

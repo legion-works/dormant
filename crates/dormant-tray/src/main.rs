@@ -186,3 +186,16 @@ fn run_linux() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn startup_installs_tracing() {
+        assert!(!tracing::dispatcher::has_been_set());
+        super::install_tracing();
+        assert!(
+            tracing::dispatcher::has_been_set(),
+            "the tray must install a tracing subscriber for startup diagnostics"
+        );
+    }
+}

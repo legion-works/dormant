@@ -488,8 +488,8 @@ async fn run_pipe(
 }
 
 /// Handle one client connection: read line-delimited JSON, dispatch, write
-/// responses.  Lines are capped at [`MAX_LINE_BYTES`]; oversized lines get an
-/// error response and the connection stays usable.
+/// responses.  Lines are capped at [`MAX_LINE_BYTES`]; an oversized line, like
+/// any other read error, closes the connection without a response.
 #[allow(
     clippy::too_many_lines,
     reason = "IPC variants deliberately remain visible in one exhaustive dispatch match."
@@ -1226,7 +1226,8 @@ where
         // Check if we already have a complete line in buf (from a prior read).
         if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             if pos > MAX_LINE_BYTES {
-                // Drain the oversized line so the connection stays usable.
+                // Remove the oversized line from the buffer. The caller closes
+                // the connection on this error.
                 buf.drain(..=pos);
                 anyhow::bail!("line exceeds maximum length of {MAX_LINE_BYTES} bytes");
             }
@@ -1330,6 +1331,25 @@ mod tests {
         assert!(
             gate.try_acquire("oled-b").is_ok(),
             "a terminal flow must not wedge consent for another display"
+        );
+    }
+
+    #[test]
+    fn consent_gate_rejects_same_display_through_a_clone() {
+        let gate = ConsentGate::default();
+        let other_connection = gate.clone();
+        let first = gate.try_acquire("oled-a").expect("first display acquires");
+
+        assert_eq!(
+            other_connection
+                .try_acquire("oled-a")
+                .expect_err("same-display retry must be busy while the first lease is held"),
+            "oled-a"
+        );
+        drop(first);
+        assert!(
+            other_connection.try_acquire("oled-a").is_ok(),
+            "same-display retry must succeed after the first lease drops"
         );
     }
 
@@ -1583,6 +1603,156 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn legacy_wear_requests_require_at_most_one_selected_display() {
+        use dormant_core::ipc_proto::WearSamplingStatus;
+
+        let registry = crate::active_sampler::SharedSamplerRegistry::default();
+        let gate = ConsentGate::default();
+        for count in 0..=2 {
+            let selected: super::SelectedDisplays = Arc::new(move || {
+                ["oled-a", "tv"]
+                    .into_iter()
+                    .take(count)
+                    .map(str::to_owned)
+                    .collect()
+            });
+            let responses = [
+                (
+                    "enable",
+                    super::handle_wear_enable_unit(&registry, &selected, &consent_outputs(), &gate)
+                        .await,
+                ),
+                (
+                    "status",
+                    super::handle_wear_status_unit(&registry, &selected),
+                ),
+                (
+                    "disable",
+                    super::handle_wear_disable_unit(&registry, false, &selected).await,
+                ),
+            ];
+            for (action, response) in responses {
+                if count == 2 {
+                    assert_eq!(
+                        response.error.as_deref(),
+                        Some(
+                            "E_CONFIG_INVALID: multiple displays configured — use the per-display request"
+                        ),
+                        "legacy {action} must require an explicit display when two are selected"
+                    );
+                } else {
+                    assert_eq!(
+                        response.wear_sampling,
+                        Some(WearSamplingStatus::Error(
+                            "wear_sampling_unsupported".to_owned()
+                        )),
+                        "legacy {action} must allow {count} selected displays without a sampler"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn wear_requests_reject_an_unselected_display_even_if_its_sampler_exists() {
+        let (registry, mut oled_a_rx, _tv_rx) = consent_test_registry();
+        oled_a_rx.close();
+        let selected: super::SelectedDisplays = Arc::new(|| vec!["tv".to_owned()]);
+        let responses = [
+            (
+                "enable",
+                handle_wear_enable_for(
+                    &registry,
+                    "oled-a",
+                    &selected,
+                    &consent_outputs(),
+                    &ConsentGate::default(),
+                )
+                .await,
+            ),
+            (
+                "status",
+                super::handle_wear_status_for(&registry, "oled-a", &selected),
+            ),
+            (
+                "disable",
+                super::handle_wear_disable_for(&registry, "oled-a", true, &selected).await,
+            ),
+        ];
+        for (action, response) in responses {
+            assert_eq!(
+                response.error.as_deref(),
+                Some("E_CONFIG_INVALID: display 'oled-a' is not a selected wear-sampling display"),
+                "{action} must reject a sampler whose display is not selected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_sampler_command_reports_the_error_and_releases_consent() {
+        use dormant_core::ipc_proto::WearSamplingStatus;
+
+        let (registry, oled_a_rx, _tv_rx) = consent_test_registry();
+        drop(oled_a_rx);
+        let gate = ConsentGate::default();
+        let response = handle_wear_enable_for(
+            &registry,
+            "oled-a",
+            &selected_consent_displays(),
+            &consent_outputs(),
+            &gate,
+        )
+        .await;
+
+        assert_eq!(
+            response.wear_sampling,
+            Some(WearSamplingStatus::Error(
+                "wear_sampling_command_closed".to_owned()
+            )),
+            "a closed command channel must return a specific sampler error"
+        );
+        assert!(
+            gate.try_acquire("tv").is_ok(),
+            "send failure must release consent"
+        );
+    }
+
+    #[tokio::test]
+    async fn wear_enable_resolves_the_compositor_output_when_consent_is_needed() {
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .finish(),
+        );
+        let (registry, oled_a_rx, _tv_rx) = consent_test_registry();
+        drop(oled_a_rx);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let recorded = calls.clone();
+        let outputs: CompositorOutputResolver = Arc::new(move |display| {
+            assert_eq!(
+                display, "oled-a",
+                "resolve the output for the consent target"
+            );
+            recorded.fetch_add(1, Ordering::Relaxed);
+            Some("DP-1".to_owned())
+        });
+
+        handle_wear_enable_for(
+            &registry,
+            "oled-a",
+            &selected_consent_displays(),
+            &outputs,
+            &ConsentGate::default(),
+        )
+        .await;
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            1,
+            "include the compositor output in the consent diagnostic"
+        );
+    }
+
     #[test]
     fn sampler_status_views_keep_two_display_lifecycles_independent() {
         let now = dormant_core::types::Tick::now();
@@ -1809,6 +1979,118 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_socket_limits_initial_permissions_and_restores_umask() {
+        const CHILD: &str = "DORMANT_IPC_UMASK_TEST_CHILD";
+        const CALLER_MASK: libc::mode_t = 0o027;
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ipc::tests::bind_socket_limits_initial_permissions_and_restores_umask",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("run the umask check in a separate process");
+            assert!(
+                output.status.success(),
+                "isolated umask check failed: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        unsafe { libc::umask(CALLER_MASK) };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dormant.sock");
+        let _listener = super::bind_socket(&path).expect("bind a new socket");
+        assert_eq!(
+            unsafe { libc::umask(CALLER_MASK) },
+            CALLER_MASK,
+            "successful bind must restore the caller's umask"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+            0,
+            "a newly bound socket must not grant group or other access before chmod"
+        );
+
+        super::bind_socket(&path).expect_err("bind must fail at an occupied path");
+        assert_eq!(
+            unsafe { libc::umask(CALLER_MASK) },
+            CALLER_MASK,
+            "failed bind must restore the caller's umask"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_server_replaces_stale_socket_serves_clients_and_unlinks_on_shutdown() {
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dormant.sock");
+        drop(std::os::unix::net::UnixListener::bind(&path).expect("leave a stale socket"));
+
+        let (ctl_tx, cancel) = fake_engine();
+        let (reload_tx, _reload_rx) = mpsc::channel(8);
+        let server = super::spawn(
+            &path,
+            ctl_tx.clone(),
+            dormant_core::reload::ReloadRequester::new(reload_tx),
+            fake_doctor(ctl_tx.clone()),
+            fake_direct_switch(ctl_tx),
+            Arc::new(std::sync::RwLock::new(std::collections::BTreeMap::new())),
+            cancel.clone(),
+            Arc::new(Vec::new),
+            Arc::new(|_| None),
+        )
+        .expect("replace a stale socket at startup");
+        assert_eq!(
+            std::fs::metadata(&path)
+                .expect("successful startup must keep the socket linked")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "the live socket must allow read and write only for the owner"
+        );
+        assert!(
+            super::bind_unix_listener(&path)
+                .expect_err("refuse to replace a live socket")
+                .to_string()
+                .contains("already in use"),
+            "identify the running daemon"
+        );
+
+        let mut client = tokio::net::UnixStream::connect(&path)
+            .await
+            .expect("connect to the live socket");
+        client.write_all(b"{\"req\":\"status\"}\n").await.unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            BufReader::new(client).read_line(&mut line),
+        )
+        .await
+        .expect("the Unix accept loop must serve the connection")
+        .expect("read the status reply");
+        let response: dormant_core::ipc_proto::IpcResponse = serde_json::from_str(&line)
+            .expect("the accepted connection must return a status reply");
+        assert_eq!(response.error.as_deref(), Some("engine not available"));
+
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("cancellation must end the accept loop")
+            .expect("join the Unix accept loop");
+        assert!(!path.exists(), "shutdown must unlink the socket");
+    }
+
     /// The connection handler is transport-generic: driving it over a
     /// `tokio::io::duplex` pair (not a `UnixStream`) proves the bound is real
     /// and is the seam the Windows named-pipe transport reuses.
@@ -1867,6 +2149,107 @@ mod tests {
 
         drop(client);
         handler.await.expect("handler task completes on disconnect");
+    }
+
+    #[tokio::test]
+    async fn bounded_read_counts_content_bytes_with_or_without_newline() {
+        const CAP: usize = 1_048_576;
+        for terminated in [false, true] {
+            for length in [CAP, CAP + 1] {
+                let mut input = vec![b'x'; length];
+                if terminated {
+                    input.push(b'\n');
+                }
+                let mut reader = tokio::io::BufReader::new(input.as_slice());
+                let result = super::read_line_bounded(&mut reader).await;
+                if length == CAP {
+                    assert!(
+                        result
+                            .expect("accept content at the byte cap")
+                            .as_deref()
+                            .map(str::as_bytes)
+                            == Some(&input[..length]),
+                        "return the full request without the terminator (terminated={terminated})"
+                    );
+                } else {
+                    assert!(
+                        result
+                            .expect_err("reject content one byte above the cap")
+                            .to_string()
+                            .contains("line exceeds maximum length"),
+                        "report the byte cap (terminated={terminated})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_write_counts_response_bytes_and_adds_newline() {
+        const CAP: usize = 1_048_576;
+        let mut output = Vec::new();
+        let mut response = "é".repeat(CAP / 2);
+        super::write_line(&mut output, &response)
+            .await
+            .expect("accept a response at the byte cap");
+        assert!(
+            output.strip_suffix(b"\n") == Some(response.as_bytes()),
+            "write the entire response followed by exactly one newline"
+        );
+
+        output.clear();
+        response.push('x');
+        assert!(
+            super::write_line(&mut output, &response)
+                .await
+                .expect_err("reject a response one byte above the cap")
+                .to_string()
+                .contains("response line exceeds maximum length"),
+            "report the response byte cap"
+        );
+        assert!(output.is_empty(), "do not send an oversized response");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn events_subscribes_reports_lag_and_ends_when_the_engine_closes() {
+        use dormant_core::rules::{ControlMsg, DaemonEvent};
+        use serde_json::json;
+        use tokio::io::AsyncReadExt as _;
+
+        let (ctl_tx, mut ctl_rx) = mpsc::channel(1);
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        let handler = tokio::spawn(async move { super::handle_events(&ctl_tx, &mut server).await });
+        let Some(ControlMsg::SubscribeEvents(reply)) = ctl_rx.recv().await else {
+            panic!("events must ask the engine for a subscription");
+        };
+        let (events, receiver) = tokio::sync::broadcast::channel(1);
+        events.send(DaemonEvent::ConfigReloaded).unwrap();
+        events.send(DaemonEvent::ConfigReloaded).unwrap();
+        drop(events);
+        reply.send(receiver).unwrap();
+
+        let mut wire = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.read_to_string(&mut wire),
+        )
+        .await
+        .expect("closing the event source must close the client stream")
+        .unwrap();
+        let messages: Vec<serde_json::Value> = wire
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("parse event frame"))
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                json!({"event": "subscribed"}),
+                json!({"event": "stream_lagged", "skipped": 1}),
+                json!({"event": "config_reloaded"}),
+            ],
+            "send the subscription, lag and remaining event in order"
+        );
+        handler.await.unwrap();
     }
 
     // ── Fix C (#138): exit code stability ─────────────────────────────────
@@ -1955,26 +2338,17 @@ mod tests {
     mod blank_routing {
         use crate::ipc::{handle_blank, handle_exercise, handle_wake};
         use dormant_core::ipc_proto::{BlankRequestMode, IpcResponse};
-        use dormant_core::rules::{ControlMsg, DisplaySnapshot, StateSnapshot};
+        use dormant_core::rules::{ControlMsg, DisplaySnapshot, ExerciseReport, StateSnapshot};
+        use dormant_core::types::DisplayId;
         use std::sync::Arc;
+        use std::time::Duration;
         use tokio::sync::mpsc;
         use tokio::task::JoinHandle;
+        use tokio::time::{Instant, timeout};
         use tokio_util::sync::CancellationToken;
 
-        /// Spawn a fake engine that responds to `ControlMsg::Snapshot` with a
-        /// snapshot containing one configured display, and records the LAST
-        /// non-snapshot `ControlMsg` it received.
-        fn spawn_blank_fake_engine(
-            display: &str,
-        ) -> (
-            mpsc::Sender<ControlMsg>,
-            Arc<std::sync::Mutex<Option<ControlMsg>>>,
-            CancellationToken,
-        ) {
-            let (ctl_tx, mut ctl_rx) = mpsc::channel::<ControlMsg>(64);
-            let last_msg = Arc::new(std::sync::Mutex::new(None::<ControlMsg>));
-            let record = last_msg.clone();
-            let snap = StateSnapshot {
+        fn single_display_snapshot(display: &str) -> StateSnapshot {
+            StateSnapshot {
                 sensors: vec![],
                 zones: vec![],
                 displays: vec![(
@@ -1999,7 +2373,23 @@ mod tests {
                 rollback: None,
                 kvm: None,
                 wear_sampling_status: None,
-            };
+            }
+        }
+
+        /// Spawn a fake engine that responds to `ControlMsg::Snapshot` with a
+        /// snapshot containing one configured display, and records the LAST
+        /// non-snapshot `ControlMsg` it received.
+        fn spawn_blank_fake_engine(
+            display: &str,
+        ) -> (
+            mpsc::Sender<ControlMsg>,
+            Arc<std::sync::Mutex<Option<ControlMsg>>>,
+            CancellationToken,
+        ) {
+            let (ctl_tx, mut ctl_rx) = mpsc::channel::<ControlMsg>(64);
+            let last_msg = Arc::new(std::sync::Mutex::new(None::<ControlMsg>));
+            let record = last_msg.clone();
+            let snap = single_display_snapshot(display);
             tokio::spawn(async move {
                 while let Some(msg) = ctl_rx.recv().await {
                     match msg {
@@ -2129,6 +2519,98 @@ mod tests {
             let (ctl_tx, ctl_rx) = mpsc::channel(8);
             let handler = tokio::spawn(async move { handle_exercise(&ctl_tx, "missing").await });
             assert_missing_snapshot_rejects(ctl_rx, handler).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn wake_dispatches_only_the_display_named_in_the_snapshot() {
+            for display in ["main", "missing"] {
+                let (ctl_tx, mut ctl_rx) = mpsc::channel(2);
+                let handler = tokio::spawn(async move { handle_wake(&ctl_tx, display).await });
+                let Some(ControlMsg::Snapshot(reply)) = ctl_rx.recv().await else {
+                    panic!("wake must request a snapshot before dispatch");
+                };
+                reply.send(single_display_snapshot("main")).unwrap();
+
+                let response = handler.await.unwrap();
+                let dispatched = ctl_rx.try_recv().ok();
+                if display == "main" {
+                    assert!(response.ok, "wake for a known display must succeed");
+                    assert!(
+                        matches!(dispatched, Some(ControlMsg::ForceWake(ref id)) if id.0 == display),
+                        "known display must dispatch ForceWake(main), got {dispatched:?}"
+                    );
+                } else {
+                    assert!(!response.ok, "wake for an unknown display must fail");
+                    assert_eq!(response.error.as_deref(), Some("unknown display 'missing'"));
+                    assert!(dispatched.is_none(), "must not dispatch an unknown display");
+                }
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn exercise_dispatches_and_maps_terminal_engine_replies() {
+            let expected = ExerciseReport {
+                display: DisplayId("main".to_owned()),
+                pre_phase: "active".to_owned(),
+                operation_id: Some(7),
+                generation: None,
+                paused_rules: Vec::new(),
+                steps: Vec::new(),
+            };
+            for expected_error in [
+                None,
+                Some("exercise: engine dropped reply"),
+                Some("exercise: timed out"),
+            ] {
+                let (ctl_tx, mut ctl_rx) = mpsc::channel(2);
+                let handler = tokio::spawn(async move { handle_exercise(&ctl_tx, "main").await });
+                let Some(ControlMsg::Snapshot(reply)) = ctl_rx.recv().await else {
+                    panic!("exercise must request a snapshot before dispatch");
+                };
+                reply.send(single_display_snapshot("main")).unwrap();
+                let start = Instant::now();
+                let Some(ControlMsg::Exercise { display, reply }) = ctl_rx.recv().await else {
+                    panic!("exercise must dispatch its control request");
+                };
+                assert_eq!(display, expected.display);
+
+                let pending_reply = match expected_error {
+                    None => {
+                        reply.send(expected.clone()).unwrap();
+                        None
+                    }
+                    Some("exercise: engine dropped reply") => {
+                        drop(reply);
+                        None
+                    }
+                    _ => Some(reply),
+                };
+                let response = timeout(Duration::from_secs(21), handler)
+                    .await
+                    .expect("exercise must stop waiting for a pending reply")
+                    .unwrap();
+                assert_eq!(
+                    response.ok,
+                    expected_error.is_none(),
+                    "exercise reply status"
+                );
+                assert_eq!(
+                    response.error.as_deref(),
+                    expected_error,
+                    "exercise reply error"
+                );
+                if pending_reply.is_some() {
+                    assert!(
+                        start.elapsed() >= Duration::from_secs(20),
+                        "exercise must give the engine its full reply window"
+                    );
+                }
+                if expected_error.is_none() {
+                    assert_eq!(response.exercise_report.as_ref(), Some(&expected));
+                } else {
+                    assert!(response.exercise_report.is_none());
+                }
+            }
         }
     }
 

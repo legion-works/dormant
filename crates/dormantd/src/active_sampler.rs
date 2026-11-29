@@ -1667,6 +1667,9 @@ async fn run(
                     &deps.latest_grids,
                     &deps.display_id,
                 );
+                // A mismatched or unknown source skips the capture even when the
+                // cadence fired, so the wear tracker does not see a stale grid
+                // as a new sample.
                 let gate_skip = !panel_allows
                     || matches!(
                         runtime.gate_state.as_ref(),

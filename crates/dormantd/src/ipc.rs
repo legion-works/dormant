@@ -1333,6 +1333,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn consent_gate_rejects_same_display_through_a_clone() {
+        let gate = ConsentGate::default();
+        let other_connection = gate.clone();
+        let first = gate.try_acquire("oled-a").expect("first display acquires");
+
+        assert_eq!(
+            other_connection
+                .try_acquire("oled-a")
+                .expect_err("same-display retry must be busy while the first lease is held"),
+            "oled-a"
+        );
+        drop(first);
+        assert!(
+            other_connection.try_acquire("oled-a").is_ok(),
+            "same-display retry must succeed after the first lease drops"
+        );
+    }
+
     fn consent_test_registry() -> (
         crate::active_sampler::SharedSamplerRegistry,
         mpsc::Receiver<crate::active_sampler::SamplerCommand>,

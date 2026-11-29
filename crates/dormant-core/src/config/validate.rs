@@ -8668,4 +8668,23 @@ unavailable_policy = "absent"
             "reprobe_interval equal to poll_interval must be accepted: {errors:?}"
         );
     }
+
+    #[test]
+    fn hook_timeouts_accept_inclusive_limits() {
+        let display = "config_version = 1\n[displays.main]\ncontrollers = ['ddcci']\nscope = 'shared'\nshared_input_code = 1\nblank_mode = 'power_off'\n[displays.main.hooks]\n";
+        let errors = validate_str(&format!("{display}timeout = '99ms'\n"));
+        assert!(
+            errors.iter().any(|error| error
+                .detail
+                .contains("hooks.timeout 99ms is below the minimum of 100ms")),
+            "aggregate timeout below 100ms must be rejected: {errors:?}"
+        );
+        let errors = validate_str(&format!(
+            "{display}timeout = '100ms'\nbefore_acquire = [{{ command = ['true'], timeout = '100ms' }}]\n"
+        ));
+        assert!(
+            errors.is_empty(),
+            "aggregate and action timeouts at 100ms must be accepted: {errors:?}"
+        );
+    }
 }

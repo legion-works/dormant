@@ -1038,6 +1038,7 @@ mod tests {
         /// Scripted [`DisplayController::write_input_source`] responses.
         input_source_writes: VecDeque<Result<(), CmdFailure>>,
         power_checks: VecDeque<Result<bool, String>>,
+        command_input_source: Option<u8>,
     }
 
     impl FakeController {
@@ -1261,6 +1262,10 @@ mod tests {
             let mut state = self.inner.lock().unwrap();
             state.log.push((self.name.to_string(), "ensure_powered_on"));
             state.power_checks.pop_front().unwrap_or(Ok(false))
+        }
+
+        async fn read_input_source(&self) -> Result<Option<u8>, String> {
+            Ok(self.inner.lock().unwrap().command_input_source)
         }
 
         async fn write_input_source(&self, _target: InputSourceTarget) -> Result<(), CmdFailure> {
@@ -2108,6 +2113,21 @@ mod tests {
         let (executor, _) = executor_with(vec![no_readback, reader], default_retry());
 
         assert_eq!(executor.read_input_source_sampled().await, Ok(Some(0x11)));
+    }
+
+    #[tokio::test]
+    async fn command_input_source_chain_walks_to_reader_at_command_priority() {
+        let first = FakeController::new("no-readback", vec![]);
+        let second = FakeController::new("reader", vec![]);
+        second.inner.lock().unwrap().command_input_source = Some(17);
+        second.push_input_source(Ok(Some(19)));
+        let (exec, _) = executor_with(vec![first, second], default_retry());
+
+        assert_eq!(
+            exec.read_input_source().await.unwrap(),
+            Some(17),
+            "command-priority readback must return the fallback controller's input"
+        );
     }
 
     #[tokio::test]

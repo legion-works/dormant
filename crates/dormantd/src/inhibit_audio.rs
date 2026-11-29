@@ -36,3 +36,27 @@ pub fn spawn(
         run_loop(deps, probe, cancel).await;
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dormant_core::rules::InhibitorKind;
+    use dormant_core::types::RuleId;
+
+    #[tokio::test]
+    async fn audio_inhibitor_spawns_a_task_for_a_declared_rule() {
+        let (ctl, _messages) = mpsc::channel(1);
+        let task = spawn(
+            vec![AudioRule {
+                rule: RuleId("panel".into()),
+                kinds: vec![InhibitorKind::AudioPlayback],
+            }],
+            AudioConfig::default(),
+            ctl,
+            CancellationToken::new(),
+        )
+        .expect("an audio rule must spawn its poller");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+}

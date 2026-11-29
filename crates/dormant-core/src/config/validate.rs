@@ -8746,4 +8746,14 @@ displays = ["panel"]
             "unsupported power_off must be rejected even before the terminal stage: {errors:?}"
         );
     }
+
+    #[test]
+    fn disabled_active_sampling_needs_no_suspension_warning() {
+        let cfg = wear_config("enabled = false\n[wear.active_sampling]\nenabled = false\n");
+        let warnings = collect_active_sampling_warnings(&cfg);
+        assert!(
+            warnings.is_empty(),
+            "disabled active sampling must not warn about suspension: {warnings:?}"
+        );
+    }
 }

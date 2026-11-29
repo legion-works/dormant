@@ -344,6 +344,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compositor_gets_the_tray_identity_and_status_pixmaps() {
+        let (tray, state) = reachable_tray().await;
+        assert_eq!(
+            Tray::id(&tray),
+            "dormant-tray",
+            "the tray ID must stay stable"
+        );
+        assert_eq!(
+            Tray::title(&tray),
+            "dormant",
+            "the tray must have an accessible title"
+        );
+        for (status, expected) in [
+            (IconState::Normal, &tray.icons.base),
+            (IconState::Failure, &tray.icons.failure),
+            (IconState::Paused, &tray.icons.paused),
+            (IconState::Unreachable, &tray.icons.unreachable),
+        ] {
+            state.lock().await.icon_state = status;
+            let icons = Tray::icon_pixmap(&tray);
+            assert_eq!(
+                icons.len(),
+                expected.len(),
+                "all {status:?} sizes must be sent"
+            );
+            for (icon, (size, bytes)) in icons.iter().zip(expected) {
+                assert_eq!(
+                    (icon.width, icon.height),
+                    (size.cast_signed(), size.cast_signed())
+                );
+                assert_eq!(&icon.data, bytes);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn menu_contention_keeps_cached_display_submenu_and_enabled_mutations() {
         let (tray, state) = reachable_tray().await;
         let _ = Tray::menu(&tray);

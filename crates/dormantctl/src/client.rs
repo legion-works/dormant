@@ -741,6 +741,34 @@ mod tests {
         ));
         assert!(matches!(stream.next(), Some(Ok(DaemonEvent::Unknown))));
     }
+
+    #[test]
+    fn event_stream_accepts_a_frame_at_the_limit_and_rejects_one_byte_more() {
+        const MAX_FRAME_BYTES: usize = 1_048_576;
+
+        for frame_bytes in [MAX_FRAME_BYTES, MAX_FRAME_BYTES + 1] {
+            let mut frame = b"{\"event\":\"config_reloaded\"}".to_vec();
+            frame.resize(frame_bytes - 1, b' ');
+            frame.push(b'\n');
+            let mut stream = EventStream::from_reader_for_test(BufReader::new(frame.as_slice()));
+            let item = stream
+                .next()
+                .expect("a frame must produce an event or error");
+
+            if frame_bytes == MAX_FRAME_BYTES {
+                assert!(
+                    matches!(item, Ok(DaemonEvent::ConfigReloaded)),
+                    "an event frame at the byte limit must be accepted: {item:?}"
+                );
+            } else {
+                let error = item.expect_err("an event frame over the byte limit must be rejected");
+                assert!(
+                    error.to_string().contains("exceeds maximum length"),
+                    "oversize must be reported as a length error: {error:#}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(all(windows, test))]

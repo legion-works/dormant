@@ -5336,6 +5336,9 @@ mod tests {
             let transition = decide(case.state, case.trigger, case.has_consent_record);
             assert_eq!(transition.next, case.next, "{} next state", case.name);
             assert_eq!(transition.effects, case.effects, "{} effects", case.name);
+        }
+    }
+
     #[test]
     fn decide_reenable_notifications_leave_a_live_session_unchanged() {
         for delta in [
@@ -5358,6 +5361,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn decide_ignores_inactive_consent_and_capture_events_when_disabled() {
+        for trigger in [
+            Trigger::ConsentDenied,
+            Trigger::ConsentTimedOut,
+            Trigger::WrongMonitor,
+            Trigger::Forget,
+            Trigger::Connected,
+            Trigger::TransportFailed,
+            Trigger::AuthFailed,
+            Trigger::SessionClosed,
+            Trigger::CaptureFailed,
+            Trigger::ConfigChanged(ConfigDelta::LimitsChanged),
+        ] {
+            assert_eq!(
+                decide(SamplingState::Disabled, trigger, true),
+                Transition {
+                    next: SamplingState::Disabled,
+                    effects: vec![],
+                },
+                "{trigger:?} must not restart a disabled sampler or publish a fallback"
+            );
         }
     }
 

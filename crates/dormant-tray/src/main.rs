@@ -186,3 +186,52 @@ fn run_linux() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn startup_installs_tracing() {
+        assert!(!tracing::dispatcher::has_been_set());
+        super::install_tracing();
+        assert!(
+            tracing::dispatcher::has_been_set(),
+            "the tray must install a tracing subscriber for startup diagnostics"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_notification_passes_text_and_tray_identity_to_notify_send() {
+        use dormant_tray::hotkey::Notifier as _;
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+        const CHILD: &str = "DORMANT_TRAY_NOTIFY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            super::DesktopNotifier.notify("Hotkey unavailable", "Retry after login");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let notify_send = dir.path().join("notify-send");
+        fs::write(&notify_send, "#!/bin/sh\nprintf '<%s>\\n' \"$@\"\n").unwrap();
+        fs::set_permissions(&notify_send, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::desktop_notification_passes_text_and_tray_identity_to_notify_send",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("PATH", dir.path())
+            .output()
+            .expect("run the tray notifier with a private notify-send");
+        assert!(result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stdout).contains(
+                "<Hotkey unavailable>\n<Retry after login>\n<--app-name=dormant-tray>\n<--icon=dormant>"
+            ),
+            "notify-send must receive the notification text and tray identity"
+        );
+    }
+}

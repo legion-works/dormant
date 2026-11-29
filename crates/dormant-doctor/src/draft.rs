@@ -727,6 +727,20 @@ mod tests {
         assert_eq!(format_date_ymd(t), "2026-07-18");
     }
 
+    #[test]
+    fn format_date_ymd_obeys_gregorian_century_rules() {
+        assert_eq!(
+            format_date_ymd(std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_107_542_400)),
+            "2100-03-01",
+            "2100 is not a leap year"
+        );
+        assert_eq!(
+            format_date_ymd(std::time::UNIX_EPOCH + std::time::Duration::from_secs(951_782_400)),
+            "2000-02-29",
+            "2000 is a leap year"
+        );
+    }
+
     // ── render_bug_draft / render_feature_draft ─────────────────────────────
 
     fn sample_ctx() -> DraftContext {

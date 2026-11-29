@@ -198,3 +198,27 @@ async fn wayland_v2_requests_input_idle_and_v1_requests_legacy_idle() {
             .unwrap();
     }
 }
+
+#[tokio::test]
+async fn wayland_probe_requires_the_idle_notifier_global() {
+    for version in [None, Some(1)] {
+        let (client, _peer) = fake_peer(version);
+        let available = WAYLAND_PEER
+            .scope(peers([Some(client)]), async {
+                WaylandIdleNotifier::available()
+            })
+            .await;
+        assert_eq!(
+            available,
+            version.is_some(),
+            "only the idle notifier global makes Wayland available"
+        );
+    }
+    let disconnected = WAYLAND_PEER
+        .scope(peers([]), async { WaylandIdleNotifier::available() })
+        .await;
+    assert!(
+        !disconnected,
+        "a failed Wayland connection must be unavailable"
+    );
+}

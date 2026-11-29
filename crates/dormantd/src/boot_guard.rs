@@ -1624,7 +1624,25 @@ mod tests {
             "got {:?}",
             plan.deferred_events
         );
-        assert!(plan.pending_message.is_some());
+        let pending = plan.pending_message.as_deref().expect("rollback banner");
+        assert!(
+            pending.contains("last-known-good") && pending.contains(&config.display().to_string()),
+            "rollback banner must explain the substitution and name the operator config"
+        );
+        let status = plan.rollback_status.expect("rollback status");
+        assert_eq!(status.detail, pending);
+        let command = if cfg!(target_os = "linux") {
+            "systemctl --user restart dormant"
+        } else if cfg!(target_os = "macos") {
+            "launchctl kickstart -k gui/$(id -u)/com.legionworks.dormant"
+        } else {
+            "restart the dormant daemon"
+        };
+        assert_eq!(
+            status.recovery_command.as_deref(),
+            Some(command),
+            "rollback status must provide restart instructions for this platform"
+        );
 
         let raw = std::fs::read_to_string(state_dir.join(CRASH_LOOP_FILE)).unwrap();
         let state: CrashLoopState = serde_json::from_str(&raw).unwrap();

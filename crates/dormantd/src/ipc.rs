@@ -1828,6 +1828,71 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_server_replaces_stale_socket_serves_clients_and_unlinks_on_shutdown() {
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dormant.sock");
+        drop(std::os::unix::net::UnixListener::bind(&path).expect("leave a stale socket"));
+
+        let (ctl_tx, cancel) = fake_engine();
+        let (reload_tx, _reload_rx) = mpsc::channel(8);
+        let server = super::spawn(
+            &path,
+            ctl_tx.clone(),
+            dormant_core::reload::ReloadRequester::new(reload_tx),
+            fake_doctor(ctl_tx.clone()),
+            fake_direct_switch(ctl_tx),
+            Arc::new(std::sync::RwLock::new(std::collections::BTreeMap::new())),
+            cancel.clone(),
+            Arc::new(Vec::new),
+            Arc::new(|_| None),
+        )
+        .expect("replace a stale socket at startup");
+        assert_eq!(
+            std::fs::metadata(&path)
+                .expect("successful startup must keep the socket linked")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "the live socket must allow read and write only for the owner"
+        );
+        assert!(
+            super::bind_unix_listener(&path)
+                .expect_err("refuse to replace a live socket")
+                .to_string()
+                .contains("already in use"),
+            "identify the running daemon"
+        );
+
+        let mut client = tokio::net::UnixStream::connect(&path)
+            .await
+            .expect("connect to the live socket");
+        client.write_all(b"{\"req\":\"status\"}\n").await.unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            BufReader::new(client).read_line(&mut line),
+        )
+        .await
+        .expect("the Unix accept loop must serve the connection")
+        .expect("read the status reply");
+        let response: dormant_core::ipc_proto::IpcResponse = serde_json::from_str(&line)
+            .expect("the accepted connection must return a status reply");
+        assert_eq!(response.error.as_deref(), Some("engine not available"));
+
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("cancellation must end the accept loop")
+            .expect("join the Unix accept loop");
+        assert!(!path.exists(), "shutdown must unlink the socket");
+    }
+
     /// The connection handler is transport-generic: driving it over a
     /// `tokio::io::duplex` pair (not a `UnixStream`) proves the bound is real
     /// and is the seam the Windows named-pipe transport reuses.

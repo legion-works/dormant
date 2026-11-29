@@ -8790,4 +8790,14 @@ displays = ["panel"]
             "unsupported degraded mode must be rejected: {errors:?}"
         );
     }
+
+    #[test]
+    fn validator_rejects_display_without_any_blank_mode() {
+        let errors =
+            validate_str("config_version = 1\n[displays.panel]\ncontrollers = ['ddcci']\n");
+        assert!(
+            errors.iter().any(|error| error.what == "empty ladder"),
+            "direct validation must reject a display with no blank mode or ladder: {errors:?}"
+        );
+    }
 }

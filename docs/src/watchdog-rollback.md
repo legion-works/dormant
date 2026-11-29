@@ -64,9 +64,11 @@ Rollback has three forms:
   `config_rollback_boot` and starts from the LKG. If the LKG also fails, startup
   fails normally with `startup_failed`.
 - **Counted rollback:** The daemon counts three starts in a 6-minute window,
-  including the current start but not clean exits. If all counted starts have
-  the same config fingerprint and the LKG exists and differs, this boot
-  selects the LKG and records an active rollback.
+  including the current start. Every start counts, also a start after a clean
+  exit or a manual restart. Only a start that stops because another instance
+  holds the lock does not count. If all counted starts have the same config
+  fingerprint and the LKG exists and differs, this boot selects the LKG and
+  records an active rollback.
 - **Sticky continuation:** while the original config remains unchanged, later
   boots in that crash storm keep selecting the LKG and log
   `config_rollback_continued`. After the quiet window, the daemon gives the

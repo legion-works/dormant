@@ -163,11 +163,7 @@ async fn wayland_v2_requests_input_idle_and_v1_requests_legacy_idle() {
         let (tx, mut rx) = mpsc::channel(4);
         let (idle_tx, idle_rx) = crate::idle_observation::idle_observation_channel();
         let cancel = CancellationToken::new();
-        let source = Box::new(WaylandIdleNotifier::new(
-            activity_rules(),
-            Duration::from_millis(1500),
-            Some(idle_tx),
-        ));
+        let source = Box::new(WaylandIdleNotifier::new(activity_rules(), Some(idle_tx)));
         let task =
             tokio::spawn(WAYLAND_PEER.scope(peers([Some(client)]), source.run(tx, cancel.clone())));
 

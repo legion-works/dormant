@@ -620,6 +620,7 @@ mod watcher_tests {
     use super::*;
     use notify::event::{AccessKind, CreateKind, ModifyKind, RemoveKind};
     use std::ffi::OsStr;
+    use std::time::Duration;
 
     #[test]
     fn watcher_filters_events_by_kind_and_config_path() {
@@ -663,6 +664,26 @@ mod watcher_tests {
                 alias
             ),
             "access to the watched file must not reload"
+        );
+    }
+
+    #[tokio::test]
+    async fn watcher_detects_atomic_config_replacement_in_its_parent_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let replacement = dir.path().join("replacement.toml");
+        std::fs::write(&config, "config_version = 1\n").unwrap();
+        std::fs::write(&replacement, "config_version = 1\n# replacement\n").unwrap();
+        let mut watcher = config_watcher(&config).unwrap();
+
+        std::fs::rename(replacement, &config).unwrap();
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), watcher.rx.recv())
+                .await
+                .ok(),
+            Some(Some(())),
+            "replacing a config in its parent directory must trigger reload"
         );
     }
 }

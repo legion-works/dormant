@@ -212,6 +212,36 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn ha_probe_all_skips_empty_config_and_reports_missing_token() {
+        let mut cfg = serde_json::from_str(r#"{"config_version":1}"#).unwrap();
+        let creds = Credentials::default();
+        let results = probe_ha_all(&cfg, &creds).await;
+        assert_eq!(
+            results,
+            [ProbeResult::skip("ha", "no HA sensors configured")],
+            "an empty sensor list must produce one HA skip"
+        );
+
+        cfg.sensors.insert(
+            "motion".into(),
+            serde_json::from_value(json!({
+                "type": "ha",
+                "url": "ws://127.0.0.1:0/api/websocket",
+                "entity": "binary_sensor.motion",
+            }))
+            .unwrap(),
+        );
+        let results = probe_ha_all(&cfg, &creds).await;
+        assert_eq!(
+            results,
+            [ProbeResult::fail(
+                "ha motion",
+                "no ha_token configured in credentials"
+            )]
+        );
+    }
+
     /// Test that the HA probe's message-handling path works with canned
     /// messages (same pattern as `HaProtocol` tests).
     #[test]

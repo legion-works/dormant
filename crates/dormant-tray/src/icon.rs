@@ -461,6 +461,34 @@ mod tests {
     }
 
     #[test]
+    fn pause_badge_has_two_bars_and_an_empty_border() {
+        let cases = [
+            (22, 14..20, 15..18, [15..16, 17..18]),
+            (24, 14..21, 15..19, [15..17, 18..20]),
+            (32, 19..29, 20..27, [21..23, 25..27]),
+            (48, 26..43, 28..40, [29..33, 36..40]),
+        ];
+        for (size, fill, rows, bars) in cases {
+            let mut pixels = vec![0; size * size * 4];
+            draw_pause_badge(&mut pixels, u32::try_from(size).unwrap());
+            for (idx, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                let (x, y) = (idx % size, idx / size);
+                let expected = if rows.contains(&y) && bars.iter().any(|bar| bar.contains(&x)) {
+                    argb(255, 33, 33, 33)
+                } else if fill.contains(&x) && fill.contains(&y) {
+                    argb(255, 245, 197, 24)
+                } else {
+                    [0; 4]
+                };
+                assert_eq!(
+                    *pixel, expected,
+                    "wrong {size}px pause badge pixel ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn icon_set_load_works_on_linux_only_but_synthesises_on_other_platforms() {
         // The non-Linux path synthesises 1×1 transparent pixmaps; we just
         // verify the loader doesn't panic and produces one entry per

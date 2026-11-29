@@ -17,6 +17,8 @@
 // retain their shared test seams and platform fallbacks without reaching them.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+#[cfg(target_os = "linux")]
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -455,26 +457,23 @@ mod wayland_tests;
 #[cfg(target_os = "linux")]
 pub struct WaylandIdleNotifier {
     rules: Vec<ActivityRule>,
-    timeout_ms: u32,
+    timeouts: BTreeSet<u32>,
     /// Daemon-lifetime idle-observation channel for the activity-claim policy.
     idle_tx: Option<IdleObservationTx>,
 }
 
 #[cfg(target_os = "linux")]
 impl WaylandIdleNotifier {
-    /// Create a Wayland idle notifier.
-    ///
-    /// `timeout` is the idle threshold to register with the compositor.
+    /// Create a Wayland idle notifier for the specified rules.
     #[must_use]
-    pub fn new(
-        rules: Vec<ActivityRule>,
-        timeout: Duration,
-        idle_tx: Option<IdleObservationTx>,
-    ) -> Self {
-        let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+    pub fn new(rules: Vec<ActivityRule>, idle_tx: Option<IdleObservationTx>) -> Self {
+        let timeouts = rules
+            .iter()
+            .map(|rule| wayland_timeout_ms(rule.idle_threshold))
+            .collect();
         Self {
             rules,
-            timeout_ms,
+            timeouts,
             idle_tx,
         }
     }
@@ -488,6 +487,11 @@ impl WaylandIdleNotifier {
     pub fn available() -> bool {
         check_wayland_available().unwrap_or(false)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn wayland_timeout_ms(threshold: Duration) -> u32 {
+    u32::try_from(threshold.as_millis()).unwrap_or(u32::MAX)
 }
 
 /// Probe the compositor for `ext_idle_notifier_v1` availability.
@@ -550,18 +554,44 @@ fn check_wayland_available() -> Result<bool, Box<dyn std::error::Error>> {
 
 // ── WlState + Dispatch impls (Linux-only) ──────────────────────────────────────
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum WaylandIdleEvent {
+    Started,
+    Idled(u32),
+    Resumed(u32),
+}
+
+#[cfg(target_os = "linux")]
+impl WaylandIdleEvent {
+    fn timeout(self) -> Option<u32> {
+        match self {
+            Self::Started => None,
+            Self::Idled(timeout_ms) | Self::Resumed(timeout_ms) => Some(timeout_ms),
+        }
+    }
+}
+
 /// Wayland-side state machine for the idle notification event loop.
 #[cfg(target_os = "linux")]
-#[derive(Default)]
 struct WlState {
-    idled_sender: Option<tokio::sync::mpsc::UnboundedSender<bool>>,
+    idle_events: mpsc::UnboundedSender<WaylandIdleEvent>,
+}
+
+#[cfg(target_os = "linux")]
+impl WlState {
+    fn new(idle_events: mpsc::UnboundedSender<WaylandIdleEvent>) -> Self {
+        // The compositor sends no `resumed` event before the first `idled` event.
+        let _ = idle_events.send(WaylandIdleEvent::Started);
+        Self { idle_events }
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod wl_dispatch {
     //! Dispatch implementations for `WlState` — one per protocol object.
 
-    use super::WlState;
+    use super::{WaylandIdleEvent, WlState};
     use wayland_client::{
         Connection, Dispatch, QueueHandle,
         globals::GlobalListContents,
@@ -609,29 +639,26 @@ mod wl_dispatch {
         }
     }
 
-    impl Dispatch<ExtIdleNotificationV1, ()> for WlState {
+    impl Dispatch<ExtIdleNotificationV1, u32> for WlState {
         fn event(
             state: &mut Self,
             _proxy: &ExtIdleNotificationV1,
             event: <ExtIdleNotificationV1 as wayland_client::Proxy>::Event,
-            _data: &(),
+            timeout_ms: &u32,
             _conn: &Connection,
             _qhandle: &QueueHandle<Self>,
         ) {
             use ExtIdleNotificationV1 as IdleN;
-            match event {
+            let event = match event {
                 <IdleN as wayland_client::Proxy>::Event::Idled => {
-                    if let Some(ref tx) = state.idled_sender {
-                        let _ = tx.send(true);
-                    }
+                    WaylandIdleEvent::Idled(*timeout_ms)
                 }
                 <IdleN as wayland_client::Proxy>::Event::Resumed => {
-                    if let Some(ref tx) = state.idled_sender {
-                        let _ = tx.send(false);
-                    }
+                    WaylandIdleEvent::Resumed(*timeout_ms)
                 }
-                _ => {}
-            }
+                _ => return,
+            };
+            let _ = state.idle_events.send(event);
         }
     }
 }
@@ -643,11 +670,7 @@ pub struct WaylandIdleNotifier;
 #[cfg(not(target_os = "linux"))]
 impl WaylandIdleNotifier {
     #[must_use]
-    pub fn new(
-        _rules: Vec<ActivityRule>,
-        _timeout: Duration,
-        _idle_tx: Option<IdleObservationTx>,
-    ) -> Self {
+    pub fn new(_rules: Vec<ActivityRule>, _idle_tx: Option<IdleObservationTx>) -> Self {
         Self
     }
 
@@ -661,7 +684,7 @@ impl WaylandIdleNotifier {
 #[cfg(target_os = "linux")]
 impl IdleSource for WaylandIdleNotifier {
     async fn run(self: Box<Self>, ctl: mpsc::Sender<ControlMsg>, cancel: CancellationToken) {
-        wayland_run(self.rules, self.timeout_ms, self.idle_tx, ctl, cancel).await;
+        wayland_run(self.rules, self.timeouts, self.idle_tx, ctl, cancel).await;
     }
 }
 
@@ -675,10 +698,50 @@ impl IdleSource for WaylandIdleNotifier {
 
 // ── wayland_run ────────────────────────────────────────────────────────────────
 
+#[cfg(target_os = "linux")]
+fn publish_wayland_event(
+    event: WaylandIdleEvent,
+    shortest_timeout: Option<u32>,
+    rules: &[ActivityRule],
+    idle_tx: Option<&IdleObservationTx>,
+    ctl: &mpsc::Sender<ControlMsg>,
+) {
+    // The shortest timeout supplies the activity-claim observation, as before.
+    if let Some(timeout_ms) = event.timeout()
+        && Some(timeout_ms) == shortest_timeout
+        && let Some(tx) = idle_tx
+    {
+        let now = Instant::now();
+        let last_activity = if matches!(event, WaylandIdleEvent::Idled(_)) {
+            now.checked_sub(Duration::from_millis(u64::from(timeout_ms)))
+        } else {
+            Some(now)
+        };
+        let _ = tx.send(IdleObservation {
+            last_activity,
+            observed_at: now,
+            available: true,
+        });
+    }
+    for r in rules {
+        if event
+            .timeout()
+            .is_some_and(|timeout_ms| timeout_ms != wayland_timeout_ms(r.idle_threshold))
+        {
+            continue;
+        }
+        let _ = ctl.try_send(ControlMsg::SetInhibited {
+            rule: Some(r.rule.clone()),
+            kind: InhibitorKind::UserActivity,
+            inhibited: !matches!(event, WaylandIdleEvent::Idled(_)),
+        });
+    }
+}
+
 /// Run the Wayland idle notification event loop in a blocking thread.
 ///
-/// On `idled` → publish all rules as inactive (not inhibited).
-/// On `resumed` → publish all rules as active (inhibited).
+/// Start with the user active before the compositor sends its first event.
+/// `idled` and `resumed` change only rules with the notification's timeout.
 /// On error or compositor disconnect → treat as inactive and retry.
 ///
 /// The blocking thread is verified live on hardware (Wayland compositor); the
@@ -687,7 +750,7 @@ impl IdleSource for WaylandIdleNotifier {
 #[allow(clippy::too_many_lines)] // the blocking closure + async orchestration is co-located intentionally
 async fn wayland_run(
     rules: Vec<ActivityRule>,
-    timeout_ms: u32,
+    timeouts: BTreeSet<u32>,
     idle_tx: Option<IdleObservationTx>,
     ctl: mpsc::Sender<ControlMsg>,
     cancel: CancellationToken,
@@ -695,19 +758,20 @@ async fn wayland_run(
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let timeout = timeout_ms;
+    let shortest_timeout = timeouts.first().copied();
     let mut warned_offline = false;
 
     // Outer reconnect loop: if the Wayland connection drops, wait and reconnect
     // rather than letting the inhibitor task exit (MUST 3 fix).
     loop {
-        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
 
         // Cancel flag shared with the blocking thread so it can interrupt polling.
         let cancel_flag = Arc::new(AtomicBool::new(false));
 
         let cancel_flag_clone = Arc::clone(&cancel_flag);
         let connect = wayland_connector();
+        let timeouts = timeouts.clone();
         let wl_handle = tokio::task::spawn_blocking::<_, Result<(), String>>(move || {
             use rustix::event::{PollFd, PollFlags, poll};
             use rustix::time::Timespec;
@@ -731,7 +795,7 @@ async fn wayland_run(
                 .bind(&qh, 1..=2, ())
                 .map_err(|e| format!("bind ext_idle_notifier_v1: {e}"))?;
 
-            // Create the idle notification with our timeout.
+            // Create one idle notification for each timeout.
             //
             // v2 `get_input_idle_notification` reports RAW INPUT idle and is
             // immune to application idle inhibitors. That is the correct
@@ -743,23 +807,22 @@ async fn wayland_run(
             // and `call` inhibitor kinds, not by compositor inhibitors.
             // v1 `get_idle_notification` (inhibitor-respecting) remains the
             // fallback on compositors without v2.
-            let notification_kind = if notifier.version() >= 2 {
-                notifier.get_input_idle_notification(timeout, &seat, &qh, ());
-                "input"
-            } else {
-                notifier.get_idle_notification(timeout, &seat, &qh, ());
-                "legacy"
-            };
+            let input = notifier.version() >= 2;
+            for timeout in timeouts {
+                if input {
+                    notifier.get_input_idle_notification(timeout, &seat, &qh, timeout);
+                } else {
+                    notifier.get_idle_notification(timeout, &seat, &qh, timeout);
+                }
+            }
             tracing::info!(
                 event = "idle_notification_kind",
-                kind = notification_kind,
+                kind = if input { "input" } else { "legacy" },
                 "wayland idle notification created"
             );
 
             // Roundtrip to ensure the notification request was sent.
-            let mut state = WlState {
-                idled_sender: Some(ev_tx),
-            };
+            let mut state = WlState::new(ev_tx);
             event_queue
                 .roundtrip(&mut state)
                 .map_err(|e| format!("wayland roundtrip: {e}"))?;
@@ -826,32 +889,8 @@ async fn wayland_run(
                     return;
                 }
                 event = ev_rx.recv() => {
-                    if let Some(idled) = event {
-                        if let Some(ref tx) = idle_tx {
-                            let now = Instant::now();
-                            let last_activity = if idled {
-                                // User became idle: last activity was timeout_ms ago.
-                                now.checked_sub(Duration::from_millis(u64::from(timeout_ms)))
-                            } else {
-                                // User resumed: last activity is now.
-                                Some(now)
-                            };
-                            let _ = tx.send(IdleObservation {
-                                last_activity,
-                                observed_at: now,
-                                available: true,
-                            });
-                        }
-                        // idled = true → user is idle (inactive, not inhibited)
-                        // idled = false → user resumed (active, inhibited)
-                        for r in &rules {
-                            let inhibited = !idled;
-                            let _ = ctl.try_send(ControlMsg::SetInhibited {
-                                rule: Some(r.rule.clone()),
-                                kind: InhibitorKind::UserActivity,
-                                inhibited,
-                            });
-                        }
+                    if let Some(event) = event {
+                        publish_wayland_event(event, shortest_timeout, &rules, idle_tx.as_ref(), &ctl);
                         if warned_offline {
                             tracing::info!(event = "wayland_idle_reconnected");
                             warned_offline = false;
@@ -1065,17 +1104,7 @@ pub fn create_source(
     match effective {
         #[cfg(target_os = "linux")]
         dormant_core::config::IdleSource::Wayland => {
-            // Use the minimum threshold across all rules as the Wayland timeout.
-            let min_threshold = rules
-                .iter()
-                .map(|r| r.idle_threshold)
-                .min()
-                .unwrap_or(Duration::from_secs(120));
-            Some(Box::new(WaylandIdleNotifier::new(
-                rules,
-                min_threshold,
-                idle_tx,
-            )))
+            Some(Box::new(WaylandIdleNotifier::new(rules, idle_tx)))
         }
         #[cfg(not(target_os = "linux"))]
         dormant_core::config::IdleSource::Wayland => Some(Box::new(DbusIdleSource::new(
@@ -1538,6 +1567,89 @@ mod tests {
         );
         // Wayland mode either succeeds or falls back to DBus — always Some.
         assert!(result.is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_inhibits_each_rule_before_first_idle_event() {
+        let rules = ["desk_blank", "other_blank"].map(|name| ActivityRule {
+            rule: RuleId(name.into()),
+            idle_threshold: Duration::from_secs(300),
+        });
+        let (ctl, mut ctl_rx) = mpsc::channel(4);
+        let (idle_tx, idle_rx) = crate::idle_observation::idle_observation_channel();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+
+        let _state = WlState::new(ev_tx);
+        while let Ok(event) = ev_rx.try_recv() {
+            publish_wayland_event(event, Some(300_000), &rules, Some(&idle_tx), &ctl);
+        }
+
+        for name in ["desk_blank", "other_blank"] {
+            assert!(
+                matches!(
+                    ctl_rx.try_recv(),
+                    Ok(ControlMsg::SetInhibited {
+                        rule: Some(rule),
+                        kind: InhibitorKind::UserActivity,
+                        inhibited: true,
+                    }) if rule.0 == name
+                ),
+                "{name} must be inhibited before the first compositor event"
+            );
+        }
+        assert!(ctl_rx.try_recv().is_err());
+        assert!(!idle_rx.has_changed().unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_events_only_change_rules_with_the_matching_timeout() {
+        let rules =
+            [("short", 30), ("long", 120), ("also_short", 30)].map(|(name, secs)| ActivityRule {
+                rule: RuleId(name.into()),
+                idle_threshold: Duration::from_secs(secs),
+            });
+        let notifier = WaylandIdleNotifier::new(rules.to_vec(), None);
+        let (ctl, mut ctl_rx) = mpsc::channel(8);
+        let (idle_tx, mut idle_rx) = crate::idle_observation::idle_observation_channel();
+
+        for (event, names, inhibited) in [
+            (
+                WaylandIdleEvent::Idled(30_000),
+                &["short", "also_short"][..],
+                false,
+            ),
+            (WaylandIdleEvent::Idled(120_000), &["long"][..], false),
+            (
+                WaylandIdleEvent::Resumed(30_000),
+                &["short", "also_short"][..],
+                true,
+            ),
+            (WaylandIdleEvent::Resumed(120_000), &["long"][..], true),
+        ] {
+            publish_wayland_event(event, Some(30_000), &notifier.rules, Some(&idle_tx), &ctl);
+            let updates: Vec<_> = std::iter::from_fn(|| ctl_rx.try_recv().ok())
+                .map(|msg| match msg {
+                    ControlMsg::SetInhibited {
+                        rule: Some(rule),
+                        kind: InhibitorKind::UserActivity,
+                        inhibited: value,
+                    } => {
+                        assert_eq!(value, inhibited);
+                        rule.0
+                    }
+                    _ => panic!("expected a user-activity inhibitor update"),
+                })
+                .collect();
+            assert_eq!(
+                updates, names,
+                "only rules with the event timeout may change"
+            );
+            assert_eq!(idle_rx.has_changed().unwrap(), names.len() == 2);
+            let _ = idle_rx.borrow_and_update();
+        }
+        assert_eq!(notifier.timeouts, BTreeSet::from([30_000, 120_000]));
     }
 
     // ── macOS selection tests ────────────────────────────────────────────────

@@ -373,6 +373,24 @@ mod tests {
     }
 
     #[test]
+    fn menu_glyphs_have_png_signatures() {
+        for glyph in [
+            Glyph::Pause,
+            Glyph::Play,
+            Glyph::DisplayOff,
+            Glyph::DisplayOn,
+            Glyph::Web,
+            Glyph::Exit,
+            Glyph::Info,
+        ] {
+            assert!(
+                glyph.png_bytes().starts_with(b"\x89PNG\r\n\x1a\n"),
+                "{glyph:?} must contain PNG image data"
+            );
+        }
+    }
+
+    #[test]
     fn desaturate_preserves_alpha_and_greys_rgb() {
         // Fully-opaque bright red: A=255, R=255, G=0, B=0.
         let mut pix = argb(255, 255, 0, 0).to_vec();
@@ -394,6 +412,17 @@ mod tests {
         let mut pix = argb(0, 0, 0, 0).to_vec();
         desaturate(&mut pix);
         assert_eq!(pix[0], 0);
+    }
+
+    #[test]
+    fn desaturate_uses_all_three_color_channels() {
+        let mut pixel = argb(80, 90, 120, 60);
+        desaturate(&mut pixel);
+        assert_eq!(
+            pixel,
+            argb(80, 90, 105, 75),
+            "the grey midpoint must include all three channels without changing alpha"
+        );
     }
 
     #[test]
@@ -440,6 +469,34 @@ mod tests {
         draw_pause_badge(&mut pix, size);
         // Pixel (0, 0) — top-left — must be untouched.
         assert_eq!(pix[0..4], [255, 200, 100, 50]);
+    }
+
+    #[test]
+    fn pause_badge_has_two_bars_and_an_empty_border() {
+        let cases = [
+            (22, 14..20, 15..18, [15..16, 17..18]),
+            (24, 14..21, 15..19, [15..17, 18..20]),
+            (32, 19..29, 20..27, [21..23, 25..27]),
+            (48, 26..43, 28..40, [29..33, 36..40]),
+        ];
+        for (size, fill, rows, bars) in cases {
+            let mut pixels = vec![0; size * size * 4];
+            draw_pause_badge(&mut pixels, u32::try_from(size).unwrap());
+            for (idx, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                let (x, y) = (idx % size, idx / size);
+                let expected = if rows.contains(&y) && bars.iter().any(|bar| bar.contains(&x)) {
+                    argb(255, 33, 33, 33)
+                } else if fill.contains(&x) && fill.contains(&y) {
+                    argb(255, 245, 197, 24)
+                } else {
+                    [0; 4]
+                };
+                assert_eq!(
+                    *pixel, expected,
+                    "wrong {size}px pause badge pixel ({x}, {y})"
+                );
+            }
+        }
     }
 
     #[test]
@@ -522,6 +579,81 @@ mod tests {
         draw_failure_badge(&mut pix, size);
         // Pixel (0, 0) — top-left — must be untouched.
         assert_eq!(pix[0..4], [255, 200, 100, 50]);
+    }
+
+    #[test]
+    fn failure_badge_has_a_stem_dot_and_empty_border() {
+        let cases = [
+            (18, 11..16, 13..14, 12..13, 13..14),
+            (22, 14..20, 16..17, 15..16, 17..18),
+            (24, 14..21, 17..18, 15..17, 18..19),
+            (32, 19..29, 23..25, 20..24, 25..27),
+            (48, 26..43, 32..36, 28..35, 36..40),
+        ];
+        for (size, fill, cols, stem, dot) in cases {
+            let mut pixels = vec![0; size * size * 4];
+            draw_failure_badge(&mut pixels, u32::try_from(size).unwrap());
+            for (idx, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                let (x, y) = (idx % size, idx / size);
+                let expected = if cols.contains(&x) && (stem.contains(&y) || dot.contains(&y)) {
+                    [255; 4]
+                } else if fill.contains(&x) && fill.contains(&y) {
+                    argb(255, 229, 57, 53)
+                } else {
+                    [0; 4]
+                };
+                assert_eq!(
+                    *pixel, expected,
+                    "wrong {size}px failure badge pixel ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn blend_pixel_composites_two_translucent_straight_alpha_pixels() {
+        let mut pixel = argb(128, 3, 2, 4);
+        blend_pixel(&mut pixel, 1, 0, 0, argb(128, 30, 210, 150));
+
+        assert_eq!(
+            pixel,
+            argb(191, 21, 141, 101),
+            "straight-alpha compositing must preserve both pixels' visible contributions"
+        );
+    }
+
+    #[test]
+    fn blend_pixel_drops_coordinates_outside_the_square() {
+        for (x, y) in [(-1, 0), (0, -1), (2, 0), (0, 2)] {
+            let mut pixels = [0; 20];
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                blend_pixel(&mut pixels, 2, x, y, [255; 4]);
+            }));
+            assert!(
+                outcome.is_ok(),
+                "out-of-bounds pixel ({x}, {y}) must not panic"
+            );
+            assert_eq!(
+                pixels, [0; 20],
+                "out-of-bounds pixel ({x}, {y}) must not write"
+            );
+        }
+    }
+
+    #[test]
+    fn blend_pixel_drops_writes_past_the_buffer() {
+        let mut pixels = [0; 7];
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            blend_pixel(&mut pixels, 2, 1, 0, [255; 4]);
+        }));
+        assert!(
+            outcome.is_ok(),
+            "a partial destination pixel must not panic"
+        );
+        assert_eq!(
+            pixels, [0; 7],
+            "a partial destination pixel must not change"
+        );
     }
 
     /// Icon blobs must be baked into the binary at compile time, not read

@@ -344,6 +344,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compositor_gets_the_tray_identity_and_status_pixmaps() {
+        let (tray, state) = reachable_tray().await;
+        assert_eq!(
+            Tray::id(&tray),
+            "dormant-tray",
+            "the tray ID must stay stable"
+        );
+        assert_eq!(
+            Tray::title(&tray),
+            "dormant",
+            "the tray must have an accessible title"
+        );
+        for (status, expected) in [
+            (IconState::Normal, &tray.icons.base),
+            (IconState::Failure, &tray.icons.failure),
+            (IconState::Paused, &tray.icons.paused),
+            (IconState::Unreachable, &tray.icons.unreachable),
+        ] {
+            state.lock().await.icon_state = status;
+            let icons = Tray::icon_pixmap(&tray);
+            assert_eq!(
+                icons.len(),
+                expected.len(),
+                "all {status:?} sizes must be sent"
+            );
+            for (icon, (size, bytes)) in icons.iter().zip(expected) {
+                assert_eq!(
+                    (icon.width, icon.height),
+                    (size.cast_signed(), size.cast_signed())
+                );
+                assert_eq!(&icon.data, bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn status_info_row_is_named_and_not_clickable() {
+        let entry = menu_entry_to_ksni(MenuEntry::Info {
+            label: "Paused — Resume to restore".into(),
+            icon: crate::icon::Glyph::Info,
+        });
+        assert!(
+            matches!(entry, MenuItem::Standard(item) if !item.enabled && item.label == "Paused — Resume to restore"),
+            "the compositor must receive the status text as a disabled menu item"
+        );
+    }
+
+    #[tokio::test]
+    async fn quit_menu_callback_notifies_the_tray_loop() {
+        let (mut tray, _) = reachable_tray().await;
+        let mut waiting = Box::pin(wait_for_quit());
+        assert!(
+            futures_util::poll!(&mut waiting).is_pending(),
+            "the loop must not exit before the operator selects Quit"
+        );
+        let MenuItem::Standard(quit) = menu_entry_to_ksni(MenuEntry::Action {
+            label: "Quit".into(),
+            enabled: true,
+            icon: crate::icon::Glyph::Exit,
+            action: Action::Quit,
+        }) else {
+            panic!("Quit must be a standard menu action");
+        };
+        (quit.activate)(&mut tray);
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
+            .await
+            .expect("selecting Quit must notify the tray loop");
+    }
+
+    #[tokio::test]
     async fn menu_contention_keeps_cached_display_submenu_and_enabled_mutations() {
         let (tray, state) = reachable_tray().await;
         let _ = Tray::menu(&tray);

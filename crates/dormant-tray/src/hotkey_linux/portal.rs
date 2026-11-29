@@ -307,21 +307,13 @@ async fn listen_for_activation(
         .await
         .map_err(|error| HotkeyError::DbusError(format!("signal subscribe: {error}")))?;
     while let Some(signal) = stream.next().await {
-        let body = signal.body();
-        let (message_session, shortcut_id, _timestamp, _options): (
-            ObjectPath<'_>,
-            String,
-            u64,
-            HashMap<String, Value>,
-        ) = match body.deserialize() {
-            Ok(value) => value,
+        match is_claim_activation(&signal, &session) {
+            Ok(true) => {}
+            Ok(false) => continue,
             Err(error) => {
                 warn!(error = %error, "ignored malformed portal Activated signal");
                 continue;
             }
-        };
-        if message_session.as_str() != session.as_str() || shortcut_id != "claim_panel" {
-            continue;
         }
         if tx.send(switch_to_local_action(target)).is_err() {
             break;
@@ -329,6 +321,17 @@ async fn listen_for_activation(
         debug!(%target, "switch hotkey activated via portal");
     }
     Ok(())
+}
+
+fn is_claim_activation(signal: &zbus::Message, session: &ObjectPath<'_>) -> zbus::Result<bool> {
+    let body = signal.body();
+    let (message_session, shortcut_id, _timestamp, _options): (
+        ObjectPath<'_>,
+        String,
+        u64,
+        HashMap<String, Value>,
+    ) = body.deserialize()?;
+    Ok(message_session.as_str() == session.as_str() && shortcut_id == "claim_panel")
 }
 
 #[cfg(test)]
@@ -377,6 +380,31 @@ mod tests {
     }
 
     #[test]
+    fn named_and_letter_keys_use_portal_accelerator_spelling() {
+        for (configured, expected) in [
+            ("Shift+Enter", "SHIFT+Return"),
+            ("Alt+Backspace", "ALT+BackSpace"),
+            ("Control+PageUp", "CTRL+Page_Up"),
+            ("Super+PageDown", "LOGO+Page_Down"),
+            ("Shift+-", "SHIFT+minus"),
+            ("Meta+A", "LOGO+a"),
+            ("Meta+1", "LOGO+1"),
+        ] {
+            let accelerator = Accelerator::parse(configured).unwrap();
+            assert_eq!(
+                accelerator_string(&accelerator).as_deref().ok(),
+                Some(expected),
+                "the portal must receive {expected} for {configured}"
+            );
+        }
+        let unsupported = Accelerator::parse("Meta+F@").unwrap();
+        assert!(
+            matches!(accelerator_string(&unsupported), Err(HotkeyError::InvalidAccelerator(value)) if value == "Meta+F@"),
+            "portal key names must reject unsupported punctuation"
+        );
+    }
+
+    #[test]
     fn protocol_decodes_string_session_and_uses_preferred_trigger() {
         let mut results = HashMap::new();
         results.insert(
@@ -403,10 +431,104 @@ mod tests {
     }
 
     #[test]
+    fn portal_response_codes_distinguish_success_cancellation_and_failure() {
+        let response_message = |code: u32| {
+            let values = HashMap::from([("sentinel".to_owned(), OwnedValue::from(42u32))]);
+            zbus::Message::signal(PATH, REQUEST_INTERFACE, "Response")
+                .unwrap()
+                .build(&(code, values))
+                .unwrap()
+        };
+        assert!(
+            decode_response(&response_message(0))
+                .is_ok_and(|values| values.contains_key("sentinel")),
+            "portal response code zero must retain its result values"
+        );
+        assert!(
+            matches!(decode_response(&response_message(1)), Err(HotkeyError::DbusError(error)) if error == "user cancelled"),
+            "portal response code one must report user cancellation"
+        );
+        assert!(
+            matches!(decode_response(&response_message(2)), Err(HotkeyError::DbusError(error)) if error == "portal request failed: response=2"),
+            "portal response code two must report a failure"
+        );
+    }
+
+    #[test]
+    fn portal_activation_requires_both_the_session_and_shortcut_id() {
+        let expected_session = ObjectPath::try_from("/session/expected").unwrap();
+        for (path, id, expected) in [
+            ("/session/expected", "claim_panel", true),
+            ("/session/expected", "other", false),
+            ("/session/other", "claim_panel", false),
+        ] {
+            let message_session = ObjectPath::try_from(path).unwrap();
+            let options = HashMap::<String, OwnedValue>::new();
+            let signal = zbus::Message::signal(PATH, INTERFACE, "Activated")
+                .unwrap()
+                .build(&(message_session, id, 0u64, options))
+                .unwrap();
+            assert_eq!(
+                is_claim_activation(&signal, &expected_session).unwrap(),
+                expected,
+                "a portal signal must match both session and shortcut: {path}, {id}"
+            );
+        }
+    }
+
+    #[test]
     fn portal_session_close_targets_xdg_session_interface() {
         assert_eq!(SERVICE, "org.freedesktop.portal.Desktop");
         assert_eq!(SESSION_INTERFACE, "org.freedesktop.portal.Session");
         assert_eq!(SESSION_CLOSE_METHOD, "Close");
+    }
+
+    struct SessionEndpoint(Arc<std::sync::atomic::AtomicBool>);
+
+    #[zbus::interface(name = "org.freedesktop.portal.Session")]
+    impl SessionEndpoint {
+        fn close(&self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn concrete_session_closer_sends_close_to_the_session_object() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::net::UnixStream;
+        use zbus::connection::Builder;
+
+        let path = "/org/freedesktop/portal/desktop/session/test/claim";
+        let closed = Arc::new(AtomicBool::new(false));
+        let (server, client) = UnixStream::pair().unwrap();
+        let server = Builder::unix_stream(server)
+            .server(zbus::Guid::generate())
+            .unwrap()
+            .p2p()
+            .serve_at(path, SessionEndpoint(Arc::clone(&closed)))
+            .unwrap();
+        let client = Builder::unix_stream(client).p2p();
+        let (_server, client) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::try_join!(server.build(), client.build())
+        })
+        .await
+        .expect("the isolated peer connection must start")
+        .unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            ZbusPortalSessionCloser.close_session(Some(&client), path.try_into().unwrap()),
+        )
+        .await
+        .expect("the portal peer must reply to the close call");
+        assert!(
+            closed.load(Ordering::Relaxed),
+            "the concrete closer must call Close on the exact portal session path"
+        );
+        assert!(
+            matches!(request_path(&client, "dormant_tray_bind"), Err(HotkeyError::DbusError(message)) if message == "session bus has no unique name"),
+            "a peer without a unique name must not produce a portal request path"
+        );
     }
 
     #[test]

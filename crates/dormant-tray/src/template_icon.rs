@@ -202,6 +202,47 @@ mod tests {
     }
 
     #[test]
+    fn badges_have_expected_alpha_at_every_pixel() {
+        let normal = render_state(IconState::Normal);
+        for state in [
+            IconState::Attention,
+            IconState::Paused,
+            IconState::Failure,
+            IconState::Unreachable,
+        ] {
+            let icon = render_state(state);
+            for y in 0..icon.height {
+                for x in 0..icon.width {
+                    let expected = if (23..35).contains(&x) && (23..35).contains(&y) {
+                        let distance = x.abs_diff(29).pow(2) + y.abs_diff(29).pow(2);
+                        let filled = match state {
+                            IconState::Attention => distance <= 16,
+                            IconState::Paused => {
+                                y <= 32 && ((24..=26).contains(&x) || (30..=32).contains(&x))
+                            }
+                            IconState::Failure => {
+                                x <= 33
+                                    && y <= 33
+                                    && (x.abs_diff(y) <= 1 || x.abs_diff(56 - y) <= 1)
+                            }
+                            IconState::Unreachable => (10..=25).contains(&distance),
+                            IconState::Normal => unreachable!(),
+                        };
+                        if filled { 255 } else { 0 }
+                    } else {
+                        pixel(&normal, x, y)[3]
+                    };
+                    assert_eq!(
+                        pixel(&icon, x, y)[3],
+                        expected,
+                        "wrong {state:?} template alpha at ({x}, {y})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn render_snapshot_derives_reachable_state_and_forces_unreachable() {
         let snapshot = empty_snapshot();
         assert_eq!(

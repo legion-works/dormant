@@ -262,6 +262,40 @@ mod tests {
     }
 
     #[test]
+    fn accelerator_named_keys_and_modifier_aliases_use_qt_codes() {
+        for (configured, expected) in [
+            ("Meta+Super+Shift+A", 0x1200_0041),
+            ("Shift+a", 0x0200_0041),
+            ("Shift+0", 0x0200_0030),
+            ("Shift+-", 0x0200_002d),
+            ("F1", 0x0100_0030),
+            ("F35", 0x0100_0052),
+            ("Escape", 0x0100_0000),
+            ("Tab", 0x0100_0001),
+            ("Backspace", 0x0100_0003),
+            ("Return", 0x0100_0004),
+            ("Enter", 0x0100_0005),
+            ("Insert", 0x0100_0006),
+            ("Delete", 0x0100_0007),
+            ("Home", 0x0100_0010),
+            ("End", 0x0100_0011),
+            ("Left", 0x0100_0012),
+            ("Up", 0x0100_0013),
+            ("Right", 0x0100_0014),
+            ("Down", 0x0100_0015),
+            ("PageUp", 0x0100_0016),
+            ("PageDown", 0x0100_0017),
+        ] {
+            let accelerator = Accelerator::parse(configured).unwrap();
+            assert_eq!(
+                accelerator_code(&accelerator).ok(),
+                Some(expected),
+                "Qt must receive the key and modifier code for {configured}"
+            );
+        }
+    }
+
+    #[test]
     fn drop_without_registration_does_not_panic() {
         drop(KGlobalAccelHotkeyRegistrar::new());
     }

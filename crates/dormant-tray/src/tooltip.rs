@@ -195,6 +195,20 @@ mod tests {
     }
 
     #[test]
+    fn multiple_unpaused_displays_omit_pause_count() {
+        let mut snapshot = snap_two_displays();
+        snapshot.displays[1].1.paused = false;
+        let tooltip = build_tooltip(&TooltipInputs {
+            snapshot: Some(&snapshot),
+            unreachable: false,
+        });
+        assert_eq!(
+            tooltip.title, "dormant — 2 displays",
+            "the tooltip must not show a pause count when no displays are paused"
+        );
+    }
+
+    #[test]
     fn render_health_failure_reason_is_visible_and_clears() {
         let mut snap = snap_two_displays();
         snap.displays[0]

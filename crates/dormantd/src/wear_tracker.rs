@@ -1820,6 +1820,10 @@ fn prune_stale_wear_temps(dir: &Path) {
     let Some(cutoff) = std::time::SystemTime::now().checked_sub(Duration::from_secs(3600)) else {
         return;
     };
+    prune_wear_temps_before(dir, cutoff);
+}
+
+fn prune_wear_temps_before(dir: &Path, cutoff: std::time::SystemTime) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -5294,6 +5298,21 @@ mod tests {
     /// Issue #94 follow-up: `is_wear_persist_tmp` must recognize a real
     /// `tmp_filename` output, and must NOT match a final ledger or any
     /// unrelated file — a false positive here would delete a live ledger.
+    #[test]
+    fn tmp_sweep_keeps_a_file_at_the_exact_cutoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("wear-boundary.json.tmp.1.1");
+        std::fs::write(&file, "ledger bytes").unwrap();
+        let cutoff = file.metadata().unwrap().modified().unwrap();
+
+        prune_wear_temps_before(dir.path(), cutoff);
+
+        assert!(
+            file.exists(),
+            "a file at the cutoff is not older than the cutoff"
+        );
+    }
+
     #[test]
     fn is_wear_persist_tmp_matches_only_persist_tmp_files() {
         assert!(is_wear_persist_tmp("wear-x.json.tmp.123.0"));

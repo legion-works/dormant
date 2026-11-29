@@ -1303,6 +1303,16 @@ mod tests {
     }
 
     #[test]
+    fn boot_finds_last_known_good_under_its_state_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            lkg_path(dir.path()),
+            dir.path().join("last-known-good.toml"),
+            "boot must locate the LKG in its supplied state directory"
+        );
+    }
+
+    #[test]
     fn no_lkg_proceeds() {
         let fp_a = fingerprint_bytes(b"config-a");
         let now = 1_000_000u64;

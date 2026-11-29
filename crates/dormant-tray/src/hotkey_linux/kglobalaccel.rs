@@ -474,4 +474,103 @@ mod tests {
             "only the registered component and action may dispatch a switch"
         );
     }
+
+    #[derive(Default)]
+    struct RejectShortcutEndpoint(std::sync::Mutex<Option<Vec<String>>>);
+
+    #[zbus::interface(name = "org.kde.KGlobalAccel")]
+    impl RejectShortcutEndpoint {
+        #[zbus(name = "doRegister")]
+        fn do_register(&self, action: Vec<String>) {
+            *self.0.lock().unwrap() = Some(action);
+        }
+
+        #[zbus(name = "getComponent")]
+        fn get_component(&self, component: &str) -> OwnedObjectPath {
+            assert_eq!(component, "dormant-tray");
+            assert!(self.0.lock().unwrap().is_some());
+            "/component/dormant_tray".try_into().unwrap()
+        }
+
+        #[zbus(name = "setShortcut")]
+        fn set_shortcut(&self, action: Vec<String>, keys: Vec<i32>, mode: u32) -> Vec<i32> {
+            assert_eq!(*self.0.lock().unwrap(), Some(action));
+            assert!(keys.into_iter().eq([0x1100_003b]));
+            assert_eq!(mode, 6);
+            Vec::new()
+        }
+
+        #[zbus(name = "unregister")]
+        fn unregister(&self, component: &str, action: &str) -> bool {
+            self.0
+                .lock()
+                .unwrap()
+                .take()
+                .is_some_and(|id| id[0] == component && id[1] == action)
+        }
+    }
+
+    #[tokio::test]
+    async fn registration_reports_a_shortcut_not_granted_by_kglobalaccel() {
+        use std::{process::Stdio, time::Duration};
+        use tokio::{net::UnixListener, process::Command, time::timeout};
+        use zbus::connection::Builder;
+
+        const CHILD: &str = "DORMANT_TRAY_KDE_REJECT_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let accelerator = Accelerator::parse("Meta+F12").unwrap();
+            let mut registrar = KGlobalAccelHotkeyRegistrar::new();
+            let result = registrar.register_claim(&accelerator, "display", tx).await;
+            assert!(
+                matches!(&result, Err(HotkeyError::DbusError(detail))
+                    if detail == "KGlobalAccel rejected accelerator Meta+F12"),
+                "registration must fail when KGlobalAccel grants no shortcut, got {result:?}"
+            );
+            return;
+        }
+
+        let deadline = Duration::from_secs(3);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test-bus.sock");
+        let socket = UnixListener::bind(&path).unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "hotkey_linux::kglobalaccel::tests::registration_reports_a_shortcut_not_granted_by_kglobalaccel",
+            ])
+            .env(CHILD, "1")
+            .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", path.display()))
+            .kill_on_drop(true)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("isolate the test bus address in a child process");
+        let (stream, _) = timeout(deadline, socket.accept())
+            .await
+            .expect("registration must connect to the test bus")
+            .unwrap();
+        let server = Builder::unix_stream(stream)
+            .server(zbus::Guid::generate())
+            .unwrap()
+            .p2p()
+            .serve_at("/org/freedesktop/DBus", NameOwnerEndpoint::new())
+            .unwrap()
+            .serve_at("/kglobalaccel", RejectShortcutEndpoint::default())
+            .unwrap();
+        let _server = timeout(deadline, server.build())
+            .await
+            .expect("start the isolated KGlobalAccel peer")
+            .unwrap();
+        let result = timeout(deadline, child.wait_with_output())
+            .await
+            .expect("registration with the KGlobalAccel peer must finish")
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
 }

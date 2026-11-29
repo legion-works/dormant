@@ -286,6 +286,21 @@ async fn mark_unreachable(state: &Arc<Mutex<TrayState>>, refresh: &RefreshSender
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tracing::instrument::WithSubscriber;
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, value: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(value);
+            Ok(value.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     fn snap() -> StateSnapshot {
         StateSnapshot {
@@ -297,6 +312,49 @@ mod tests {
             kvm: None,
             wear_sampling_status: None,
         }
+    }
+
+    #[tokio::test]
+    async fn run_marks_state_unreachable_when_connection_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("missing.sock");
+        let mut tray = TrayState::new(socket.clone());
+        tray.snapshot = Some(snap());
+        tray.icon_state = IconState::Normal;
+        tray.unreachable = false;
+        let state = Arc::new(Mutex::new(tray));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (refresh, mut changed) = refresh_channel();
+        let output = LogBuffer::default();
+        let writer = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let task = tokio::spawn(
+            run(socket, Arc::clone(&state), cancel.clone(), refresh).with_subscriber(subscriber),
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), changed.changed())
+            .await
+            .expect("the IPC loop must publish a refresh after connection failure")
+            .expect("the IPC loop must publish before dropping its refresh sender");
+        {
+            let state = state.lock().await;
+            assert!(
+                state.unreachable,
+                "the last snapshot must not stay reachable"
+            );
+            assert!(state.snapshot.is_none());
+            assert_eq!(state.icon_state, IconState::Unreachable);
+        }
+        cancel.cancel();
+        task.await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&output.0.lock().unwrap())
+                .contains("ipc stream lost; entering reconnect loop"),
+            "the IPC loop must report loss when leaving a reachable state"
+        );
     }
 
     #[tokio::test]

@@ -531,6 +531,56 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn every_post_route_applies_content_type_and_origin_guards() {
+        let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080);
+        let (state, _cancel, _ctl_rx) = test_web_state_with_bind(bind);
+        let router = build_router(state);
+        let post_paths = registered_post_routes();
+        assert!(!post_paths.is_empty(), "POST route inventory is empty");
+
+        let cases = [
+            (
+                "text/plain",
+                "http://localhost:8080",
+                "same-origin",
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            (
+                "application/json",
+                "https://example.test",
+                "cross-site",
+                StatusCode::FORBIDDEN,
+            ),
+        ];
+        for route in post_paths {
+            let uri = route.replace("{display}", "test-display");
+            for (content_type, origin, fetch_site, expected) in cases {
+                let request = Request::post(uri.as_str())
+                    .header(header::HOST, "localhost:8080")
+                    .header(header::CONTENT_TYPE, content_type)
+                    .header(header::ORIGIN, origin)
+                    .header("Sec-Fetch-Site", fetch_site)
+                    .body(Body::from("{}"))
+                    .unwrap();
+                let response = router.clone().oneshot(request).await.unwrap();
+                assert_eq!(
+                    response.status(),
+                    expected,
+                    "POST {uri}: {content_type}, {origin}"
+                );
+                let body = axum::body::to_bytes(response.into_body(), 1024)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).ok(),
+                    Some(serde_json::json!({"error": "web_reject_origin"})),
+                    "POST {uri}: expected security guard response for {content_type}, {origin}"
+                );
+            }
+        }
+    }
+
     // ── Emergency-wake route (Task 2) ──────────────────────────────────────
 
     /// Exercises the endpoint through the real `build_router` (not the

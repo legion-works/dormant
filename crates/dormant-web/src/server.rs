@@ -581,6 +581,31 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn events_upgrade_applies_origin_guard() {
+        let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080);
+        let (state, _cancel, _ctl_rx) = test_web_state_with_bind(bind);
+        let router = build_router(state);
+        let cases = [
+            ("http://localhost:8080", StatusCode::UPGRADE_REQUIRED),
+            ("https://example.test", StatusCode::FORBIDDEN),
+        ];
+
+        for (origin, expected) in cases {
+            let request = Request::get("/api/events")
+                .header(header::HOST, "localhost:8080")
+                .header(header::UPGRADE, "websocket")
+                .header(header::CONNECTION, "upgrade")
+                .header(header::SEC_WEBSOCKET_VERSION, "13")
+                .header(header::SEC_WEBSOCKET_KEY, "AAAAAAAAAAAAAAAAAAAAAA==")
+                .header(header::ORIGIN, origin)
+                .body(Body::empty())
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "WebSocket Origin {origin}");
+        }
+    }
+
     // ── Emergency-wake route (Task 2) ──────────────────────────────────────
 
     /// Exercises the endpoint through the real `build_router` (not the

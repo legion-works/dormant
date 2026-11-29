@@ -57,3 +57,54 @@ pub fn idle_ms(observation: &IdleObservation, now: Instant) -> Option<u64> {
     let dur = now.saturating_duration_since(last);
     Some(u64::try_from(dur.as_millis()).unwrap_or(u64::MAX))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{IdleObservation, idle_ms};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn idle_duration_requires_an_available_non_future_activity_timestamp() {
+        let last = Instant::now();
+        let now = last + Duration::from_millis(1234);
+        let mut observation = IdleObservation {
+            last_activity: Some(last),
+            observed_at: last,
+            available: true,
+        };
+        assert_eq!(
+            idle_ms(&observation, now),
+            Some(1234),
+            "idle time is in milliseconds and advances after observation"
+        );
+
+        observation.last_activity = Some(now);
+        assert_eq!(
+            idle_ms(&observation, now),
+            Some(0),
+            "an activity at now is valid"
+        );
+
+        observation.last_activity = Some(now + Duration::from_millis(1));
+        assert_eq!(
+            idle_ms(&observation, now),
+            None,
+            "future activity is invalid"
+        );
+
+        observation.last_activity = None;
+        assert_eq!(
+            idle_ms(&observation, now),
+            None,
+            "unknown activity has no idle duration"
+        );
+
+        observation.last_activity = Some(last);
+        observation.available = false;
+        assert_eq!(
+            idle_ms(&observation, now),
+            None,
+            "an unavailable source cannot supply an idle duration"
+        );
+    }
+}

@@ -2135,6 +2135,7 @@ mod tests {
             // max level must be raised explicitly or debug-level events
             // are silently dropped before ever reaching the writer.
             .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
             .with_writer(CaptureWriter(buf.clone()))
             .finish();
         tracing::subscriber::with_default(subscriber, f);
@@ -5301,6 +5302,50 @@ mod tests {
         assert!(!is_wear_persist_tmp("wear-x.json.corrupt.100"));
         assert!(!is_wear_persist_tmp("config.toml.tmp.fresh"));
         assert!(!is_wear_persist_tmp("unrelated.txt"));
+    }
+
+    #[test]
+    fn tmp_sweep_removes_only_old_persistence_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join("wear-old.json.tmp.1.1");
+        let recent = dir.path().join("wear-recent.json.tmp.1.2");
+        let unrelated = dir.path().join("backup.json.tmp.1.3");
+        let final_ledger = dir.path().join("wear-old.json");
+        for path in [&stale, &recent, &unrelated, &final_ledger] {
+            std::fs::write(path, "ledger bytes").unwrap();
+        }
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(7200);
+        for path in [&stale, &unrelated, &final_ledger] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
+        }
+
+        let log = capture_tracing(|| {
+            let sweep = std::panic::catch_unwind(|| prune_stale_wear_temps(dir.path()));
+            assert!(
+                sweep.is_ok(),
+                "the sweep must count one removal without overflow"
+            );
+        });
+
+        assert!(!stale.exists(), "the old persistence file must be removed");
+        for path in [&recent, &unrelated, &final_ledger] {
+            assert!(path.exists(), "the sweep must leave {}", path.display());
+        }
+        assert!(
+            log.lines()
+                .any(|line| line.contains("wear_tmp_pruned") && line.contains("count=1")),
+            "the sweep must report that it removed one file: {log}"
+        );
+        let log = capture_tracing(|| prune_stale_wear_temps(dir.path()));
+        assert!(
+            !log.contains("wear_tmp_pruned"),
+            "a sweep without removals must not report a removal: {log}"
+        );
     }
 
     #[test]

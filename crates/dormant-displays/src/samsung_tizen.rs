@@ -2026,6 +2026,23 @@ mod tests {
         assert_eq!(ctrl.panel_identity().as_deref(), Some("samsung:192.0.2.7"));
     }
 
+    #[test]
+    fn debug_identifies_tizen_without_the_connection_token() {
+        let controller = SamsungTizenController::with_transport(
+            "127.0.0.1".into(),
+            "fixture-tv-token".into(),
+            None,
+            false,
+            Arc::new(FakeTvTransport::new()),
+        );
+        let debug = format!("{controller:?}");
+        assert!(
+            debug.contains("SamsungTizenController") && debug.contains("***"),
+            "debug output must identify Tizen and show a redacted token"
+        );
+        assert!(!debug.contains("fixture-tv-token"));
+    }
+
     #[tokio::test]
     async fn wake_with_wol_mac_sends_wol_before_key() {
         let fake = Arc::new(FakeTvTransport::new());

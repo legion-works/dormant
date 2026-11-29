@@ -1267,6 +1267,20 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_labels_identify_rollback_configs() {
+        let fp = Fingerprint::Bytes {
+            len: 12,
+            hash64: 0xdead_beef,
+        };
+        assert_eq!(
+            fingerprint_label(fp),
+            "12:00000000deadbeef",
+            "a readable fingerprint label must include the byte length and fixed-width hash"
+        );
+        assert_eq!(fingerprint_label(Fingerprint::Unreadable), "unreadable");
+    }
+
+    #[test]
     fn boot_inputs_field_list_is_minimal() {
         // Pins the T11 field list: creds_path, strictness, state_dir,
         // lock_path, observations, sd_notify — no socket override (T5 tests set

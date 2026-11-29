@@ -585,6 +585,80 @@ mod tests {
         }
     }
 
+    #[test]
+    fn read_response_applies_the_deadline_for_each_request() {
+        use dormant_core::ipc_proto::BlankRequestMode;
+        use std::io::Write;
+
+        let display = || "oled".to_owned();
+        let deadlines = [
+            (IpcRequest::Status, 10),
+            (
+                IpcRequest::Pause {
+                    rule: None,
+                    duration_s: None,
+                },
+                10,
+            ),
+            (IpcRequest::Resume { rule: None }, 10),
+            (
+                IpcRequest::Blank {
+                    display: display(),
+                    mode: BlankRequestMode::Soft,
+                },
+                10,
+            ),
+            (IpcRequest::Wake { display: display() }, 10),
+            (IpcRequest::Events, 10),
+            (IpcRequest::Reload, 10),
+            (IpcRequest::Doctor, 10),
+            (IpcRequest::EmergencyWake, 10),
+            (IpcRequest::Exercise { display: display() }, 25),
+            (
+                IpcRequest::SwitchToLocal {
+                    display: display(),
+                    force: true,
+                },
+                120,
+            ),
+            (
+                IpcRequest::SwitchToPeer {
+                    display: display(),
+                    force: true,
+                },
+                120,
+            ),
+            (IpcRequest::WearSamplingEnable, 310),
+            (
+                IpcRequest::WearSamplingEnableFor { display: display() },
+                310,
+            ),
+            (IpcRequest::WearSamplingStatus, 10),
+            (IpcRequest::WearSamplingStatusFor { display: display() }, 10),
+            (IpcRequest::WearSamplingDisable { forget: false }, 35),
+            (
+                IpcRequest::WearSamplingDisableFor {
+                    display: display(),
+                    forget: false,
+                },
+                35,
+            ),
+        ];
+
+        for (request, seconds) in deadlines {
+            let (client, mut daemon) = UnixStream::pair().expect("local socket pair");
+            daemon.write_all(b"{\"ok\":true}\n").expect("write reply");
+            let response = read_response(&client, &request).expect("read successful reply");
+
+            assert!(response.ok);
+            assert_eq!(
+                client.read_timeout().expect("read socket option"),
+                Some(Duration::from_secs(seconds)),
+                "{request:?} must apply its response deadline"
+            );
+        }
+    }
+
     /// A foreign/unrecognized `"event"` tag must deserialize to
     /// `DaemonEvent::Unknown` instead of erroring the iterator — an older
     /// `dormantctl` talking to a newer daemon must keep streaming past

@@ -8717,4 +8717,33 @@ wake_service = "switch.turn_on"
             "HA passthrough with a token must pass: {errors:?}"
         );
     }
+
+    #[test]
+    fn ladder_checks_capability_of_intermediate_power_off_stage() {
+        let errors = validate_str(
+            r#"
+config_version = 1
+[sensors.radar]
+type = "usb-ld2410"
+port = "/dev/ttyUSB0"
+[zones.room]
+members = ["radar"]
+mode = "any"
+[displays.panel]
+controllers = ["macos-gamma-black"]
+output = "cg:14ed8345-6f61-4302-84d9-274c3c216047"
+ladder = [{ kind = "power_off", dwell = "1s" }, { kind = "brightness_zero" }]
+[rules.blank]
+zone = "room"
+displays = ["panel"]
+"#,
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.what == "unsupported blank mode"
+                    && error.detail.contains("ladder stage PowerOff")),
+            "unsupported power_off must be rejected even before the terminal stage: {errors:?}"
+        );
+    }
 }

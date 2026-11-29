@@ -52,8 +52,7 @@ pub struct ClaimValidationContext {
 
 /// Known TOML keys, organized by section depth, for unknown-key detection.
 ///
-/// Each entry is a (`path_prefix`, `allowed_keys`) pair.  The walker visits
-/// every key in the TOML tree and checks it against the nearest matching prefix.
+/// Each entry is a (`path_pattern`, `allowed_keys`) pair.
 ///
 /// ## Grep-stable invariant
 ///
@@ -436,7 +435,7 @@ static KNOWN_KEYS: &[(&str, &[&str])] = &[
 #[must_use]
 pub fn collect_unknown_keys(value: &toml::Value) -> Vec<UnknownKey> {
     let mut results = Vec::new();
-    walk_toml(value, "", &mut results);
+    walk_toml(value, &mut Vec::new(), &mut results);
     results
 }
 
@@ -537,36 +536,19 @@ pub fn collect_active_sampling_warnings(cfg: &Config) -> Vec<super::schema::Warn
 }
 
 /// Recursively walk a TOML value, reporting unknown keys.
-fn walk_toml(value: &toml::Value, path: &str, results: &mut Vec<UnknownKey>) {
+fn walk_toml<'a>(value: &'a toml::Value, path: &mut Vec<&'a str>, results: &mut Vec<UnknownKey>) {
     let toml::Value::Table(table) = value else {
         return;
     };
 
-    // Determine the allowed-key set for this level.
-    let allowed: &[&str] = known_keys_for_path(path);
+    let allowed = known_keys_for_path(path);
+    let dynamic_keys = is_collection_level(path) || is_weights_level(path);
 
     for (key, val) in table {
-        // Build the full dot-path for this key.
-        let key_path = if path.is_empty() {
-            key.clone()
-        } else {
-            format!("{path}.{key}")
-        };
-
-        // At a collection level (sensors, zones, displays, rules, weights), the
-        // key itself is a user-chosen id — not a fixed name.  Only check it
-        // against the pattern.
-        if is_collection_level(path) || is_weights_level(path) {
-            // The key is a dynamic id — don't flag it.
-            // Walk deeper with the parent path (not key_path) so child keys
-            // match against the collection's allowed set.
-            walk_toml(val, &key_path, results);
-            continue;
-        }
-
-        if !allowed.contains(&key.as_str()) && !is_id_level(allowed.is_empty()) {
+        path.push(key);
+        if !dynamic_keys && !allowed.is_empty() && !allowed.contains(&key.as_str()) {
             results.push(UnknownKey {
-                key_path: key_path.clone(),
+                key_path: path.join("."),
                 detail: key.clone(),
             });
         }
@@ -575,75 +557,49 @@ fn walk_toml(value: &toml::Value, path: &str, results: &mut Vec<UnknownKey>) {
         // Skip passthrough data fields (blank_data, wake_data) — their
         // children are arbitrary TOML that should not be checked against the
         // known-key set.
-        if val.is_table() && !is_passthrough_data_key(key) {
-            walk_toml(val, &key_path, results);
+        if dynamic_keys || (val.is_table() && !is_passthrough_data_key(key)) {
+            walk_toml(val, path, results);
         }
 
         // Recurse into array-of-tables entries (e.g. [[displays.d.ladder]]
         // and [[displays.d.screensaver.source]]).  Scalar arrays produce
         // non-Table elements which are skipped at the top of walk_toml, so
         // this is safe for all array values.
-        if let toml::Value::Array(arr) = val {
+        if !dynamic_keys && let toml::Value::Array(arr) = val {
             for item in arr {
-                walk_toml(item, &key_path, results);
+                walk_toml(item, path, results);
             }
         }
+        path.pop();
     }
 }
 
-/// Return the allowed keys for a given path prefix.
-///
-/// Paths ending in a dynamic id (e.g. `sensors.desk`) match the nearest
-/// collection-level prefix (`sensors.`).
-fn known_keys_for_path(path: &str) -> &'static [&'static str] {
-    // Try exact match first.
-    for (prefix, keys) in KNOWN_KEYS {
-        if *prefix == path {
-            return keys;
-        }
-    }
-    // Try prefix-with-dot match (dynamic id), e.g. "sensors.desk" matches "sensors.".
-    for (prefix, keys) in KNOWN_KEYS {
-        if !prefix.is_empty() && path.starts_with(prefix) {
-            let remainder = &path[prefix.len()..];
-            // Only match if the remainder has no dots (single dynamic id).
-            if !remainder.contains('.') {
-                return keys;
-            }
-        }
-    }
-    // Try double-dot match — the ".." in the prefix stands for a single
-    // dynamic-ID segment.  E.g. "displays.mon.ladder" matches "displays..ladder".
-    for (prefix, keys) in KNOWN_KEYS {
-        if let Some(dd_pos) = prefix.find("..") {
-            let before = &prefix[..dd_pos]; // e.g. "displays"
-            let after = &prefix[dd_pos + 1..]; // e.g. ".ladder" (includes the leading dot)
-            if path.starts_with(before) && path.len() > before.len() {
-                let rest = &path[before.len()..]; // e.g. ".mon.ladder"
-                // rest must be non-empty and start with '.' (the collection separator).
-                if rest.len() > 1 {
-                    // Skip the leading dot + the dynamic ID segment (up to the next dot).
-                    if let Some(id_end) = rest[1..].find('.') {
-                        let after_id = &rest[1 + id_end..]; // e.g. ".ladder"
-                        if after_id == after {
-                            return keys;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    &[]
+/// An empty pattern segment matches one ID, which can contain dots.
+fn known_keys_for_path(path: &[&str]) -> &'static [&'static str] {
+    KNOWN_KEYS
+        .iter()
+        .find_map(|(pattern, keys)| {
+            let mut remaining = path.iter();
+            let matches = pattern
+                .split('.')
+                .filter(|_| !pattern.is_empty())
+                .all(|expected| {
+                    remaining
+                        .next()
+                        .is_some_and(|segment| expected.is_empty() || expected == *segment)
+                });
+            (matches && remaining.next().is_none()).then_some(*keys)
+        })
+        .unwrap_or_default()
 }
 
-/// Is this path at a collection level where keys are dynamic ids?
 /// Is this path at a collection level where keys are dynamic ids?
 ///
 /// The root path (`""`) is NOT a collection level — root keys must be checked
 /// against the top-level known set.  Only `sensors`, `zones`, `displays`, and
 /// `rules` have dynamic child keys.
-fn is_collection_level(path: &str) -> bool {
-    path == "sensors" || path == "zones" || path == "displays" || path == "rules"
+fn is_collection_level(path: &[&str]) -> bool {
+    matches!(path, ["sensors" | "zones" | "displays" | "rules"])
 }
 
 // ── Structural reserved names (P1/P10 single source of truth) ──────────────
@@ -673,11 +629,8 @@ pub const STRUCTURAL_RESERVED_NAMES: &[&str] =
 const WEIGHTS_LEVEL_NAMES: &[&str] = &["weights"];
 
 /// Is this path at a weights sub-table where keys are dynamic member ids?
-fn is_weights_level(path: &str) -> bool {
-    WEIGHTS_LEVEL_NAMES.iter().any(|name| {
-        path.strip_suffix(name)
-            .is_some_and(|prefix| prefix.ends_with('.'))
-    })
+fn is_weights_level(path: &[&str]) -> bool {
+    matches!(path, [_, .., last] if WEIGHTS_LEVEL_NAMES.contains(last))
 }
 
 /// Exact-equality name subset of [`STRUCTURAL_RESERVED_NAMES`] consumed by
@@ -691,14 +644,6 @@ const PASSTHROUGH_DATA_KEY_NAMES: &[&str] = &["blank_data", "wake_data"];
 /// (P10 — a suffix loop here would widen the passthrough surface).
 fn is_passthrough_data_key(key: &str) -> bool {
     PASSTHROUGH_DATA_KEY_NAMES.contains(&key)
-}
-
-/// Is this one level deeper than an empty allowed set? (deep nesting of unknown
-/// parent — don't flag recursively.)
-fn is_id_level(empty_allowed: bool) -> bool {
-    // If no allowed keys are defined, we're at a depth where every key is a
-    // dynamic id (collection member, weight key, etc.) — skip checking.
-    empty_allowed
 }
 
 // ── Cross-reference validation ─────────────────────────────────────────────────
@@ -2630,7 +2575,7 @@ pub fn is_known_config_path(path: &[&str]) -> bool {
     if path.is_empty() {
         return false;
     }
-    check_valid("", path)
+    check_valid(&mut Vec::new(), path)
 }
 
 /// Does `parent` end with an array-of-tables key whose entries carry
@@ -2646,17 +2591,13 @@ pub fn is_known_config_path(path: &[&str]) -> bool {
 /// [`is_weights_level`] or [`is_passthrough_data_key`]).
 const ARRAY_OF_TABLES_PARENT_NAMES: &[&str] = &["ladder", "source"];
 
-fn is_array_of_tables_parent(parent: &str) -> bool {
-    ARRAY_OF_TABLES_PARENT_NAMES.iter().any(|name| {
-        parent
-            .strip_suffix(name)
-            .is_some_and(|prefix| prefix.ends_with('.'))
-    })
+fn is_array_of_tables_parent(parent: &[&str]) -> bool {
+    matches!(parent, [_, .., last] if ARRAY_OF_TABLES_PARENT_NAMES.contains(last))
 }
 
-/// Recursive helper: `parent` is the dot-joined path consumed so far;
+/// Recursive helper: `parent` is the path consumed so far;
 /// `remaining` is the path tail to validate.
-fn check_valid(parent: &str, remaining: &[&str]) -> bool {
+fn check_valid<'a>(parent: &mut Vec<&'a str>, remaining: &[&'a str]) -> bool {
     if remaining.is_empty() {
         // All segments were consumed — the path is valid.
         return true;
@@ -2666,25 +2607,17 @@ fn check_valid(parent: &str, remaining: &[&str]) -> bool {
     let rest = &remaining[1..];
     let allowed = known_keys_for_path(parent);
 
-    // Build the next parent path.
-    let next_parent = if parent.is_empty() {
-        segment.to_string()
-    } else {
-        format!("{parent}.{segment}")
-    };
-
-    // 1. Segment is a literal known key at this level.
-    if allowed.contains(&segment) && check_valid(&next_parent, rest) {
-        return true;
+    // A key must be known unless the table accepts user-defined IDs.
+    if allowed.contains(&segment) || is_collection_level(parent) || is_weights_level(parent) {
+        parent.push(segment);
+        let valid = check_valid(parent, rest);
+        parent.pop();
+        if valid {
+            return true;
+        }
     }
 
-    // 2. At a collection or weights level — any segment is a valid dynamic id.
-    if (is_collection_level(parent) || is_weights_level(parent)) && check_valid(&next_parent, rest)
-    {
-        return true;
-    }
-
-    // 3. Segment is all-digits after an array-of-tables key — treat as an
+    // A segment with only digits after an array-of-tables key is an
     //    index.  Skip it (parent stays the same) and continue matching child
     //    keys.  The guard ensures this ONLY fires for source/ladder, not for
     //    arbitrary numeric segments under non-array tables.
@@ -2792,6 +2725,15 @@ mod tests {
             let (_, warnings) = load_str(&with_typo).expect("lenient mode must still load");
             assert!(warnings.iter().any(|warning| warning.key_path == path));
         }
+        assert!(is_known_config_path(&["sensors", "desk.left", "topic"]));
+        assert!(is_known_config_path(&[
+            "displays",
+            "desk.left",
+            "screensaver",
+            "source",
+            "0",
+            "path"
+        ]));
     }
 
     #[test]
@@ -7924,16 +7866,21 @@ availability_payload_offline = "down"
     // et al. — already exercise these indirectly; these pin the raw fns).
     #[test]
     fn is_weights_level_matches_dot_weights_suffix_only() {
-        assert!(is_weights_level("zones.media.weights"));
-        assert!(!is_weights_level("zones.media.weightsx"));
-        assert!(!is_weights_level("weights")); // bare root — no leading dot, not a suffix match
+        assert!(is_weights_level(&["zones", "media", "weights"]));
+        assert!(!is_weights_level(&["zones", "media", "weightsx"]));
+        assert!(!is_weights_level(&["weights"]));
     }
 
     #[test]
     fn is_array_of_tables_parent_matches_ladder_and_source_suffixes() {
-        assert!(is_array_of_tables_parent("displays.tv.ladder"));
-        assert!(is_array_of_tables_parent("displays.tv.screensaver.source"));
-        assert!(!is_array_of_tables_parent("displays.tv.laddery"));
+        assert!(is_array_of_tables_parent(&["displays", "tv", "ladder"]));
+        assert!(is_array_of_tables_parent(&[
+            "displays",
+            "tv",
+            "screensaver",
+            "source"
+        ]));
+        assert!(!is_array_of_tables_parent(&["displays", "tv", "laddery"]));
     }
 
     #[test]
@@ -7949,12 +7896,12 @@ availability_payload_offline = "down"
     // the unit where it would be introduced, not downstream.
     #[test]
     fn is_weights_level_rejects_ladder_suffix() {
-        assert!(!is_weights_level("displays.x.ladder"));
+        assert!(!is_weights_level(&["displays", "x", "ladder"]));
     }
 
     #[test]
     fn is_array_of_tables_parent_rejects_weights_suffix() {
-        assert!(!is_array_of_tables_parent("displays.x.weights"));
+        assert!(!is_array_of_tables_parent(&["displays", "x", "weights"]));
     }
 
     #[test]

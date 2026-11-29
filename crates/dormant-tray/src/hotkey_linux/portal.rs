@@ -563,6 +563,141 @@ mod tests {
         );
     }
 
+    struct PortalBus {
+        client_name: &'static str,
+        portal_owner: &'static str,
+        matches: Mutex<std::collections::HashSet<String>>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.DBus")]
+    impl PortalBus {
+        fn hello(&self) -> &'static str {
+            self.client_name
+        }
+
+        fn get_name_owner(&self, name: &str) -> &'static str {
+            assert_eq!(name, "org.freedesktop.portal.Desktop");
+            self.portal_owner
+        }
+
+        fn add_match(&self, rule: &str) -> zbus::fdo::Result<()> {
+            if rule.contains("Activated") {
+                return Err(zbus::fdo::Error::AccessDenied("subscription denied".into()));
+            }
+            self.matches.lock().unwrap().insert(rule.into());
+            Ok(())
+        }
+
+        fn remove_match(&self, rule: &str) {
+            self.matches.lock().unwrap().remove(rule);
+        }
+    }
+
+    struct PortalEndpoint(OwnedObjectPath);
+
+    #[zbus::interface(name = "org.freedesktop.portal.GlobalShortcuts")]
+    impl PortalEndpoint {
+        fn create_session(&self, options: HashMap<String, OwnedValue>) -> OwnedObjectPath {
+            assert!(options.into_keys().any(|name| name == "handle_token"));
+            self.0.clone()
+        }
+
+        fn bind_shortcuts(
+            &self,
+            session: OwnedObjectPath,
+            shortcuts: Vec<(String, HashMap<String, OwnedValue>)>,
+            parent_window: &str,
+            options: HashMap<String, OwnedValue>,
+        ) -> zbus::fdo::Result<OwnedObjectPath> {
+            assert!(shortcuts.into_iter().any(|(id, _)| id == "claim_panel"));
+            assert_eq!(parent_window, "");
+            assert!(options.into_keys().any(|name| name == "handle_token"));
+            let session: ObjectPath<'static> = session.into();
+            if session.as_str().ends_with("/rejected") {
+                return Err(zbus::fdo::Error::InvalidArgs("invalid accelerator".into()));
+            }
+            Ok(self.0.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn portal_reports_registration_protocol_failures() {
+        use tokio::net::UnixStream;
+        use tokio::time::timeout;
+        use zbus::connection::Builder;
+
+        let deadline = Duration::from_secs(2);
+        let (server, client) = UnixStream::pair().unwrap();
+        let server = Builder::unix_stream(server)
+            .server(zbus::Guid::generate())
+            .unwrap()
+            .p2p()
+            .serve_at(
+                "/org/freedesktop/DBus",
+                PortalBus {
+                    client_name: ":1.42",
+                    portal_owner: ":1.43",
+                    matches: Mutex::default(),
+                },
+            )
+            .unwrap()
+            .serve_at(
+                "/org/freedesktop/portal/desktop",
+                PortalEndpoint(
+                    "/org/freedesktop/portal/desktop/request/1_99/another_request"
+                        .try_into()
+                        .unwrap(),
+                ),
+            )
+            .unwrap();
+        let client = Builder::unix_stream(client);
+        let (_server, client) = timeout(deadline, async {
+            tokio::try_join!(server.build(), client.build())
+        })
+        .await
+        .expect("start an isolated peer with a fake bus identity")
+        .unwrap();
+
+        let created = timeout(deadline, create_session(&client)).await;
+        assert!(
+            matches!(&created, Ok(Err(HotkeyError::DbusError(detail)))
+                if detail.starts_with("CreateSession returned unexpected request path")),
+            "CreateSession must reject a request path from another client: {created:?}"
+        );
+        let session =
+            ObjectPath::try_from("/org/freedesktop/portal/desktop/session/test/claim").unwrap();
+        let accelerator = Accelerator::parse("Meta+F12").unwrap();
+        let bound = timeout(deadline, bind_shortcut(&client, &session, &accelerator)).await;
+        assert!(
+            matches!(&bound, Ok(Err(HotkeyError::DbusError(detail)))
+                if detail.starts_with("BindShortcuts returned unexpected request path")),
+            "BindShortcuts must reject a request path from another client: {bound:?}"
+        );
+        let rejected_session =
+            ObjectPath::try_from("/org/freedesktop/portal/desktop/session/test/rejected").unwrap();
+        let rejected = timeout(
+            deadline,
+            bind_shortcut(&client, &rejected_session, &accelerator),
+        )
+        .await;
+        assert!(
+            matches!(&rejected, Ok(Err(HotkeyError::InvalidAccelerator(key))) if key == "Meta+F12"),
+            "BindShortcuts must report the configured key if the portal rejects it: {rejected:?}"
+        );
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let listen = timeout(
+            deadline,
+            listen_for_activation(client, session, "display", tx),
+        )
+        .await;
+        assert!(
+            matches!(&listen, Ok(Err(HotkeyError::DbusError(detail)))
+                if detail.starts_with("signal subscribe:") && detail.contains("subscription denied")),
+            "the portal listener must report a denied subscription: {listen:?}"
+        );
+    }
+
     #[test]
     fn drop_without_registration_does_not_panic() {
         drop(PortalHotkeyRegistrar::new());

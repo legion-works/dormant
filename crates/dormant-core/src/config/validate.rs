@@ -8800,4 +8800,36 @@ displays = ["panel"]
             "direct validation must reject a display with no blank mode or ladder: {errors:?}"
         );
     }
+
+    #[test]
+    fn wake_guard_flag_matches_platform_support() {
+        for skip in [false, true] {
+            let action = toml::from_str(&format!(
+                "command = ['true']\nskip_if_display_awake = {skip}\n"
+            ))
+            .unwrap();
+            let mut errors = Vec::new();
+            validate_hook_action(
+                "panel",
+                "before_acquire",
+                0,
+                &action,
+                defaults::HOOK_TOTAL_TIMEOUT,
+                false,
+                &mut errors,
+            );
+            if skip && !cfg!(target_os = "macos") {
+                assert!(
+                    errors
+                        .iter()
+                        .any(|error| error.detail.contains("skip_if_display_awake is macOS-only"))
+                );
+            } else {
+                assert!(
+                    errors.is_empty(),
+                    "hook with skip_if_display_awake={skip} must be accepted: {errors:?}"
+                );
+            }
+        }
+    }
 }

@@ -417,3 +417,25 @@ pub const PUBLISH_ENABLED: bool = false;
 /// present — preserves the fail-safe presence doctrine by treating
 /// unavailable sensors as absent, not present.
 pub const OBSERVED_GAIN_REQUIRES_PRESENCE: bool = true;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screensaver_defaults_to_vacancy_trigger() {
+        assert_eq!(
+            default_trigger(),
+            "vacancy",
+            "vacancy must start the screensaver by default"
+        );
+    }
+
+    #[test]
+    fn screensaver_cache_default_is_64_mib() {
+        assert_eq!(
+            MPV_CACHE_BYTES, 67_108_864,
+            "the default media cache must be 64 MiB"
+        );
+    }
+}

@@ -550,6 +550,78 @@ password = "secret"
         );
     }
 
+    #[test]
+    fn config_bytes_reject_missing_and_unsupported_versions() {
+        for (raw, reason) in [
+            ("", "config_version"),
+            ("config_version = 0", "unsupported config_version 0"),
+            ("config_version = 2", "unsupported config_version 2"),
+        ] {
+            for strictness in [Strictness::Strict, Strictness::Warn] {
+                let result = load_config_from_bytes(raw.as_bytes(), strictness);
+                assert!(
+                    matches!(&result, Err(DormantError::ConfigInvalid { detail }) if detail.contains(reason)),
+                    "unsupported or missing version must be rejected in {strictness:?}: {result:?}",
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_file_rejects_read_access_for_group_or_other() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.toml");
+        std::fs::write(&path, "").unwrap();
+        for mode in [0o640, 0o604] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                load_credentials(&path),
+                Err(DormantError::CredsPerms {
+                    path: path.display().to_string(),
+                }),
+                "mode {mode:#05o} must be rejected",
+            );
+        }
+    }
+
+    #[test]
+    fn credential_parsers_preserve_token_values() {
+        let raw = "[samsung]\n'192.0.2.1' = 'example-token'\n";
+        for parsed in [
+            load_credentials_from_str(raw),
+            load_credentials_from_bytes(raw.as_bytes()),
+        ] {
+            assert_eq!(
+                parsed.unwrap().samsung.get("192.0.2.1").map(String::as_str),
+                Some("example-token"),
+                "parsing a credential document must preserve its token",
+            );
+        }
+    }
+
+    #[test]
+    fn credential_locks_share_aliases_but_not_distinct_files() {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let original = lock_for(&dir.path().join("credentials.toml"));
+        let alias = lock_for(&nested.join("..").join("credentials.toml"));
+        let other = lock_for(&dir.path().join("other.toml"));
+        assert!(
+            Arc::ptr_eq(&original, &alias),
+            "aliases must serialize through the same lock"
+        );
+        assert!(
+            !Arc::ptr_eq(&original, &other),
+            "distinct files must not share an upsert lock"
+        );
+    }
+
     /// Two concurrent `upsert_samsung_token` calls against the SAME credentials
     /// file with DISTINCT host keys must not lose either token. Issue #195: the
     /// fixed temp filename clobbered one call's write/rename pair, and even

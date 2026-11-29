@@ -2390,6 +2390,117 @@ mod tests {
         assert_eq!(r2.wake_retries, 5); // explicit in TOML
     }
 
+    #[test]
+    fn explicit_empty_sections_preserve_daemon_coordination_and_watchdog_defaults() {
+        let omitted: Config = toml::from_str("config_version = 1\n").unwrap();
+        let empty: Config =
+            toml::from_str("config_version = 1\n[daemon]\n[coordination]\n[watchdog]\n").unwrap();
+        assert_eq!(
+            empty.daemon, omitted.daemon,
+            "an empty daemon section must keep the defaults"
+        );
+        assert_eq!(
+            empty.coordination, omitted.coordination,
+            "an empty coordination section must keep the defaults"
+        );
+        assert_eq!(
+            empty.watchdog, omitted.watchdog,
+            "an empty watchdog section must keep the defaults"
+        );
+    }
+
+    #[test]
+    fn rules_default_to_debounce_dwell_and_wake_retries() {
+        let rule: RuleConfig = toml::from_str("zone = 'office'\ndisplays = ['desk']\n").unwrap();
+        for (name, actual, seconds) in [
+            ("grace_period", rule.grace_period, 60),
+            ("min_blank_time", rule.min_blank_time, 10),
+            ("min_wake_time", rule.min_wake_time, 10),
+            ("activity_idle_threshold", rule.activity_idle_threshold, 120),
+            ("activity_poll_interval", rule.activity_poll_interval, 5),
+            ("wake_retry_backoff", rule.wake_retry_backoff, 2),
+            ("wake_retry_interval", rule.wake_retry_interval, 60),
+            ("input_wake_hold", rule.input_wake_hold, 120),
+        ] {
+            assert_eq!(
+                actual,
+                Duration::from_secs(seconds),
+                "wrong rule default for {name}"
+            );
+        }
+        assert_eq!(
+            rule.wake_retries, 3,
+            "wake failures must retry before escalating"
+        );
+    }
+
+    #[test]
+    fn display_controller_defaults_bound_commands_and_restore_a_lit_panel() {
+        let display: DisplayConfig =
+            toml::from_str("controllers = ['ddcci']\nblank_mode = 'brightness_zero'\n").unwrap();
+        assert_eq!(
+            display.command_timeout,
+            Duration::from_secs(10),
+            "display commands must have a timeout"
+        );
+        assert_eq!(
+            display.restore_brightness, 80,
+            "wake must restore a lit panel"
+        );
+        assert_eq!(
+            display.samsung_restore_backlight, 50,
+            "Samsung wake must restore its default backlight level"
+        );
+        assert!(
+            display.treat_unreachable_as_blanked,
+            "unreachable displays must be treated as blanked by default"
+        );
+    }
+
+    #[test]
+    fn hooks_default_to_bounded_execution_and_require_confirmed_presence() {
+        let hooks: HookSlots =
+            toml::from_str("on_observed_gain = [{ command = ['notify'] }]\n").unwrap();
+        assert_eq!(
+            hooks.timeout,
+            Duration::from_secs(90),
+            "the hook sequence must have a total timeout"
+        );
+        assert_eq!(
+            hooks.on_observed_gain[0].timeout,
+            Duration::from_secs(5),
+            "a hook action must have its own timeout"
+        );
+        assert!(
+            hooks.observed_gain_requires_presence,
+            "observed gains must not run hooks before presence is confirmed"
+        );
+    }
+
+    #[test]
+    fn sensor_timing_getters_preserve_absent_and_explicit_overrides() {
+        for raw in [
+            "type = 'mqtt'\nbroker_url = 'tcp://localhost:1883'\ntopic = 'office/presence'",
+            "type = 'ha'\nurl = 'ws://localhost:8123/api/websocket'\nentity = 'binary_sensor.desk'",
+            "type = 'usb-ld2410'\nport = '/dev/ttyUSB0'",
+        ] {
+            let omitted: SensorConfig = toml::from_str(raw).unwrap();
+            assert_eq!(
+                (omitted.hold_time(), omitted.stale_timeout()),
+                (None, None),
+                "sensor without overrides must inherit its timing",
+            );
+            let explicit: SensorConfig =
+                toml::from_str(&format!("{raw}\nhold_time = '2s'\nstale_timeout = '19s'\n"))
+                    .unwrap();
+            assert_eq!(
+                (explicit.hold_time(), explicit.stale_timeout()),
+                (Some(Duration::from_secs(2)), Some(Duration::from_secs(19))),
+                "sensor must keep its explicit hold and stale overrides: {raw}",
+            );
+        }
+    }
+
     // ── AudioConfig ──────────────────────────────────────────────────────
 
     #[test]
@@ -2430,6 +2541,45 @@ mod tests {
             ZoneMember::Sensor(SensorId("sensor_a".into()))
         );
         assert_eq!(spec.members[1], ZoneMember::Zone(ZoneId("child".into())));
+    }
+
+    #[test]
+    fn zone_spec_defaults_to_present_when_sensor_data_is_unavailable() {
+        let base = "mode = 'any'\nmembers = ['desk']\n";
+        for (extra, expected) in [
+            ("", UnavailablePolicy::Present),
+            ("unavailable_policy = 'absent'\n", UnavailablePolicy::Absent),
+        ] {
+            let zone: ZoneConfig = toml::from_str(&format!("{base}{extra}")).unwrap();
+            let spec = zone.to_zone_spec("office").unwrap();
+            assert_eq!(
+                spec.unavailable_policy, expected,
+                "zone spec must preserve its configured fail-safe policy: {extra:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn weighted_zone_requires_a_finite_fraction() {
+        let mut zone: ZoneConfig =
+            toml::from_str("mode = 'weighted'\nmembers = ['desk']\nthreshold = 0.25\n").unwrap();
+        for threshold in [0.0, 0.25, 1.0] {
+            zone.threshold = Some(threshold);
+            let result = zone.to_zone_spec("office");
+            let mode = FusionMode::Weighted { threshold };
+            assert!(
+                matches!(&result, Ok(spec) if spec.mode == mode),
+                "zone must accept weighted threshold {threshold}: {result:?}",
+            );
+        }
+        for threshold in [-0.01, 1.01, f32::NAN, f32::INFINITY] {
+            zone.threshold = Some(threshold);
+            let result = zone.to_zone_spec("office");
+            assert!(
+                matches!(&result, Err(DormantError::ConfigInvalid { detail }) if detail.contains("weighted threshold")),
+                "zone must reject weighted threshold {threshold}: {result:?}",
+            );
+        }
     }
 
     #[test]
@@ -3554,6 +3704,50 @@ blank_mode = "power_off"
     /// compositor-output round-trip; the schema-wide required-field list
     /// is incompletely modelled here but every field the new code reads
     /// is set explicitly.
+    #[test]
+    fn normalized_ladder_keeps_implicit_and_explicit_stage_dwell() {
+        let mut display = make_minimal_display();
+        display.blank_mode = Some(BlankMode::BrightnessZero);
+        assert_eq!(
+            display.normalized_ladder(),
+            [LadderStage {
+                kind: StageKind::Controller(BlankMode::BrightnessZero),
+                dwell: None
+            }],
+            "legacy blank mode must produce one stage without a dwell limit",
+        );
+
+        display.blank_mode = None;
+        let render = LadderStage {
+            kind: StageKind::RenderBlack,
+            dwell: Some(Duration::from_secs(7)),
+        };
+        display.ladder = vec![render.clone()];
+        assert!(
+            !display.has_controller_stage(),
+            "a render-only ladder must not report a controller stage"
+        );
+        let controller = LadderStage {
+            kind: StageKind::Controller(BlankMode::ScreenOffAudioOn),
+            dwell: None,
+        };
+        display.ladder.push(controller.clone());
+        assert_eq!(
+            display.normalized_ladder(),
+            [render, controller],
+            "explicit stages must keep their order and dwell times"
+        );
+        assert_eq!(
+            display.primary_blank_mode(),
+            BlankMode::ScreenOffAudioOn,
+            "primary blank mode must come from the first controller stage"
+        );
+        assert!(
+            display.has_controller_stage(),
+            "a mixed ladder must report its controller stage"
+        );
+    }
+
     fn make_minimal_display() -> DisplayConfig {
         DisplayConfig {
             output_panel: None,

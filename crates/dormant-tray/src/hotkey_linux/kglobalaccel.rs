@@ -296,6 +296,20 @@ mod tests {
     }
 
     #[test]
+    fn claim_action_has_the_kglobalaccel_wire_identity() {
+        assert_eq!(
+            action_id(),
+            [
+                "dormant-tray",
+                "_k_session:claim_panel",
+                "dormant",
+                "Claim panel"
+            ],
+            "KGlobalAccel must receive the stable component and action IDs before their labels"
+        );
+    }
+
+    #[test]
     fn drop_without_registration_does_not_panic() {
         drop(KGlobalAccelHotkeyRegistrar::new());
     }

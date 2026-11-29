@@ -65,13 +65,16 @@ impl EventRing {
         buf.push_back(RecentEvent { at_epoch_ms, event });
     }
 
-    /// Return a snapshot of all events currently in the ring, oldest first,
-    /// up to `limit`.  `limit` is clamped to the ring's capacity.
+    /// Return the newest `limit` events in the ring, oldest first.
+    /// `limit` is clamped to the ring's capacity.
     #[must_use]
     pub fn snapshot(&self, limit: usize) -> Vec<RecentEvent> {
         let buf = self.buf.lock().unwrap_or_else(PoisonError::into_inner);
         let limit = limit.min(self.cap);
-        buf.iter().take(limit).cloned().collect()
+        buf.iter()
+            .skip(buf.len().saturating_sub(limit))
+            .cloned()
+            .collect()
     }
 
     /// Number of events currently in the ring.
@@ -213,18 +216,23 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_limit_less_than_contents() {
+    fn snapshot_limit_less_than_contents_returns_newest_oldest_first() {
         let ring = EventRing::new();
         for i in 0..5 {
             ring.push(sensor_event(&format!("s{i}")));
         }
         let snap = ring.snapshot(2);
-        assert_eq!(snap.len(), 2);
-        assert!(
-            matches!(&snap[0].event, DaemonEvent::SensorChanged { sensor, .. } if sensor.0 == "s0")
-        );
-        assert!(
-            matches!(&snap[1].event, DaemonEvent::SensorChanged { sensor, .. } if sensor.0 == "s1")
+        let sensors: Vec<&str> = snap
+            .iter()
+            .map(|recent| match &recent.event {
+                DaemonEvent::SensorChanged { sensor, .. } => sensor.0.as_str(),
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            sensors,
+            ["s3", "s4"],
+            "a limit must keep the newest events, oldest first"
         );
     }
 

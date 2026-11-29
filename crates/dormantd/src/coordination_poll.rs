@@ -1143,6 +1143,9 @@ mod tests {
         let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(capture));
         let mut cfg = panel_config();
         cfg.coordination.loss_confirmations = 1;
+        let display = cfg.displays.get_mut("shared").unwrap();
+        display.compositor_output = Some("HDMI-A-1".into());
+        display.output = Some("DP-2".into());
         let panel = Arc::new(ScriptedPanel {
             found: Mutex::new(Some("SAM:TV".into())),
             calls: Mutex::new(0),
@@ -1151,6 +1154,11 @@ mod tests {
             setup_with_panel_reader(cfg, Arc::new(ScriptedSink::default()), panel.clone());
 
         tick().await;
+        assert_eq!(
+            *panel.calls.lock().unwrap(),
+            1,
+            "the EDID gate must read compositor_output before output"
+        );
         assert!(matches!(
             ctl.try_recv(),
             Ok(ControlMsg::OwnershipPoll { .. })
@@ -2013,6 +2021,76 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn configured_flap_window_expires_old_transitions() {
+        let mut cfg = config();
+        cfg.coordination.loss_confirmations = 2;
+        cfg.coordination.flap_threshold = 2;
+        cfg.coordination.flap_window = Duration::from_secs(12);
+        let script = [
+            (0x12, true, false),
+            (0x12, false, false),
+            (0x12, false, false),
+            (0x11, false, false),
+            (0x11, true, false),
+            (0x12, true, false),
+            (0x12, false, true),
+        ];
+        let sink = Arc::new(ScriptedSink::with_inputs(
+            script.map(|(code, _, _)| Ok(Some(code))),
+        ));
+        let (_cfg, _exec, _ctl, state, cancel) = setup_with_config(cfg, sink);
+        let id = DisplayId("shared".into());
+
+        for (index, (_, owned, contested)) in script.into_iter().enumerate() {
+            tick().await;
+            let elapsed = (index + 1) * 6;
+            let snapshot = state.snapshot();
+            assert_eq!(
+                snapshot[&id].contested, contested,
+                "only transitions within the last 12 seconds count, including the boundary (t={elapsed}s)"
+            );
+            assert_eq!(
+                snapshot[&id].owned, owned,
+                "gain and loss each require two reads (t={elapsed}s)"
+            );
+        }
+        cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn contested_readback_change_reports_both_raw_codes_once() {
+        let mut cfg = config();
+        cfg.coordination.loss_confirmations = 1;
+        cfg.coordination.flap_threshold = 2;
+        let events = captured_events_with_config(
+            cfg,
+            [0x12, 0x11, 0x11, 0x12, 0x12, 0x11, 0x11].map(|code| Ok(Some(code))),
+            7,
+        )
+        .await;
+        let changes: Vec<_> = events
+            .iter()
+            .filter(|event| event.starts_with("coord_contested_readback_changed "))
+            .collect();
+        assert_eq!(
+            changes.len(),
+            2,
+            "each changed raw readback during the hold must log exactly once: {changes:?}"
+        );
+        for (event, expected) in changes.into_iter().zip([
+            ["display=shared", "previous_code=17", "observed=18"],
+            ["display=shared", "previous_code=18", "observed=17"],
+        ]) {
+            assert!(
+                expected
+                    .into_iter()
+                    .all(|field| event.split_whitespace().any(|part| part == field)),
+                "the change event must identify the display and both raw codes: {event}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn contested_gain_holds_not_owned_until_readback_is_stable() {
         let mut cfg = config();
         cfg.coordination.loss_confirmations = 1;
@@ -2285,6 +2363,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn committed_gain_fires_observed_gain_hook() {
+        let capture = EventCapture::default();
+        let events = capture.0.clone();
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(capture));
         let mut cfg = config();
         cfg.displays
             .get_mut("shared")
@@ -2310,11 +2391,24 @@ mod tests {
         }
         assert!(state.snapshot()[&DisplayId("shared".into())].owned);
         assert_eq!(*calls.lock().unwrap(), ["loss", "gain"]);
+        let events = events.lock().unwrap();
+        let deferred: Vec<_> = events
+            .iter()
+            .filter_map(|event| event.strip_prefix("coord_ownership_gain_deferred "))
+            .collect();
+        assert_eq!(deferred.len(), 2, "both pending gain reads must log");
+        assert!(
+            deferred[0].contains("pending_count=1") && deferred[1].contains("pending_count=2"),
+            "each deferred gain event must report its confirmation count: {deferred:?}"
+        );
         cancel.cancel();
     }
 
     #[tokio::test(start_paused = true)]
     async fn observed_return_fires_observed_gain_hook() {
+        let capture = EventCapture::default();
+        let events = capture.0.clone();
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(capture));
         let mut cfg = config();
         cfg.displays
             .get_mut("shared")
@@ -2348,6 +2442,11 @@ mod tests {
             );
         }
         assert_eq!(*calls.lock().unwrap(), ["gain"]);
+        assert_eq!(
+            count_event(&events.lock().unwrap(), "coord_ownership_returned"),
+            1,
+            "a confirmed return must log once even without an ownership transition"
+        );
         cancel.cancel();
     }
 

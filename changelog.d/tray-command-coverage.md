@@ -3,5 +3,4 @@ kind: improvement
 surfaces: []
 issues: []
 ---
-Detail: Add tray tests for exact display targeting, platform action dispatch,
-and icon rendering.
+Detail: Add tray tests for display IDs, platform commands, and icon rendering.

@@ -10,7 +10,7 @@ use dormant_core::spatial_grid::{
     srgb_to_linear as core_srgb_to_linear,
 };
 use dormant_core::types::DisplayId;
-use image::ImageReader;
+use image::{GenericImageView, ImageReader};
 use thiserror::Error;
 
 /// A source-level luminance class for video items.
@@ -128,7 +128,8 @@ impl LumaCache {
             .map_err(LumaScanError::Decode)?;
         let width = decoded.width();
         let height = decoded.height();
-        let rgba = decoded.to_rgba8();
+        // Convert only the sampled pixels. A full RGBA copy of a large image
+        // adds four bytes per pixel to the peak memory of the scan.
         let mut cells = Vec::with_capacity(144);
         for row in 0..usize::from(LUMA_GRID_ROWS) {
             for col in 0..usize::from(LUMA_GRID_COLS) {
@@ -144,7 +145,7 @@ impl LumaCache {
                             .floor())
                         .min(height.saturating_sub(1) as f32)
                             as u32;
-                        let pixel = rgba.get_pixel(x, y).0;
+                        let pixel = decoded.get_pixel(x, y).0;
                         let alpha = f32::from(pixel[3]) / 255.0;
                         // Composite over black in linear light: convert the
                         // encoded channels before applying coverage alpha.

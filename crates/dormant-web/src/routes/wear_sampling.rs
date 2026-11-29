@@ -274,6 +274,34 @@ mod tests {
         assert_eq!(status(response).unwrap(), WearSamplingStatus::Granted);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn enable_reports_immediate_daemon_refusal_as_conflict() {
+        let refused = WearSamplingStatus::Error("wear_sampling_needs_consent".into());
+        let fake = Arc::new(FakeIpc {
+            requests: Mutex::new(Vec::new()),
+            responses: Mutex::new(VecDeque::from([IpcResponse::wear_sampling(
+                refused.clone(),
+            )])),
+            enable_started: Notify::new(),
+            hold_enable: false,
+        });
+        let (code, Json(body)) = post_enable(
+            State(test_state(fake)),
+            Query(DisplayQuery {
+                display: Some("monitor".into()),
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            code,
+            StatusCode::CONFLICT,
+            "a fast refusal must not look accepted"
+        );
+        assert_eq!(body, refused);
+    }
+
     #[tokio::test]
     async fn routes_forward_enable_poll_and_disable_without_consent_data() {
         let fake = Arc::new(FakeIpc {

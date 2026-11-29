@@ -2622,6 +2622,20 @@ mod tests {
 
     // ── AppVisibilityProbe fake tests ────────────────────────────────────────────
 
+    #[test]
+    fn app_visibility_tags_distinguish_all_outcomes() {
+        assert_eq!(
+            [
+                AppVisibility::Visible,
+                AppVisibility::NotVisible,
+                AppVisibility::Unknown
+            ]
+            .map(AppVisibility::tag),
+            ["visible", "not_visible", "unknown"],
+            "each app visibility outcome must keep its stable wire tag"
+        );
+    }
+
     /// `FakeAppVisibilityProbe` returns the programmed outcome and
     /// records host + app id on each probe.
     #[tokio::test]

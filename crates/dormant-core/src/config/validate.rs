@@ -8625,4 +8625,29 @@ stale_timeout = "12s"
             "expected a hold_time error for the short override, got {errors:?}"
         );
     }
+
+    #[test]
+    fn strict_config_accepts_explicit_unavailable_policy() {
+        let result = load_str_strict(
+            r#"
+config_version = 1
+[sensors.motion]
+type = "usb-ld2410"
+port = "/dev/ttyUSB0"
+[zones.room]
+members = ["motion"]
+mode = "any"
+unavailable_policy = "absent"
+"#,
+        );
+        assert!(
+            result.is_ok(),
+            "explicit unavailable_policy is a known key: {result:?}"
+        );
+        let (cfg, _) = result.unwrap();
+        assert_eq!(
+            cfg.zones["room"].unavailable_policy,
+            crate::zone::UnavailablePolicy::Absent
+        );
+    }
 }

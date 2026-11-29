@@ -699,12 +699,32 @@ impl IdleSource for WaylandIdleNotifier {
 // ── wayland_run ────────────────────────────────────────────────────────────────
 
 #[cfg(target_os = "linux")]
-fn publish_wayland_event(
+async fn send_wayland_inhibited(
+    ctl: &mpsc::Sender<ControlMsg>,
+    rule: &RuleId,
+    inhibited: bool,
+    cancel: &CancellationToken,
+) -> bool {
+    let message = ControlMsg::SetInhibited {
+        rule: Some(rule.clone()),
+        kind: InhibitorKind::UserActivity,
+        inhibited,
+    };
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => false,
+        result = ctl.send(message) => result.is_ok(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn publish_wayland_event(
     event: WaylandIdleEvent,
     shortest_timeout: Option<u32>,
     rules: &[ActivityRule],
     idle_tx: Option<&IdleObservationTx>,
     ctl: &mpsc::Sender<ControlMsg>,
+    cancel: &CancellationToken,
 ) {
     // The shortest timeout supplies the activity-claim observation, as before.
     if let Some(timeout_ms) = event.timeout()
@@ -730,11 +750,10 @@ fn publish_wayland_event(
         {
             continue;
         }
-        let _ = ctl.try_send(ControlMsg::SetInhibited {
-            rule: Some(r.rule.clone()),
-            kind: InhibitorKind::UserActivity,
-            inhibited: !matches!(event, WaylandIdleEvent::Idled(_)),
-        });
+        let inhibited = !matches!(event, WaylandIdleEvent::Idled(_));
+        if !send_wayland_inhibited(ctl, &r.rule, inhibited, cancel).await {
+            break;
+        }
     }
 }
 
@@ -890,7 +909,7 @@ async fn wayland_run(
                 }
                 event = ev_rx.recv() => {
                     if let Some(event) = event {
-                        publish_wayland_event(event, shortest_timeout, &rules, idle_tx.as_ref(), &ctl);
+                        publish_wayland_event(event, shortest_timeout, &rules, idle_tx.as_ref(), &ctl, &cancel).await;
                         if warned_offline {
                             tracing::info!(event = "wayland_idle_reconnected");
                             warned_offline = false;
@@ -913,11 +932,9 @@ async fn wayland_run(
                         }
                         // Treat as inactive (fail-toward-blanking).
                         for r in &rules {
-                            let _ = ctl.try_send(ControlMsg::SetInhibited {
-                                rule: Some(r.rule.clone()),
-                                kind: InhibitorKind::UserActivity,
-                                inhibited: false,
-                            });
+                            if !send_wayland_inhibited(&ctl, &r.rule, false, &cancel).await {
+                                break;
+                            }
                         }
                         // Reconnect after a delay, then respawn via the outer loop.
                         tokio::select! {
@@ -1570,8 +1587,8 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn wayland_inhibits_each_rule_before_first_idle_event() {
+    #[tokio::test]
+    async fn wayland_inhibits_each_rule_before_first_idle_event() {
         let rules = ["desk_blank", "other_blank"].map(|name| ActivityRule {
             rule: RuleId(name.into()),
             idle_threshold: Duration::from_secs(300),
@@ -1579,10 +1596,12 @@ mod tests {
         let (ctl, mut ctl_rx) = mpsc::channel(4);
         let (idle_tx, idle_rx) = crate::idle_observation::idle_observation_channel();
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
 
         let _state = WlState::new(ev_tx);
         while let Ok(event) = ev_rx.try_recv() {
-            publish_wayland_event(event, Some(300_000), &rules, Some(&idle_tx), &ctl);
+            publish_wayland_event(event, Some(300_000), &rules, Some(&idle_tx), &ctl, &cancel)
+                .await;
         }
 
         for name in ["desk_blank", "other_blank"] {
@@ -1603,8 +1622,8 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn wayland_events_only_change_rules_with_the_matching_timeout() {
+    #[tokio::test]
+    async fn wayland_events_only_change_rules_with_the_matching_timeout() {
         let rules =
             [("short", 30), ("long", 120), ("also_short", 30)].map(|(name, secs)| ActivityRule {
                 rule: RuleId(name.into()),
@@ -1613,6 +1632,7 @@ mod tests {
         let notifier = WaylandIdleNotifier::new(rules.to_vec(), None);
         let (ctl, mut ctl_rx) = mpsc::channel(8);
         let (idle_tx, mut idle_rx) = crate::idle_observation::idle_observation_channel();
+        let cancel = CancellationToken::new();
 
         for (event, names, inhibited) in [
             (
@@ -1628,7 +1648,15 @@ mod tests {
             ),
             (WaylandIdleEvent::Resumed(120_000), &["long"][..], true),
         ] {
-            publish_wayland_event(event, Some(30_000), &notifier.rules, Some(&idle_tx), &ctl);
+            publish_wayland_event(
+                event,
+                Some(30_000),
+                &notifier.rules,
+                Some(&idle_tx),
+                &ctl,
+                &cancel,
+            )
+            .await;
             let updates: Vec<_> = std::iter::from_fn(|| ctl_rx.try_recv().ok())
                 .map(|msg| match msg {
                     ControlMsg::SetInhibited {
@@ -1650,6 +1678,58 @@ mod tests {
             let _ = idle_rx.borrow_and_update();
         }
         assert_eq!(notifier.timeouts, BTreeSet::from([30_000, 120_000]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn wayland_resume_survives_full_control_queue() {
+        let rule = RuleId("desk_blank".into());
+        let rules = [ActivityRule {
+            rule: rule.clone(),
+            idle_threshold: Duration::from_secs(30),
+        }];
+        let (ctl, mut ctl_rx) = mpsc::channel(1);
+        ctl.try_send(ControlMsg::SetInhibited {
+            rule: Some(rule.clone()),
+            kind: InhibitorKind::UserActivity,
+            inhibited: false,
+        })
+        .unwrap();
+
+        let cancel = CancellationToken::new();
+        let publish = publish_wayland_event(
+            WaylandIdleEvent::Resumed(30_000),
+            Some(30_000),
+            &rules,
+            None,
+            &ctl,
+            &cancel,
+        );
+        tokio::pin!(publish);
+        let send_pending = futures_util::poll!(&mut publish).is_pending();
+        assert!(matches!(
+            ctl_rx.try_recv(),
+            Ok(ControlMsg::SetInhibited {
+                inhibited: false,
+                ..
+            })
+        ));
+        if send_pending {
+            tokio::time::timeout(Duration::from_secs(1), &mut publish)
+                .await
+                .expect("the Wayland publisher must finish after capacity returns");
+        }
+        assert!(
+            matches!(
+                tokio::time::timeout(Duration::from_secs(1), ctl_rx.recv()).await,
+                Ok(Some(ControlMsg::SetInhibited {
+                    rule: Some(actual),
+                    kind: InhibitorKind::UserActivity,
+                    inhibited: true,
+                })) if actual == rule
+            ),
+            "the resumed edge must arrive after the control queue drains"
+        );
     }
 
     // ── macOS selection tests ────────────────────────────────────────────────

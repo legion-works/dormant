@@ -345,18 +345,16 @@ fn blend_pixel(pixels: &mut [u8], size: u32, x: i32, y: i32, src: [u8; 4]) {
     if idx + 4 > pixels.len() {
         return;
     }
-    let dst_a = pixels[idx];
-    let src_a = src[0];
-    let out_a = u16::from(src_a) + u16::from(dst_a) * (255 - u16::from(src_a)) / 255;
+    let dst_a = u32::from(pixels[idx]);
+    let src_a = u32::from(src[0]);
+    let out_a = src_a + dst_a * (255 - src_a) / 255;
     if out_a == 0 {
         return;
     }
     for i in 0..3 {
-        let s = u16::from(src[i + 1]);
-        let d = u16::from(pixels[idx + 1 + i]);
-        let blended = (s * u16::from(src_a)
-            + d * u16::from(dst_a) * (255 - u16::from(src_a)) / 255)
-            / out_a.max(1);
+        let s = u32::from(src[i + 1]);
+        let d = u32::from(pixels[idx + 1 + i]);
+        let blended = (s * src_a + d * dst_a * (255 - src_a) / 255) / out_a.max(1);
         // The blend math keeps `blended` ≤ 255, so the truncation is
         // intentional and lossless for our pixel range.
         pixels[idx + 1 + i] = u8::try_from(blended).unwrap_or(u8::MAX);
@@ -620,6 +618,14 @@ mod tests {
             argb(191, 21, 141, 101),
             "straight-alpha compositing must preserve both pixels' visible contributions"
         );
+    }
+
+    #[test]
+    fn blend_pixel_handles_large_translucent_channel_products() {
+        let mut pixel = argb(128, 150, 2, 4);
+        blend_pixel(&mut pixel, 1, 0, 0, argb(128, 30, 210, 150));
+
+        assert_eq!(pixel, argb(191, 70, 141, 101));
     }
 
     #[test]

@@ -5336,6 +5336,28 @@ mod tests {
             let transition = decide(case.state, case.trigger, case.has_consent_record);
             assert_eq!(transition.next, case.next, "{} next state", case.name);
             assert_eq!(transition.effects, case.effects, "{} effects", case.name);
+    #[test]
+    fn decide_reenable_notifications_leave_a_live_session_unchanged() {
+        for delta in [
+            ConfigDelta::Enabled(true),
+            ConfigDelta::WearEnabled(true),
+            ConfigDelta::DisplayPresent(true),
+        ] {
+            assert_eq!(
+                decide(
+                    SamplingState::Streaming,
+                    Trigger::ConfigChanged(delta),
+                    true
+                ),
+                Transition {
+                    next: SamplingState::Streaming,
+                    effects: vec![],
+                },
+                "{delta:?} must leave the live session unchanged"
+            );
+        }
+    }
+
         }
     }
 

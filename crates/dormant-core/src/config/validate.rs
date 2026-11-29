@@ -691,6 +691,8 @@ pub fn validate_with_input_source_readers(
 ) -> Vec<ValidationError> {
     let mut errors: Vec<ValidationError> = Vec::new();
 
+    validate_entity_ids(cfg, &mut errors);
+
     // Build the sensor inventory from config keys.
     let sensor_inventory: Vec<SensorId> = cfg.sensors.keys().map(|k| SensorId(k.clone())).collect();
     let sensor_set: HashSet<&str> = cfg.sensors.keys().map(String::as_str).collect();
@@ -814,6 +816,22 @@ pub fn validate_with_input_source_readers(
     validate_sensors(cfg, &mut errors);
 
     errors
+}
+
+fn validate_entity_ids(cfg: &Config, errors: &mut Vec<ValidationError>) {
+    for (kind, id) in cfg
+        .sensors
+        .keys()
+        .map(|id| ("sensor", id))
+        .chain(cfg.displays.keys().map(|id| ("display", id)))
+    {
+        if ARRAY_OF_TABLES_PARENT_NAMES.contains(&id.as_str()) {
+            errors.push(ValidationError {
+                what: crate::error::E_CONFIG_INVALID.into(),
+                detail: format!("{kind} '{id}' uses a reserved config key as its ID"),
+            });
+        }
+    }
 }
 
 /// `Zigbee2MQTT` convention: `<topic>/availability`.

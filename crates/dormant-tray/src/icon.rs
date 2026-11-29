@@ -373,6 +373,24 @@ mod tests {
     }
 
     #[test]
+    fn menu_glyphs_have_png_signatures() {
+        for glyph in [
+            Glyph::Pause,
+            Glyph::Play,
+            Glyph::DisplayOff,
+            Glyph::DisplayOn,
+            Glyph::Web,
+            Glyph::Exit,
+            Glyph::Info,
+        ] {
+            assert!(
+                glyph.png_bytes().starts_with(b"\x89PNG\r\n\x1a\n"),
+                "{glyph:?} must contain PNG image data"
+            );
+        }
+    }
+
+    #[test]
     fn desaturate_preserves_alpha_and_greys_rgb() {
         // Fully-opaque bright red: A=255, R=255, G=0, B=0.
         let mut pix = argb(255, 255, 0, 0).to_vec();

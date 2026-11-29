@@ -56,7 +56,7 @@ pub(crate) async fn probe_mqtt_one(
     // Track the credential lookup result for auth-failure detail.
     let credential_lookup = creds.mqtt.get(&cfg.broker_url);
 
-    while tokio::time::Instant::now() < deadline {
+    while super::before_deadline(tokio::time::Instant::now(), deadline) {
         let timeout = deadline - tokio::time::Instant::now();
         let result = tokio::time::timeout(timeout, eventloop.poll()).await;
 

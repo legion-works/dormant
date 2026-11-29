@@ -54,7 +54,7 @@ pub(crate) async fn probe_ha_one(id: &str, cfg: &HaSensorCfg, creds: &Credential
     let mut found_state: Option<SensorState> = None;
     let mut auth_failure: Option<String> = None;
 
-    while tokio::time::Instant::now() < deadline {
+    while super::before_deadline(tokio::time::Instant::now(), deadline) {
         let timeout = deadline - tokio::time::Instant::now();
         let msg = tokio::time::timeout(timeout, read.next()).await;
 

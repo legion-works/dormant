@@ -1453,8 +1453,6 @@ async fn connect_with_backoff(
     client_id: &str,
     credential: Option<&MqttCredential>,
 ) -> Result<(AsyncClient, EventLoop), MqttPublishError> {
-    const BACKOFF_INITIAL: Duration = Duration::from_millis(100);
-    const BACKOFF_MAX: Duration = Duration::from_secs(5);
     const PER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 
     let (host, port) = parse_broker_url_or_err(broker_url)?;
@@ -1464,11 +1462,30 @@ async fn connect_with_backoff(
         opts.set_credentials(cred.username.clone(), cred.password.clone());
     }
 
+    Ok(retry_mqtt_connect(|| {
+        let (client, mut eventloop) = AsyncClient::new(opts.clone(), 4);
+        async move {
+            let outcome = timeout(PER_ATTEMPT_TIMEOUT, eventloop.poll()).await;
+            ((client, eventloop), outcome)
+        }
+    })
+    .await)
+}
+
+type MqttConnectPoll = Result<Result<Event, rumqttc::ConnectionError>, tokio::time::error::Elapsed>;
+
+async fn retry_mqtt_connect<T, F>(mut attempt: impl FnMut() -> F) -> T
+where
+    F: Future<Output = (T, MqttConnectPoll)>,
+{
+    const BACKOFF_INITIAL: Duration = Duration::from_millis(100);
+    const BACKOFF_MAX: Duration = Duration::from_secs(5);
+
     let mut delay = BACKOFF_INITIAL;
     loop {
-        let (client, mut eventloop) = AsyncClient::new(opts.clone(), 4);
-        match tokio::time::timeout(PER_ATTEMPT_TIMEOUT, eventloop.poll()).await {
-            Ok(Ok(Event::Incoming(Packet::ConnAck(_)))) => return Ok((client, eventloop)),
+        let (connection, outcome) = attempt().await;
+        match outcome {
+            Ok(Ok(Event::Incoming(Packet::ConnAck(_)))) => return connection,
             Ok(Ok(_)) => {
                 // Other early events; loop again.
                 sleep(delay).await;
@@ -3051,6 +3068,47 @@ mod tests {
     }
 
     // ── connect bounded by per-hook timeout ────────────
+
+    #[tokio::test(start_paused = true)]
+    async fn hook_mqtt_connection_backoff_grows_after_error_and_timeout() {
+        let mut attempts = Vec::new();
+        retry_mqtt_connect(|| {
+            attempts.push(tokio::time::Instant::now());
+            let number = attempts.len();
+            async move {
+                let outcome = match number {
+                    1 | 3 => Ok(Err(rumqttc::ConnectionError::RequestsDone)),
+                    2 => timeout(Duration::ZERO, std::future::pending()).await,
+                    4 => Ok(Ok(Event::Incoming(Packet::ConnAck(rumqttc::ConnAck::new(
+                        rumqttc::ConnectReturnCode::Success,
+                        false,
+                    ))))),
+                    _ => panic!("connection retries must stop on ConnAck"),
+                };
+                ((), outcome)
+            }
+        })
+        .await;
+
+        let [first, second, third, fourth] = attempts[..] else {
+            panic!("expected four connection attempts: {attempts:?}");
+        };
+        let initial = (second - first).as_millis();
+        assert!(
+            (100..=102).contains(&initial),
+            "initial delay: {initial} ms"
+        );
+        let after_error = (third - second).as_millis();
+        assert!(
+            (200..=202).contains(&after_error),
+            "a connection error must double the next retry delay, got {after_error} ms"
+        );
+        let after_timeout = (fourth - third).as_millis();
+        assert!(
+            (400..=402).contains(&after_timeout),
+            "a connection timeout must double the next retry delay, got {after_timeout} ms"
+        );
+    }
 
     /// Real-broker-down test (MUST-1): an unreachable broker must NOT
     /// block the hook forever. The per-hook timeout bounds the whole

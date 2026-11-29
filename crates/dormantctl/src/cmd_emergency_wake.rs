@@ -893,18 +893,28 @@ mod gamma_restore_ordering_tests {
         let restore = FakeGammaRestore::default();
         let fallback = FakeDirectFallback::default();
 
-        let timeout = Duration::from_secs(2);
-        let run = tokio::spawn(async move {
-            run_with_seams(&sock, &no_op_args(), &restore, &fallback, timeout)
+        let start = tokio::time::Instant::now();
+        let mut run = tokio::spawn(async move {
+            run_with_seams(&sock, &no_op_args(), &restore, &fallback, IPC_TIMEOUT)
                 .await
                 .map(|outcome| (outcome, restore.calls(), fallback.calls()))
         });
 
-        // Advance virtual time past the IPC timeout so
-        // `tokio::time::timeout` inside `try_ipc_emergency_wake` fires.
-        tokio::time::advance(timeout + Duration::from_millis(10)).await;
-
-        let (outcome, restore_calls, fallback_calls) = run.await.unwrap().unwrap();
+        received_rx
+            .await
+            .expect("the fake daemon received the request");
+        assert!(
+            tokio::time::timeout_at(start + Duration::from_millis(1_900), &mut run)
+                .await
+                .is_err(),
+            "IPC must get two seconds before direct fallback"
+        );
+        let (outcome, restore_calls, fallback_calls) =
+            tokio::time::timeout_at(start + Duration::from_millis(2_100), run)
+                .await
+                .expect("a wedged daemon must not delay direct fallback past two seconds")
+                .unwrap()
+                .unwrap();
         server.abort();
 
         assert!(outcome.ipc_timed_out, "IPC must be classified as timed-out");

@@ -2302,26 +2302,17 @@ mod tests {
     mod blank_routing {
         use crate::ipc::{handle_blank, handle_exercise, handle_wake};
         use dormant_core::ipc_proto::{BlankRequestMode, IpcResponse};
-        use dormant_core::rules::{ControlMsg, DisplaySnapshot, StateSnapshot};
+        use dormant_core::rules::{ControlMsg, DisplaySnapshot, ExerciseReport, StateSnapshot};
+        use dormant_core::types::DisplayId;
         use std::sync::Arc;
+        use std::time::Duration;
         use tokio::sync::mpsc;
         use tokio::task::JoinHandle;
+        use tokio::time::{Instant, timeout};
         use tokio_util::sync::CancellationToken;
 
-        /// Spawn a fake engine that responds to `ControlMsg::Snapshot` with a
-        /// snapshot containing one configured display, and records the LAST
-        /// non-snapshot `ControlMsg` it received.
-        fn spawn_blank_fake_engine(
-            display: &str,
-        ) -> (
-            mpsc::Sender<ControlMsg>,
-            Arc<std::sync::Mutex<Option<ControlMsg>>>,
-            CancellationToken,
-        ) {
-            let (ctl_tx, mut ctl_rx) = mpsc::channel::<ControlMsg>(64);
-            let last_msg = Arc::new(std::sync::Mutex::new(None::<ControlMsg>));
-            let record = last_msg.clone();
-            let snap = StateSnapshot {
+        fn single_display_snapshot(display: &str) -> StateSnapshot {
+            StateSnapshot {
                 sensors: vec![],
                 zones: vec![],
                 displays: vec![(
@@ -2346,7 +2337,23 @@ mod tests {
                 rollback: None,
                 kvm: None,
                 wear_sampling_status: None,
-            };
+            }
+        }
+
+        /// Spawn a fake engine that responds to `ControlMsg::Snapshot` with a
+        /// snapshot containing one configured display, and records the LAST
+        /// non-snapshot `ControlMsg` it received.
+        fn spawn_blank_fake_engine(
+            display: &str,
+        ) -> (
+            mpsc::Sender<ControlMsg>,
+            Arc<std::sync::Mutex<Option<ControlMsg>>>,
+            CancellationToken,
+        ) {
+            let (ctl_tx, mut ctl_rx) = mpsc::channel::<ControlMsg>(64);
+            let last_msg = Arc::new(std::sync::Mutex::new(None::<ControlMsg>));
+            let record = last_msg.clone();
+            let snap = single_display_snapshot(display);
             tokio::spawn(async move {
                 while let Some(msg) = ctl_rx.recv().await {
                     match msg {
@@ -2476,6 +2483,72 @@ mod tests {
             let (ctl_tx, ctl_rx) = mpsc::channel(8);
             let handler = tokio::spawn(async move { handle_exercise(&ctl_tx, "missing").await });
             assert_missing_snapshot_rejects(ctl_rx, handler).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn exercise_dispatches_and_maps_terminal_engine_replies() {
+            let expected = ExerciseReport {
+                display: DisplayId("main".to_owned()),
+                pre_phase: "active".to_owned(),
+                operation_id: Some(7),
+                generation: None,
+                paused_rules: Vec::new(),
+                steps: Vec::new(),
+            };
+            for expected_error in [
+                None,
+                Some("exercise: engine dropped reply"),
+                Some("exercise: timed out"),
+            ] {
+                let (ctl_tx, mut ctl_rx) = mpsc::channel(2);
+                let handler = tokio::spawn(async move { handle_exercise(&ctl_tx, "main").await });
+                let Some(ControlMsg::Snapshot(reply)) = ctl_rx.recv().await else {
+                    panic!("exercise must request a snapshot before dispatch");
+                };
+                reply.send(single_display_snapshot("main")).unwrap();
+                let start = Instant::now();
+                let Some(ControlMsg::Exercise { display, reply }) = ctl_rx.recv().await else {
+                    panic!("exercise must dispatch its control request");
+                };
+                assert_eq!(display, expected.display);
+
+                let pending_reply = match expected_error {
+                    None => {
+                        reply.send(expected.clone()).unwrap();
+                        None
+                    }
+                    Some("exercise: engine dropped reply") => {
+                        drop(reply);
+                        None
+                    }
+                    _ => Some(reply),
+                };
+                let response = timeout(Duration::from_secs(21), handler)
+                    .await
+                    .expect("exercise must stop waiting for a pending reply")
+                    .unwrap();
+                assert_eq!(
+                    response.ok,
+                    expected_error.is_none(),
+                    "exercise reply status"
+                );
+                assert_eq!(
+                    response.error.as_deref(),
+                    expected_error,
+                    "exercise reply error"
+                );
+                if pending_reply.is_some() {
+                    assert!(
+                        start.elapsed() >= Duration::from_secs(20),
+                        "exercise must give the engine its full reply window"
+                    );
+                }
+                if expected_error.is_none() {
+                    assert_eq!(response.exercise_report.as_ref(), Some(&expected));
+                } else {
+                    assert!(response.exercise_report.is_none());
+                }
+            }
         }
     }
 

@@ -393,7 +393,7 @@ impl DirectSwitchHandle {
                 // for the debounced poll (~loss_confirmations × poll_interval)
                 // adds visible latency on the acquiring side (issue #139).
                 if let Some(ref coord) = self.coordination {
-                    coord.mark_owned_immediate(&display, target.write_code);
+                    coord.mark_owned_immediate(&display, local_code);
                     // Feed ownership immediately to the rules engine so the
                     // state machine wakes the display without waiting for the
                     // next debounced poll confirmation.
@@ -2376,6 +2376,48 @@ mod tests {
             hooks_before,
             "second pull must not run hooks"
         );
+    }
+
+    #[tokio::test]
+    async fn second_pull_uses_verified_readback_before_next_poll() {
+        for local_write in [LOCAL_READ, LOCAL_WRITE] {
+            let sink = Arc::new(FakeSink::new("ddcci"));
+            let runner = Arc::new(CountingHookRunner::new());
+            let (front_ctl_tx, _front_ctl_rx) = mpsc::channel(16);
+            let coordination = dormant_core::coordination::CoordinationHandle::new([display_id()]);
+            let mut dc = idempotency_display_config();
+            dc.shared_input_write_code = Some(local_write);
+            dc.hooks.after_acquire[0].blocking = Some(true);
+            let handle = build_handle_with_coordination(
+                dc,
+                sink.clone(),
+                Arc::new(HookEngine::with_runner(runner.clone())),
+                front_ctl_tx,
+                Some(coordination.clone()),
+            );
+            let aliases = dormant_core::coordination::InputCodeAliases {
+                local_write,
+                ..idempotency_aliases()
+            };
+            let _ =
+                coordination.record_input_observation(&display_id(), PEER_READ, &aliases, 1, None);
+
+            assert_eq!(
+                handle.pull(display_id(), SwitchReason::Cli, false).await,
+                SwitchOutcome::Switched
+            );
+            assert_eq!(sink.write_calls(), 1);
+            assert_eq!(runner.command_count(), 2);
+            sink.set_input_read_result(Ok(Some(LOCAL_READ)));
+
+            assert_eq!(
+                handle.pull(display_id(), SwitchReason::Cli, false).await,
+                SwitchOutcome::AlreadyLocal,
+                "second pull must use the verified readback before the next poll (write code {local_write:#x})"
+            );
+            assert_eq!(sink.write_calls(), 1, "second pull must not write");
+            assert_eq!(runner.command_count(), 2, "second pull must not run hooks");
+        }
     }
 
     #[tokio::test]

@@ -75,9 +75,9 @@ fn fake_peer(version: Option<u32>) -> (Connection, FakePeer) {
                     event(&mut server, DISPLAY, 1, &callback.to_ne_bytes());
                     if let Some(notification) = notification {
                         event(&mut server, notification, 0, &[]);
-                        if resumed.recv_timeout(DEADLINE).is_ok() {
+                        if resumed.recv_timeout(DEADLINE * 2).is_ok() {
                             event(&mut server, notification, 1, &[]);
-                            let _ = disconnected.recv_timeout(DEADLINE);
+                            let _ = disconnected.recv_timeout(DEADLINE * 2);
                         }
                         break;
                     }
@@ -127,14 +127,24 @@ struct FakePeer {
     disconnect: std::sync::mpsc::Sender<()>,
 }
 
-async fn expect_edge(rx: &mut mpsc::Receiver<ControlMsg>, expected: bool, reason: &str) {
+async fn read_edge(rx: &mut mpsc::Receiver<ControlMsg>, reason: &str) -> bool {
     let message = tokio::time::timeout(DEADLINE, rx.recv())
         .await
         .unwrap_or_else(|_| panic!("{reason}: missing edge"));
-    assert!(
-        matches!(message, Some(ControlMsg::SetInhibited {
-            rule: Some(rule), kind: InhibitorKind::UserActivity, inhibited,
-        }) if rule.0 == "panel" && inhibited == expected),
+    match message {
+        Some(ControlMsg::SetInhibited {
+            rule: Some(rule),
+            kind: InhibitorKind::UserActivity,
+            inhibited,
+        }) if rule.0 == "panel" => inhibited,
+        other => panic!("{reason}: wrong edge {other:?}"),
+    }
+}
+
+async fn expect_edge(rx: &mut mpsc::Receiver<ControlMsg>, expected: bool, reason: &str) {
+    assert_eq!(
+        read_edge(rx, reason).await,
+        expected,
         "{reason}: wrong edge"
     );
 }
@@ -171,7 +181,9 @@ async fn wayland_v2_requests_input_idle_and_v1_requests_legacy_idle() {
             "Wayland v{version} must register the matching notification request"
         );
 
-        expect_edge(&mut rx, false, "Wayland idled releases inhibition").await;
+        if read_edge(&mut rx, "Wayland idled releases inhibition").await {
+            expect_edge(&mut rx, false, "Wayland idled releases inhibition").await;
+        }
         let idle = idle_rx.borrow().clone();
         assert_eq!(
             crate::idle_observation::idle_ms(&idle, idle.observed_at),

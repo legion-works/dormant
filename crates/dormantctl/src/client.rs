@@ -680,9 +680,9 @@ mod tests {
             (&b"not JSON\n"[..], "parse daemon response"),
             (&b"\xff\n"[..], "read response from daemon"),
         ];
-        // On macOS, `set_read_timeout` fails when the peer has already closed
-        // and no data is pending, so this fixture cannot reach the EOF branch
-        // there. The EOF classification itself has no platform code.
+        // On macOS, `set_read_timeout` fails once the peer has closed, so the
+        // EOF case cannot reach `read_line` there. The EOF classification
+        // itself has no platform code.
         if cfg!(not(target_os = "macos")) {
             cases.push((
                 &b""[..],
@@ -692,7 +692,14 @@ mod tests {
         for (frame, message) in cases {
             let (client, mut daemon) = UnixStream::pair().expect("local socket pair");
             daemon.write_all(frame).expect("write reply fixture");
-            drop(daemon);
+            // Only the EOF case needs a closed peer. Each data frame ends in a
+            // newline, so the daemon end stays open for it.
+            let _open_daemon = if frame.is_empty() {
+                drop(daemon);
+                None
+            } else {
+                Some(daemon)
+            };
 
             let error = read_response(&client, &IpcRequest::Status).expect_err("bad daemon reply");
             assert_eq!(

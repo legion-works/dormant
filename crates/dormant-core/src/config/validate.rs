@@ -8884,4 +8884,27 @@ topic = "shared"
             "discovery_prefix with a plus wildcard must be rejected: {errors:?}"
         );
     }
+
+    #[test]
+    fn active_sampling_accepts_capture_timeout_at_inclusive_bounds() {
+        let display = "[displays.panel]\ncontrollers = ['ddcci']\nblank_mode = 'power_off'\noutput = 'DP-1'\n";
+        for (sample, capture) in [("5s", "1s"), ("60s", "30s")] {
+            let errors = validate_str(&format!(
+                "config_version = 1\n[wear]\nsample_interval = '{sample}'\n[wear.active_sampling]\nenabled = true\nsampled_display = 'panel'\ncapture_timeout = '{capture}'\ncircuit_reset_after = '30s'\n{display}"
+            ));
+            assert!(
+                errors.is_empty(),
+                "sample {sample} and capture timeout {capture} must be accepted: {errors:?}"
+            );
+        }
+        let errors = validate_str(&format!(
+            "config_version = 1\n[wear]\nsample_interval = '10s'\n[wear.active_sampling]\nenabled = true\nsampled_display = 'panel'\ncapture_timeout = '6s'\n{display}"
+        ));
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.detail.contains("half of wear.sample_interval")),
+            "capture above half the sample interval must be rejected: {errors:?}"
+        );
+    }
 }

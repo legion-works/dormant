@@ -1578,6 +1578,41 @@ mod tests {
     }
 
     #[test]
+    fn prepare_disarms_sticky_rollback_when_lkg_becomes_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_bytes = b"config_version = 1\n";
+        let config = write_config(dir.path(), config_bytes);
+        let creds = dir.path().join("credentials.toml");
+        let state_dir = dir.path().join("state");
+        let lkg = lkg_path(&state_dir);
+        let fp = fingerprint_bytes(config_bytes);
+        let mut state = state_with(vec![entry(now_epoch_s(), fp, 101)]);
+        state.rollback_active = true;
+        state.rolled_back_from = Some(fp);
+        write_atomic_json(&state_dir, CRASH_LOOP_FILE, &state).unwrap();
+        std::fs::write(&lkg, b"config_version = 1\n# previously stable\n").unwrap();
+
+        let sticky = prepare(&config, &creds, &state_dir, Strictness::Warn, true);
+        assert_eq!(sticky.chosen_config, lkg, "valid LKG stays selected");
+        assert_eq!(
+            sticky.deferred_events,
+            vec![DeferredEvent::RollbackContinued]
+        );
+
+        std::fs::write(&lkg, b"[not valid TOML").unwrap();
+        let disarmed = prepare(&config, &creds, &state_dir, Strictness::Warn, true);
+        assert_eq!(
+            disarmed.deferred_events,
+            vec![DeferredEvent::LkgMissingRollbackDisarmed],
+            "an existing but invalid LKG must disarm sticky rollback"
+        );
+        assert_eq!(disarmed.chosen_config, config);
+        let state = load_crash_loop_state(&state_dir);
+        assert!(!state.rollback_active);
+        assert_eq!(state.rolled_back_from, None);
+    }
+
+    #[test]
     fn prepare_emits_crash_loop_detected_when_bytes_equal_lkg() {
         // spec §5.2's closing paragraph: a real same-config crash loop
         // that Proceeds for some other reason (here: bytes_equal_current

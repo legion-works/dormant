@@ -2751,6 +2751,39 @@ mod tests {
     // ── Unknown-key detection ──────────────────────────────────────────────
 
     #[test]
+    fn dotted_ids_keep_strict_unknown_key_checks() {
+        let display =
+            "[displays.'desk.left']\ncontrollers = ['ddcci']\nblank_mode = 'brightness_zero'\n";
+        for (tables, typo, path) in [
+            (
+                "[sensors.'desk.left']\ntype = 'mqtt'\nbroker_url = 'tcp://localhost:1883'\ntopic = 'desk'\n".to_string(),
+                "topci",
+                "sensors.desk.left.topci",
+            ),
+            (
+                display.to_string(),
+                "outpt",
+                "displays.desk.left.outpt",
+            ),
+            (
+                format!("{display}[displays.'desk.left'.screensaver]\n"),
+                "scalee_mode",
+                "displays.desk.left.screensaver.scalee_mode",
+            ),
+        ] {
+            let raw = format!("config_version = 1\n{tables}");
+            load_str_strict(&raw).expect("valid dotted ID must still load");
+            let with_typo = format!("{raw}{typo} = 'typo'\n");
+            assert!(
+                matches!(load_str_strict(&with_typo), Err(crate::error::DormantError::ConfigUnknownKey { key_path }) if key_path == path),
+                "strict mode must reject {path}"
+            );
+            let (_, warnings) = load_str(&with_typo).expect("lenient mode must still load");
+            assert!(warnings.iter().any(|warning| warning.key_path == path));
+        }
+    }
+
+    #[test]
     fn collect_unknown_keys_finds_typo_in_rule() {
         let toml_str = r#"
 config_version = 1
@@ -2944,6 +2977,39 @@ gracee_period = "60s"
     }
 
     // ── validate ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn ha_sensor_requires_ha_token() {
+        let cfg: Config = toml::from_str(
+            "config_version = 1\n[sensors.desk]\ntype = 'ha'\nurl = 'ws://localhost:8123/api/websocket'\nentity = 'binary_sensor.desk'\n",
+        )
+        .unwrap();
+        let errors = validate(&cfg, &test_capabilities(), &Credentials::default());
+        assert!(
+            errors.iter().any(|error| error.what == "missing credential"
+                && error.detail.contains("sensor 'desk'")
+                && error.detail.contains("ha_token")),
+            "HA sensor without ha_token must be rejected: {errors:?}"
+        );
+        assert!(validate(&cfg, &test_capabilities(), &test_creds()).is_empty());
+    }
+
+    #[test]
+    fn array_key_names_are_reserved_for_sensor_and_display_ids() {
+        for id in ["source", "ladder"] {
+            let errors = validate_str(&format!(
+                "config_version = 1\n[sensors.{id}]\ntype = 'mqtt'\nbroker_url = 'tcp://localhost:1883'\ntopic = 'desk'\n[displays.{id}]\ncontrollers = ['ddcci']\nblank_mode = 'brightness_zero'\n"
+            ));
+            for kind in ["sensor", "display"] {
+                assert!(
+                    errors.iter().any(|error| error.what == "E_CONFIG_INVALID"
+                        && error.detail.contains(&format!("{kind} '{id}'"))
+                        && error.detail.contains("reserved")),
+                    "reserved {kind} ID '{id}' must be rejected: {errors:?}"
+                );
+            }
+        }
+    }
 
     fn test_capabilities() -> HashMap<String, Vec<BlankMode>> {
         HashMap::from([
@@ -6730,6 +6796,26 @@ kind = "power_off"
                 .to_string()
                 .contains("wear.active_sampling.unknown")
         );
+    }
+
+    #[test]
+    fn output_panel_requires_nonblank_effective_connector() {
+        let panel = "config_version = 1\n[displays.monitor]\ncontrollers = ['ddcci']\nblank_mode = 'brightness_zero'\noutput_panel = 'AG326UZD'\n";
+        for output in ["output = ''", "output = '   '"] {
+            let errors = validate_str(&format!("{panel}{output}\n"));
+            assert!(
+                errors.iter().any(|error| error.what == "E_CONFIG_INVALID"
+                    && error.detail.contains("output_panel requires")),
+                "output_panel must reject a blank effective connector ({output}): {errors:?}"
+            );
+            let errors = validate_str(&format!(
+                "{panel}{output}\ncompositor_output = 'HDMI-A-1'\n"
+            ));
+            assert!(
+                errors.is_empty(),
+                "compositor_output takes priority: {errors:?}"
+            );
+        }
     }
 
     #[test]

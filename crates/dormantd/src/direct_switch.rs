@@ -973,6 +973,8 @@ mod tests {
         write_result: Option<Result<(), CmdFailure>>,
         input_read_result: Option<Result<Option<u8>, String>>,
         power_result: Option<Result<bool, String>>,
+        power_gate: Option<Arc<Notify>>,
+        write_time: Option<TokioInstant>,
         calls: Vec<&'static str>,
         last_target: Option<InputSourceTarget>,
         write_calls: usize,
@@ -990,6 +992,8 @@ mod tests {
                     write_result: Some(Ok(())),
                     input_read_result: Some(Ok(None)),
                     power_result: Some(Ok(true)),
+                    power_gate: None,
+                    write_time: None,
                     calls: vec![],
                     last_target: None,
                     write_calls: 0,
@@ -1057,15 +1061,25 @@ mod tests {
         }
 
         async fn ensure_powered_on(&self) -> Result<bool, String> {
-            let mut inner = self.inner.lock().unwrap();
-            inner.calls.push("ensure_powered_on");
-            inner.power_result.take().unwrap_or(Ok(false))
+            let (result, gate) = {
+                let mut inner = self.inner.lock().unwrap();
+                inner.calls.push("ensure_powered_on");
+                (
+                    inner.power_result.take().unwrap_or(Ok(false)),
+                    inner.power_gate.take(),
+                )
+            };
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            result
         }
 
         async fn write_input_source(&self, target: InputSourceTarget) -> Result<(), CmdFailure> {
             let mut inner = self.inner.lock().unwrap();
             inner.calls.push("write_input_source");
             inner.last_target = Some(target);
+            inner.write_time = Some(TokioInstant::now());
             inner.write_calls += 1;
             inner.write_result.take().unwrap_or(Ok(()))
         }
@@ -1366,6 +1380,53 @@ mod tests {
             SwitchOutcome::Switched
         );
         assert_eq!(sink.calls(), ["ensure_powered_on", "write_input_source"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn input_write_waits_for_power_on_or_its_deadline() {
+        for push in [false, true] {
+            for (release, expected_wait) in [(true, 1), (false, 2)] {
+                let sink = Arc::new(FakeSink::new("ddcci"));
+                let gate = Arc::new(Notify::new());
+                sink.inner.lock().unwrap().power_gate = Some(gate.clone());
+                let (tx, _rx) = mpsc::channel(16);
+                let dc = cs::DisplayConfig {
+                    shared_peer_input_code: Some(PEER_READ),
+                    shared_peer_input_write_code: Some(PEER_WRITE),
+                    ..display_config()
+                };
+                let handle = build_handle(dc, sink.clone(), noop_hook_engine(), tx);
+                let start = TokioInstant::now();
+                let switch = async {
+                    if push {
+                        handle.push(display_id(), SwitchReason::Cli, false).await
+                    } else {
+                        handle.pull(display_id(), SwitchReason::Cli, false).await
+                    }
+                };
+                tokio::pin!(switch);
+                std::future::poll_fn(|cx| {
+                    assert!(
+                        switch.as_mut().poll(cx).is_pending(),
+                        "switch must remain pending while power-on is blocked"
+                    );
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                assert_eq!(sink.calls(), ["ensure_powered_on"]);
+
+                if release {
+                    advance(Duration::from_secs(1)).await;
+                    gate.notify_one();
+                }
+                assert_eq!(switch.await, SwitchOutcome::Switched);
+                assert_eq!(
+                    sink.inner.lock().unwrap().write_time,
+                    Some(start + Duration::from_secs(expected_wait)),
+                    "input write must wait for power-on but not past its deadline (push={push}, released={release})"
+                );
+            }
+        }
     }
 
     fn input_wake_count(rx: &mut mpsc::Receiver<dormant_core::rules::ControlMsg>) -> usize {
@@ -2162,6 +2223,39 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn pull_disarms_observed_return_after_a_brief_peer_sighting() {
+        let display = display_id();
+        let aliases = idempotency_aliases();
+        let coordination = dormant_core::coordination::CoordinationHandle::new([display.clone()]);
+        let peer = coordination.record_input_observation(&display, PEER_READ, &aliases, 2, None);
+        assert_eq!(peer.deferred_loss_count, Some(1));
+        assert!(coordination.snapshot()[&display].owned);
+
+        let sink = Arc::new(FakeSink::new("ddcci"));
+        let (tx, _rx) = mpsc::channel(16);
+        let handle = build_handle_with_coordination(
+            display_config(),
+            sink,
+            noop_hook_engine(),
+            tx,
+            Some(coordination.clone()),
+        );
+        assert_eq!(
+            handle.pull(display.clone(), SwitchReason::Cli, false).await,
+            SwitchOutcome::Switched
+        );
+
+        for _ in 0..3 {
+            let local =
+                coordination.record_input_observation(&display, LOCAL_READ, &aliases, 2, None);
+            assert!(
+                !local.observed_return,
+                "local readback after an explicit pull must not arm the observed-gain hook"
+            );
+        }
+    }
+
     /// A `build_handle` variant that accepts an optional [`CoordinationHandle`].
     fn build_handle_with_coordination(
         dc: cs::DisplayConfig,
@@ -2306,6 +2400,53 @@ mod tests {
         );
         assert_eq!(sink.write_calls(), 1);
         assert_eq!(runner.command_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn pull_requires_a_confirmed_local_observation_before_reading_for_noop() {
+        let display = display_id();
+        let aliases = idempotency_aliases();
+        for (first, pending, failure, case) in [
+            (None, None, false, "verified write before first poll"),
+            (Some(LOCAL_READ), None, true, "poll failure"),
+            (None, Some(PEER_READ), false, "loss pending"),
+            (Some(PEER_READ), Some(LOCAL_READ), false, "gain pending"),
+        ] {
+            let coordination =
+                dormant_core::coordination::CoordinationHandle::new([display.clone()]);
+            if let Some(code) = first {
+                record_observation(&coordination, code);
+            } else {
+                coordination.mark_owned_immediate(&display, LOCAL_READ);
+            }
+            if let Some(code) = pending {
+                let _ = coordination.record_input_observation(&display, code, &aliases, 2, None);
+            }
+            if failure {
+                coordination.record_failure(&display);
+            }
+            let sink = Arc::new(FakeSink::new("ddcci"));
+            sink.set_input_read_result(Ok(Some(LOCAL_READ)));
+            let (tx, _rx) = mpsc::channel(16);
+            let handle = build_handle_with_coordination(
+                cs::DisplayConfig {
+                    shared_input_write_code: None,
+                    ..display_config()
+                },
+                sink.clone(),
+                noop_hook_engine(),
+                tx,
+                Some(coordination),
+            );
+
+            assert_eq!(
+                handle.pull(display.clone(), SwitchReason::Cli, false).await,
+                SwitchOutcome::Switched,
+                "an unconfirmed local observation cannot suppress an explicit pull: {case}"
+            );
+            assert!(sink.inner.lock().unwrap().read_times.is_empty(), "{case}");
+            assert_eq!(sink.write_calls(), 1, "{case}");
+        }
     }
 
     #[tokio::test]

@@ -1945,6 +1945,53 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn bind_socket_limits_initial_permissions_and_restores_umask() {
+        const CHILD: &str = "DORMANT_IPC_UMASK_TEST_CHILD";
+        const CALLER_MASK: libc::mode_t = 0o027;
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ipc::tests::bind_socket_limits_initial_permissions_and_restores_umask",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("run the umask check in a separate process");
+            assert!(
+                output.status.success(),
+                "isolated umask check failed: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        unsafe { libc::umask(CALLER_MASK) };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dormant.sock");
+        let _listener = super::bind_socket(&path).expect("bind a new socket");
+        assert_eq!(
+            unsafe { libc::umask(CALLER_MASK) },
+            CALLER_MASK,
+            "successful bind must restore the caller's umask"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+            0,
+            "a newly bound socket must not grant group or other access before chmod"
+        );
+
+        super::bind_socket(&path).expect_err("bind must fail at an occupied path");
+        assert_eq!(
+            unsafe { libc::umask(CALLER_MASK) },
+            CALLER_MASK,
+            "failed bind must restore the caller's umask"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn unix_server_replaces_stale_socket_serves_clients_and_unlinks_on_shutdown() {
         use std::time::Duration;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

@@ -994,6 +994,31 @@ mod tests {
     }
 
     #[test]
+    fn one_sided_literal_mode_does_not_fall_through_to_json() {
+        let mut cfg = make_cfg("/occupancy");
+        for (on, off) in [(Some("occupied"), None), (None, Some("empty"))] {
+            cfg.payload_on = on.map(str::to_owned);
+            cfg.payload_off = off.map(str::to_owned);
+            assert_eq!(
+                parse_payload(&cfg, br#"{"occupancy":false}"#),
+                None,
+                "a JSON payload must not change presence in one-sided literal mode"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_and_slash_fields_both_use_the_json_root() {
+        for field in ["", "/"] {
+            assert_eq!(
+                parse_payload(&make_cfg(field), b"true"),
+                Some(SensorState::Present),
+                "field {field:?} must read a scalar at the JSON root"
+            );
+        }
+    }
+
+    #[test]
     fn custom_field_pointer() {
         let cfg = MqttSensorCfg {
             broker_url: "tcp://localhost:1883".into(),
@@ -1545,6 +1570,15 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_sessions_get_distinct_client_ids() {
+        assert_ne!(
+            MqttSource::client_id(),
+            MqttSource::client_id(),
+            "MQTT sessions must not take over each other's client ID"
+        );
+    }
+
+    #[test]
     fn topic_map_includes_sensor_and_availability() {
         let source = MqttSource::new(
             "tcp://localhost:1883".into(),
@@ -1604,6 +1638,18 @@ mod tests {
         assert!(ids.contains("b"));
     }
 
+    #[tokio::test]
+    async fn source_rejects_an_invalid_broker_url() {
+        let source = MqttSource::new("tcp://localhost:not-a-port".into(), Vec::new(), None);
+        let (tx, _rx) = mpsc::channel(1);
+        let (ctl_tx, _ctl_rx) = mpsc::channel(1);
+        let error = Box::new(source)
+            .run(tx, ctl_tx, CancellationToken::new())
+            .await
+            .expect_err("invalid MQTT broker URL must fail before entering the run loop");
+        assert!(error.to_string().contains("invalid mqtt broker_url"));
+    }
+
     // ── Credential wiring ──────────────────────────────────────────────────
 
     #[test]
@@ -1638,6 +1684,43 @@ mod tests {
             SubscribeReasonCode::Success(QoS::AtMostOnce),
             SubscribeReasonCode::Failure,
         ]));
+    }
+
+    #[tokio::test]
+    async fn request_capacity_is_preserved_on_reconnect() {
+        use futures_util::FutureExt;
+
+        let topic_count = 20;
+        let mut eventloop =
+            MqttSource::connect("tcp://localhost:1883", "capacity-test", topic_count, None)
+                .expect("valid broker configuration");
+        for phase in ["initial", "reconnect"] {
+            if phase == "reconnect" {
+                eventloop.reconnect().await.expect("rebuild client queue");
+            }
+            for _ in 0..(topic_count + CAP_HEADROOM - 1) {
+                assert!(
+                    matches!(
+                        eventloop
+                            .subscribe("test/sensor", QoS::AtLeastOnce)
+                            .now_or_never(),
+                        Some(Ok(()))
+                    ),
+                    "the {phase} queue must accept subscriptions up to its capacity"
+                );
+            }
+            assert!(matches!(
+                eventloop.disconnect().now_or_never(),
+                Some(Ok(()))
+            ));
+            assert!(
+                eventloop
+                    .subscribe("test/sensor", QoS::AtLeastOnce)
+                    .now_or_never()
+                    .is_none(),
+                "the {phase} queue must stop at topic count plus headroom after disconnect is queued"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1689,6 +1772,57 @@ mod tests {
             .filter(|line| line.contains("local_network_hint=true"))
             .count();
         assert_eq!(hints, 2, "expected one hint per outage");
+    }
+
+    #[tokio::test]
+    async fn scripted_retained_publish_and_offline_lwt_reach_their_channels() {
+        let id = SensorId("desk".into());
+        let source = MqttSource::new(
+            "tcp://localhost:1883".into(),
+            vec![(id.clone(), make_cfg("/occupancy"))],
+            None,
+        );
+        let mut retained = rumqttc::Publish::new(
+            "test/sensor",
+            QoS::AtLeastOnce,
+            br#"{"occupancy":true}"#.to_vec(),
+        );
+        retained.retain = true;
+        let offline = rumqttc::Publish::new(
+            "test/sensor/availability",
+            QoS::AtLeastOnce,
+            b"offline".to_vec(),
+        );
+        let fake = ScriptedEventLoop::new([
+            Event::Incoming(Packet::Publish(retained)),
+            Event::Incoming(Packet::Publish(offline)),
+        ]);
+        let (tx, mut rx) = mpsc::channel(2);
+        let (ctl_tx, mut ctl_rx) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let run =
+            Box::new(source).run_with_event_loop(Box::new(fake), tx, ctl_tx, cancel.clone(), false);
+        let check = async {
+            for state in [SensorState::Present, SensorState::Unavailable] {
+                let event = rx
+                    .recv()
+                    .await
+                    .expect("MQTT publish must emit a presence event");
+                assert_eq!(event.sensor_id, id);
+                assert_eq!(event.state, state, "retained presence then offline LWT");
+            }
+            let Some(ControlMsg::SensorAvailability(edge)) = ctl_rx.recv().await else {
+                panic!("offline LWT must emit a control edge");
+            };
+            assert_eq!(edge.sensor, id);
+            assert!(!edge.online, "offline LWT must clear the online state");
+            cancel.cancel();
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(run, check) })
+                .await
+                .expect("retained publish and offline LWT must reach their receivers");
+        result.expect("source run");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1857,5 +1991,16 @@ mod tests {
         );
         cancel.cancel();
         run.await.expect("source task").expect("source run");
+    }
+
+    #[tokio::test]
+    async fn subscription_count_matches_queued_requests() {
+        let queued = tokio::spawn(async {
+            let mut fake = ScriptedEventLoop::new([]);
+            MqttSource::subscribe_topics(&mut fake, &["presence".into(), "lwt".into()], None).await
+        })
+        .await
+        .expect("counting accepted subscription requests must not overflow");
+        assert_eq!(queued, 2, "both accepted subscription requests must count");
     }
 }

@@ -106,4 +106,26 @@ mod tests {
         let b = next_backoff(min, min, max, 0.0);
         assert!(b >= min && b <= max);
     }
+
+    #[test]
+    fn jitter_spans_both_sides_of_the_doubled_delay() {
+        fastrand::seed(0);
+        let current = Duration::from_secs(1);
+        let doubled = Duration::from_secs(2);
+        let range = Duration::from_millis(1_600)..=Duration::from_millis(2_400);
+        let mut below = false;
+        let mut above = false;
+        for _ in 0..32 {
+            let delay = next_backoff(
+                current,
+                Duration::from_millis(250),
+                Duration::from_secs(30),
+                0.2,
+            );
+            assert!(range.contains(&delay), "delay {delay:?} exceeds 20% jitter");
+            below |= delay < doubled;
+            above |= delay > doubled;
+        }
+        assert!(below && above, "jitter must vary in both directions");
+    }
 }

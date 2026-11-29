@@ -24,7 +24,7 @@ use async_trait::async_trait;
 use dormant_core::error::E_HA_AUTH;
 use dormant_core::traits::SensorSource;
 use dormant_core::types::{PresenceEvent, SensorId, SensorState, Timestamp};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt, TryFutureExt};
 use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tokio_tungstenite::connect_async;
@@ -80,7 +80,6 @@ impl HaWsSource {
 }
 
 #[async_trait]
-#[allow(clippy::too_many_lines)]
 impl SensorSource for HaWsSource {
     fn source_id(&self) -> &str {
         &self.url
@@ -92,6 +91,26 @@ impl SensorSource for HaWsSource {
         _ctl_tx: mpsc::Sender<dormant_core::rules::ControlMsg>,
         cancel: CancellationToken,
     ) -> anyhow::Result<()> {
+        self.run_with_connector(tx, cancel, || {
+            connect_async(&self.url).map_ok(|(stream, _)| stream)
+        })
+        .await
+    }
+}
+
+impl HaWsSource {
+    #[allow(clippy::too_many_lines)]
+    async fn run_with_connector<E, S, F>(
+        &self,
+        tx: mpsc::Sender<PresenceEvent>,
+        cancel: CancellationToken,
+        mut connect: impl FnMut() -> F,
+    ) -> anyhow::Result<()>
+    where
+        E: std::fmt::Display,
+        S: Stream<Item = Result<Message, E>> + Sink<Message> + Unpin,
+        F: Future<Output = Result<S, E>>,
+    {
         let mut backoff = BACKOFF_MIN;
         let mut outage_reported = false;
 
@@ -102,11 +121,11 @@ impl SensorSource for HaWsSource {
                     info!("ha-ws source '{}' cancelled", self.url);
                     return Ok(());
                 }
-                result = connect_async(&self.url) => result,
+                result = connect() => result,
             };
 
-            let (ws_stream, _) = match ws_result {
-                Ok(pair) => pair,
+            let ws_stream = match ws_result {
+                Ok(stream) => stream,
                 Err(e) => {
                     warn!("ha-ws: connection failed to '{}': {e}", self.url);
                     if !outage_reported {
@@ -523,6 +542,10 @@ impl HaProtocol {
 mod tests {
     use super::*;
     use dormant_core::types::SensorState;
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::sync::oneshot;
 
     // ── Fixture helpers ────────────────────────────────────────────────────
 
@@ -534,6 +557,108 @@ mod tests {
                 "binary_sensor.test_motion".into(),
             )],
         )
+    }
+
+    #[tokio::test]
+    async fn failed_connection_marks_every_sensor_unavailable() {
+        let source = HaWsSource::new(
+            "invalid-websocket-url".into(),
+            "test_token".into(),
+            vec![
+                (SensorId("desk".into()), "binary_sensor.desk".into()),
+                (SensorId("door".into()), "binary_sensor.door".into()),
+            ],
+        );
+        let (tx, mut rx) = mpsc::channel(2);
+        let (ctl_tx, _ctl_rx) = mpsc::channel(2);
+        let run = tokio::spawn(Box::new(source).run(tx, ctl_tx, CancellationToken::new()));
+        for id in ["desk", "door"] {
+            let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| panic!("failed connection must report sensor {id}"));
+            assert_eq!(event.sensor_id, SensorId(id.into()));
+            assert_eq!(event.state, SensorState::Unavailable);
+        }
+        run.abort();
+    }
+
+    struct RejectWrites(Option<oneshot::Sender<()>>);
+
+    impl Stream for RejectWrites {
+        type Item = Result<Message, io::Error>;
+
+        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(Some(Ok(Message::Text(
+                r#"{"type":"auth_required"}"#.into(),
+            ))))
+        }
+    }
+
+    impl Sink<Message> for RejectWrites {
+        type Error = io::Error;
+
+        fn poll_ready(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<(), io::Error>> {
+            self.0.take().unwrap().send(()).unwrap();
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, _: Message) -> Result<(), io::Error> {
+            unreachable!("sink is never ready")
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn write_failure_reports_unavailable_once_per_outage() {
+        for initial_failure in [false, true] {
+            let source = HaWsSource::new(
+                "unused".into(),
+                "test_token".into(),
+                make_protocol().entities,
+            );
+            let (tx, mut rx) = mpsc::channel(2);
+            let (write_failed_tx, write_failed_rx) = oneshot::channel();
+            let mut rejected_connect = initial_failure;
+            let mut stream = Some(RejectWrites(Some(write_failed_tx)));
+            let run = source.run_with_connector(tx, CancellationToken::new(), move || {
+                let result = if std::mem::take(&mut rejected_connect) {
+                    Err(io::ErrorKind::ConnectionRefused.into())
+                } else {
+                    Ok(stream.take().expect("one connection can write"))
+                };
+                std::future::ready(result)
+            });
+
+            let check = async {
+                tokio::time::timeout(Duration::from_secs(3), write_failed_rx)
+                    .await
+                    .expect("write was not attempted")
+                    .expect("script must signal write failure");
+                let event = rx.try_recv().expect("the outage must emit Unavailable");
+                assert_eq!(event.state, SensorState::Unavailable);
+                assert!(
+                    rx.try_recv().is_err(),
+                    "a write failure must not report an already-reported outage again"
+                );
+            };
+            tokio::select! {
+                biased;
+                result = run => panic!("source exited early: {result:?}"),
+                () = check => {}
+            }
+        }
     }
 
     // ── Auth flow ──────────────────────────────────────────────────────────

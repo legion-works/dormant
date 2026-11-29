@@ -444,6 +444,23 @@ mod tests {
         assert_eq!(frames2[0].target_state, 0x02);
     }
 
+    #[test]
+    fn waits_for_both_length_bytes_and_the_complete_footer() {
+        let frame = make_frame(0x02);
+        let last = frame.len() - 1;
+        let [header, truncated, complete] = std::panic::catch_unwind(|| {
+            let mut parser = FrameParser::new();
+            [
+                parser.push(&frame[..4]),
+                parser.push(&frame[4..last]),
+                parser.push(&frame[last..]),
+            ]
+        })
+        .expect("an incomplete frame must not read outside the buffer");
+        assert!(header.is_empty() && truncated.is_empty());
+        assert_eq!(complete, [Ld2410Frame { target_state: 0x02 }]);
+    }
+
     // ── state_dedup_only_flips_emit ────────────────────────────────────────
 
     #[test]
@@ -497,6 +514,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn overflow_drops_old_frames_and_preserves_a_split_header() {
+        let mut parser = FrameParser::new();
+        let frame = make_frame(0x02);
+        let mut chunk = vec![0xAB];
+        chunk.extend(make_frame(0x01));
+        chunk.extend(std::iter::repeat_n(0xAB, MAX_BUF_SIZE - 3));
+        chunk.extend_from_slice(&frame[..3]);
+
+        assert!(
+            parser.push(&chunk).is_empty(),
+            "the frame before the buffer cap must be discarded"
+        );
+        assert_eq!(
+            parser.buf.len(),
+            MAX_BUF_SIZE / 2,
+            "the garbage scan must keep only the newest half of the buffer"
+        );
+        assert_eq!(
+            parser.push(&frame[3..]),
+            [Ld2410Frame { target_state: 0x02 }],
+            "trimming must preserve a split header at the end"
+        );
+    }
+
     // ── engineering_or_unknown_frame_types_ignored ─────────────────────────
 
     #[test]
@@ -539,6 +581,19 @@ mod tests {
     }
 
     #[test]
+    fn footer_is_not_a_target_state_in_a_short_frame() {
+        let bytes = [
+            0xF4, 0xF3, 0xF2, 0xF1, 2, 0, 0x02, 0xAA, 0xF8, 0xF7, 0xF6, 0xF5, 0xF4, 0xF3, 0xF2,
+            0xF1, 3, 0, 0x02, 0xAA, 0x00, 0xF8, 0xF7, 0xF6, 0xF5,
+        ];
+        assert_eq!(
+            FrameParser::new().push(&bytes),
+            [Ld2410Frame { target_state: 0x00 }],
+            "only the frame with all three payload bytes may emit presence"
+        );
+    }
+
+    #[test]
     fn corrupt_large_length_does_not_block_following_valid_frame() {
         let mut corrupt = vec![0xF4, 0xF3, 0xF2, 0xF1];
         corrupt.extend_from_slice(&u16::try_from(MAX_BUF_SIZE).unwrap().to_le_bytes());
@@ -547,6 +602,21 @@ mod tests {
         let frames = FrameParser::new().push(&corrupt);
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].target_state, 0x02);
+    }
+
+    #[test]
+    fn accepts_a_frame_that_fills_the_buffer_exactly() {
+        let mut frame = vec![0xF4, 0xF3, 0xF2, 0xF1];
+        let payload_len = u16::try_from(MAX_BUF_SIZE - 10).unwrap();
+        frame.extend_from_slice(&payload_len.to_le_bytes());
+        frame.extend_from_slice(&[0x02, 0xAA, 0x03]);
+        frame.resize(MAX_BUF_SIZE - 4, 0);
+        frame.extend_from_slice(&[0xF8, 0xF7, 0xF6, 0xF5]);
+        assert_eq!(
+            FrameParser::new().push(&frame),
+            [Ld2410Frame { target_state: 0x03 }],
+            "a frame exactly at the buffer cap must fit"
+        );
     }
 
     #[test]
@@ -600,5 +670,53 @@ mod tests {
         // Cancel the source.
         cancel.cancel();
         let _ = handle.await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn serial_source_opens_a_pty_and_emits_only_presence_changes() {
+        use tokio::io::AsyncWriteExt;
+        use tokio_serial::{SerialPort, SerialStream};
+
+        let (mut master, slave) = SerialStream::pair().expect("open pseudo-terminal pair");
+        let cfg = UsbLd2410Cfg {
+            port: slave.name().expect("pseudo-terminal slave path"),
+            baud: 115_200,
+            kind: dormant_core::config::schema::SensorKind::Presence,
+            hold_time: None,
+            stale_timeout: None,
+        };
+        drop(slave);
+        let id = SensorId("radar".into());
+        let source = Box::new(UsbLd2410Source::new(id.clone(), cfg));
+        let (tx, mut rx) = mpsc::channel::<PresenceEvent>(4);
+        let (ctl_tx, _ctl_rx) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let check = async {
+            let bytes: Vec<u8> = [0, 1, 2, 0].into_iter().flat_map(make_frame).collect();
+            master
+                .write_all(&bytes)
+                .await
+                .expect("serial source must open its input");
+            for expected in [
+                SensorState::Absent,
+                SensorState::Present,
+                SensorState::Absent,
+            ] {
+                let event = rx.recv().await.expect("radar must emit a presence event");
+                assert_eq!(event.sensor_id, id);
+                assert_eq!(
+                    event.state, expected,
+                    "radar must emit only changes in presence"
+                );
+            }
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(source.run(tx, ctl_tx, cancel.clone()), check)
+        })
+        .await
+        .expect("serial source must emit each presence change before the deadline");
+        result.expect("source run");
     }
 }

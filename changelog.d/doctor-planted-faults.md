@@ -3,4 +3,4 @@ kind: improvement
 surfaces: []
 issues: []
 ---
-Detail: Tests check MQTT and Home Assistant doctor verdicts with local servers and no external devices.
+Detail: Tests check doctor verdicts, probe deadlines, and draft output without external devices or services.

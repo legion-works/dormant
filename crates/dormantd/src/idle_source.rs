@@ -1088,6 +1088,20 @@ mod tests {
 
     const POLL: Duration = Duration::from_secs(5);
 
+    #[test]
+    fn configured_units_override_auto_detection() {
+        assert_eq!(configured_unit(IdleTimeUnit::Auto), None);
+        assert_eq!(
+            configured_unit(IdleTimeUnit::Ms),
+            Some(ResolvedUnit::Ms),
+            "explicit milliseconds must bypass unit detection"
+        );
+        assert_eq!(
+            configured_unit(IdleTimeUnit::Secs),
+            Some(ResolvedUnit::Secs)
+        );
+    }
+
     fn detect(samples: &[u64]) -> Option<ResolvedUnit> {
         let mut d = UnitDetector::new(POLL, None);
         let mut last = None;

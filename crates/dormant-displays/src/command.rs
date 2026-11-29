@@ -367,6 +367,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wake_runs_the_configured_wake_command_and_reports_failure() {
+        let controller = CommandController::new(
+            shell::ok(),
+            shell::stderr_then_exit("wake-fixture", 19),
+            vec![BlankMode::PowerOff],
+            Duration::from_secs(5),
+        );
+        let failure = controller
+            .wake()
+            .await
+            .expect_err("a failed wake command must not report success");
+        assert!(failure.error.contains("exit code 19"));
+        assert!(failure.error.contains("wake-fixture"));
+    }
+
+    #[tokio::test]
     async fn sleep_past_timeout_errs() {
         let c = CommandController::new(
             shell::long_running(5),

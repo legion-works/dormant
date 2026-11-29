@@ -392,6 +392,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quit_menu_callback_notifies_the_tray_loop() {
+        let (mut tray, _) = reachable_tray().await;
+        let mut waiting = Box::pin(wait_for_quit());
+        assert!(
+            futures_util::poll!(&mut waiting).is_pending(),
+            "the loop must not exit before the operator selects Quit"
+        );
+        let MenuItem::Standard(quit) = menu_entry_to_ksni(MenuEntry::Action {
+            label: "Quit".into(),
+            enabled: true,
+            icon: crate::icon::Glyph::Exit,
+            action: Action::Quit,
+        }) else {
+            panic!("Quit must be a standard menu action");
+        };
+        (quit.activate)(&mut tray);
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
+            .await
+            .expect("selecting Quit must notify the tray loop");
+    }
+
+    #[tokio::test]
     async fn menu_contention_keeps_cached_display_submenu_and_enabled_mutations() {
         let (tray, state) = reachable_tray().await;
         let _ = Tray::menu(&tray);

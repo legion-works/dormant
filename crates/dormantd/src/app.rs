@@ -1800,6 +1800,21 @@ fn runtime_seed() -> u64 {
     nanos ^ u64::from(std::process::id()).rotate_left(17)
 }
 
+/// Scans the screensaver images one at a time on the calling thread.
+///
+/// Each scan decodes the full image. A playlist can contain more than one
+/// hundred large images, and concurrent scans hold all decoded images in
+/// memory at the same time (several GiB at daemon start).
+#[cfg(feature = "render")]
+fn run_luma_scan_jobs(jobs: Vec<LumaScanJob>, token: &CancellationToken) {
+    for job in jobs {
+        if token.is_cancelled() {
+            return;
+        }
+        run_luma_scan_job(job, token);
+    }
+}
+
 #[cfg(feature = "render")]
 fn run_luma_scan_job(job: LumaScanJob, token: &CancellationToken) {
     let result = job.cache.scan_path(&job.path);
@@ -6740,10 +6755,11 @@ fn spawn_generation(
     let mut producer_handles = Vec::new();
 
     #[cfg(feature = "render")]
-    for job in assembly.scan_jobs {
+    if !assembly.scan_jobs.is_empty() {
         let token = producer_token.clone();
+        let jobs = assembly.scan_jobs;
         producer_handles.push(tokio::task::spawn_blocking(move || {
-            run_luma_scan_job(job, &token);
+            run_luma_scan_jobs(jobs, &token);
         }));
     }
 
@@ -7967,6 +7983,84 @@ mod render_tests {
         assert!((values[0].shift_heat_bias - 0.25).abs() < f64::EPSILON);
         assert!((values[1].wear_temperature - 0.75).abs() < f64::EPSILON);
         assert!((values[1].shift_heat_bias - 0.9).abs() < f64::EPSILON);
+    }
+
+    #[cfg(feature = "render")]
+    const WHITE_1X1_PNG: [u8; 69] = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xff, 0xff, 0x3f, 0x00, 0x05, 0xfe, 0x02, 0xfe, 0x0d, 0xef, 0x46, 0xb8, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    #[cfg(feature = "render")]
+    fn white_png_scan_jobs(dir: &std::path::Path, count: usize) -> (Vec<LumaScanJob>, LumaCatalog) {
+        let catalog: LumaCatalog = Arc::new(std::sync::RwLock::new(HashMap::new()));
+        let cache = Arc::new(LumaCache::new());
+        let jobs = (0..count)
+            .map(|index| {
+                let path = dir.join(format!("white-{index}.png"));
+                std::fs::write(&path, WHITE_1X1_PNG).expect("write png");
+                LumaScanJob {
+                    display_id: DisplayId("mon".into()),
+                    uri: path.to_string_lossy().into_owned(),
+                    path,
+                    cache: cache.clone(),
+                    catalog: catalog.clone(),
+                }
+            })
+            .collect();
+        (jobs, catalog)
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn luma_scan_jobs_catalog_every_image() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (jobs, catalog) = white_png_scan_jobs(dir.path(), 3);
+        let uris: Vec<String> = jobs.iter().map(|job| job.uri.clone()).collect();
+        run_luma_scan_jobs(jobs, &CancellationToken::new());
+        let catalog = catalog.read().expect("catalog lock");
+        assert_eq!(
+            catalog.len(),
+            3,
+            "every scanned image must enter the catalog"
+        );
+        for uri in &uris {
+            assert!(catalog.contains_key(uri), "missing catalog entry for {uri}");
+        }
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn luma_scan_jobs_stop_when_cancelled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (jobs, catalog) = white_png_scan_jobs(dir.path(), 3);
+        let token = CancellationToken::new();
+        token.cancel();
+        run_luma_scan_jobs(jobs.clone(), &token);
+        assert!(catalog.read().expect("catalog lock").is_empty());
+
+        // Replace each image with bytes that cannot decode and keep its mtime.
+        // A scan in the cancelled run would have cached a grid for that mtime,
+        // and the next run would then catalog the image without a decode.
+        for job in &jobs {
+            let modified = std::fs::metadata(&job.path)
+                .and_then(|meta| meta.modified())
+                .expect("png mtime");
+            std::fs::write(&job.path, b"not an image").expect("overwrite png");
+            std::fs::File::options()
+                .write(true)
+                .open(&job.path)
+                .and_then(|file| file.set_modified(modified))
+                .expect("restore mtime");
+        }
+        run_luma_scan_jobs(jobs, &CancellationToken::new());
+        assert!(
+            catalog.read().expect("catalog lock").is_empty(),
+            "a cancelled generation must not decode images"
+        );
     }
 
     #[tokio::test]

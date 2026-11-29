@@ -9082,6 +9082,60 @@ mod generation_router_tests {
     use dormant_core::types::{SensorState, Timestamp};
 
     #[tokio::test(start_paused = true)]
+    async fn quiescing_inputs_joins_producers_without_stopping_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "config_version = 1\n").unwrap();
+        let (cfg, _) = load_config(&config, Strictness::Warn).unwrap();
+        let (ctl, _engine) = mpsc::channel(1);
+        let producer_token = CancellationToken::new();
+        let cancelled = producer_token.clone();
+        let (done, mut completion) = oneshot::channel();
+        let producer = tokio::spawn(async move {
+            cancelled.cancelled().await;
+            done.send(()).unwrap();
+        });
+        let mut generation = Generation {
+            engine_token: CancellationToken::new(),
+            engine_handle: None,
+            engine_ctl_tx: Some(ctl),
+            engine_events_tx: None,
+            producer_token,
+            producer_handles: vec![producer],
+            cfg,
+            creds: Credentials::default(),
+            engine_cfg: RulesEngineConfig {
+                rules: vec![],
+                displays: vec![],
+                sensors: vec![],
+                doctor_wake_settle: Duration::ZERO,
+            },
+            zone_specs: vec![],
+            sensor_inventory: vec![],
+            display_executors: HashMap::new(),
+            render_sinks: HashMap::new(),
+        };
+
+        quiesce_inputs(&mut generation).await;
+
+        assert!(
+            generation.producer_token.is_cancelled(),
+            "reload must quiesce old inputs"
+        );
+        assert!(generation.producer_handles.is_empty());
+        assert_eq!(
+            completion.try_recv(),
+            Ok(()),
+            "quiesce must join the old producer"
+        );
+        assert!(
+            !generation.engine_token.is_cancelled(),
+            "old engine must remain alive to drain"
+        );
+        assert!(generation.engine_ctl_tx.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn quiesce_operations_without_leases_is_clear() {
         let registry = OperationRegistry::default();
         assert_eq!(
@@ -9166,6 +9220,10 @@ mod generation_router_tests {
         let (old_tx, _old_rx) = mpsc::channel(1);
         let router = Arc::new(GenerationRouter::new(old_tx));
         router.pause().await;
+        assert!(
+            router.current().await.is_none(),
+            "reload must detach the old control route before draining it"
+        );
         let cancel = CancellationToken::new();
         let (front_tx, front_rx) = mpsc::channel(1);
         let forwarder = tokio::spawn(forward_ctl(front_rx, router.clone(), cancel.clone()));

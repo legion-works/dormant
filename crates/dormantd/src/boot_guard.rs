@@ -1202,6 +1202,17 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_type_error_explains_the_disk_format() {
+        let error = serde_json::from_str::<Fingerprint>("[]").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("a fingerprint object `{len, hash64}` or the bare string \"unreadable\""),
+            "a bad fingerprint type must report the supported disk format: {error}"
+        );
+    }
+
+    #[test]
     fn record_discount_atomic_and_idempotent() {
         let dir = tempfile::tempdir().unwrap();
         record_discount(dir.path(), 42);
@@ -1256,6 +1267,20 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_labels_identify_rollback_configs() {
+        let fp = Fingerprint::Bytes {
+            len: 12,
+            hash64: 0xdead_beef,
+        };
+        assert_eq!(
+            fingerprint_label(fp),
+            "12:00000000deadbeef",
+            "a readable fingerprint label must include the byte length and fixed-width hash"
+        );
+        assert_eq!(fingerprint_label(Fingerprint::Unreadable), "unreadable");
+    }
+
+    #[test]
     fn boot_inputs_field_list_is_minimal() {
         // Pins the T11 field list: creds_path, strictness, state_dir,
         // lock_path, observations, sd_notify — no socket override (T5 tests set
@@ -1289,6 +1314,16 @@ mod tests {
             pending_message: None,
             rollback_status: None,
         };
+    }
+
+    #[test]
+    fn boot_finds_last_known_good_under_its_state_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            lkg_path(dir.path()),
+            dir.path().join("last-known-good.toml"),
+            "boot must locate the LKG in its supplied state directory"
+        );
     }
 
     #[test]
@@ -1346,6 +1381,33 @@ mod tests {
         assert!(!v.clear_rollback_active);
         assert!(!v.retry_after_quiet);
         assert!(!v.lkg_missing_disarmed);
+    }
+
+    #[test]
+    fn sticky_rollback_survives_the_exact_quiet_window_boundary() {
+        let fp = fingerprint_bytes(b"config-a");
+        let now = 1_000_000;
+        let mut state = state_with(vec![
+            entry(now - CRASH_LOOP_WINDOW.as_secs(), fp, 1),
+            entry(now, fp, 2),
+        ]);
+        state.rollback_active = true;
+        state.rolled_back_from = Some(fp);
+
+        let verdict = decide(
+            &state,
+            &HashSet::new(),
+            &lkg(true, true, true),
+            fp,
+            now,
+            true,
+        );
+
+        assert_eq!(
+            verdict.action,
+            Action::ContinueRollback,
+            "sticky rollback must continue until the previous start is older than the window"
+        );
     }
 
     #[test]
@@ -1497,6 +1559,22 @@ mod tests {
     }
 
     #[test]
+    fn successive_boots_use_distinct_discount_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_config(dir.path(), b"config_version = 1\n");
+        let creds = dir.path().join("credentials.toml");
+        let state_dir = dir.path().join("state");
+
+        let first = prepare(&config, &creds, &state_dir, Strictness::Warn, true);
+        let second = prepare(&config, &creds, &state_dir, Strictness::Warn, true);
+
+        assert_ne!(
+            first.nonce, second.nonce,
+            "each boot needs its own discount key"
+        );
+    }
+
+    #[test]
     fn prepare_records_start_and_writes_crash_loop_state() {
         let dir = tempfile::tempdir().unwrap();
         let config = write_config(dir.path(), b"config_version = 1\n");
@@ -1527,6 +1605,66 @@ mod tests {
                 & 0o777;
             assert_eq!(file_mode, 0o600);
         }
+    }
+
+    #[test]
+    fn prepare_keeps_only_the_ten_most_recent_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_bytes = b"config_version = 1\n";
+        let config = write_config(dir.path(), config_bytes);
+        let creds = dir.path().join("credentials.toml");
+        let fp = fingerprint_bytes(config_bytes);
+        let now = now_epoch_s();
+        let state = state_with((1..=11).map(|i| entry(now - 12 + i, fp, i)).collect());
+        let state_dir = dir.path().join("state");
+        write_atomic_json(&state_dir, CRASH_LOOP_FILE, &state).unwrap();
+
+        let plan = prepare(&config, &creds, &state_dir, Strictness::Warn, true);
+
+        let stored = load_crash_loop_state(&state_dir);
+        assert_eq!(
+            stored.starts.len(),
+            10,
+            "boot history must stay capped at ten starts"
+        );
+        assert_eq!(
+            &stored.starts[..9],
+            &state.starts[2..],
+            "only the oldest starts may be discarded"
+        );
+        assert_eq!(stored.starts[9].nonce, plan.nonce);
+    }
+
+    #[test]
+    fn prepare_retries_the_operator_config_after_a_quiet_period() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_bytes = b"config_version = 1\n";
+        let config = write_config(dir.path(), config_bytes);
+        let creds = dir.path().join("credentials.toml");
+        let state_dir = dir.path().join("state");
+        let fp = fingerprint_bytes(config_bytes);
+        let previous = now_epoch_s() - CRASH_LOOP_WINDOW.as_secs() - 1;
+        let mut state = state_with(vec![entry(previous, fp, 101)]);
+        state.rollback_active = true;
+        state.rolled_back_from = Some(fp);
+        write_atomic_json(&state_dir, CRASH_LOOP_FILE, &state).unwrap();
+        std::fs::write(
+            lkg_path(&state_dir),
+            b"config_version = 1\n# previously stable\n",
+        )
+        .unwrap();
+
+        let plan = prepare(&config, &creds, &state_dir, Strictness::Warn, true);
+
+        assert_eq!(plan.chosen_config, config);
+        assert!(
+            matches!(plan.deferred_events.as_slice(), [DeferredEvent::RollbackRetry { message }]
+                if plan.pending_message.as_ref() == Some(message)),
+            "quiet retry must surface the same warning in the event and pending banner"
+        );
+        let state = load_crash_loop_state(&state_dir);
+        assert!(!state.rollback_active);
+        assert_eq!(state.rolled_back_from, None);
     }
 
     #[test]
@@ -1564,7 +1702,25 @@ mod tests {
             "got {:?}",
             plan.deferred_events
         );
-        assert!(plan.pending_message.is_some());
+        let pending = plan.pending_message.as_deref().expect("rollback banner");
+        assert!(
+            pending.contains("last-known-good") && pending.contains(&config.display().to_string()),
+            "rollback banner must explain the substitution and name the operator config"
+        );
+        let status = plan.rollback_status.expect("rollback status");
+        assert_eq!(status.detail, pending);
+        let command = if cfg!(target_os = "linux") {
+            "systemctl --user restart dormant"
+        } else if cfg!(target_os = "macos") {
+            "launchctl kickstart -k gui/$(id -u)/com.legionworks.dormant"
+        } else {
+            "restart the dormant daemon"
+        };
+        assert_eq!(
+            status.recovery_command.as_deref(),
+            Some(command),
+            "rollback status must provide restart instructions for this platform"
+        );
 
         let raw = std::fs::read_to_string(state_dir.join(CRASH_LOOP_FILE)).unwrap();
         let state: CrashLoopState = serde_json::from_str(&raw).unwrap();
@@ -1575,6 +1731,41 @@ mod tests {
         );
         assert!(state.rollback_active);
         assert_eq!(state.rolled_back_from, Some(fp));
+    }
+
+    #[test]
+    fn prepare_disarms_sticky_rollback_when_lkg_becomes_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_bytes = b"config_version = 1\n";
+        let config = write_config(dir.path(), config_bytes);
+        let creds = dir.path().join("credentials.toml");
+        let state_dir = dir.path().join("state");
+        let lkg = lkg_path(&state_dir);
+        let fp = fingerprint_bytes(config_bytes);
+        let mut state = state_with(vec![entry(now_epoch_s(), fp, 101)]);
+        state.rollback_active = true;
+        state.rolled_back_from = Some(fp);
+        write_atomic_json(&state_dir, CRASH_LOOP_FILE, &state).unwrap();
+        std::fs::write(&lkg, b"config_version = 1\n# previously stable\n").unwrap();
+
+        let sticky = prepare(&config, &creds, &state_dir, Strictness::Warn, true);
+        assert_eq!(sticky.chosen_config, lkg, "valid LKG stays selected");
+        assert_eq!(
+            sticky.deferred_events,
+            vec![DeferredEvent::RollbackContinued]
+        );
+
+        std::fs::write(&lkg, b"[not valid TOML").unwrap();
+        let disarmed = prepare(&config, &creds, &state_dir, Strictness::Warn, true);
+        assert_eq!(
+            disarmed.deferred_events,
+            vec![DeferredEvent::LkgMissingRollbackDisarmed],
+            "an existing but invalid LKG must disarm sticky rollback"
+        );
+        assert_eq!(disarmed.chosen_config, config);
+        let state = load_crash_loop_state(&state_dir);
+        assert!(!state.rollback_active);
+        assert_eq!(state.rolled_back_from, None);
     }
 
     #[test]
@@ -1624,6 +1815,29 @@ mod tests {
             "3 same-fingerprint in-window starts must still surface \
              CrashLoopDetected even though the verdict is Proceed"
         );
+    }
+
+    #[test]
+    fn discount_counts_at_the_exact_window_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let nonce = 42;
+        let file = dir.path().join("discount-42");
+        let modified_at = 1_000_000;
+        let stamp = std::time::UNIX_EPOCH + Duration::from_secs(modified_at);
+        std::fs::File::create(&file)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        let boundary = modified_at + CRASH_LOOP_WINDOW.as_secs();
+
+        assert_eq!(
+            collect_and_sweep_discounts(dir.path(), boundary),
+            HashSet::from([nonce]),
+            "discount must still apply at the exact window boundary"
+        );
+        assert!(file.exists(), "in-window discount must remain on disk");
+        assert!(collect_and_sweep_discounts(dir.path(), boundary + 1).is_empty());
+        assert!(!file.exists(), "expired discount must be swept");
     }
 
     #[test]

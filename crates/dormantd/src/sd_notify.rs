@@ -313,6 +313,65 @@ mod tests {
     }
 
     #[test]
+    fn notify_socket_env_requires_a_nonempty_address() {
+        const CHILD: &str = "DORMANT_TEST_NOTIFY_SOCKET_CHILD";
+        if let Some(case) = std::env::var_os(CHILD) {
+            let mut sd = SdNotify::from_env();
+            if case == "disabled" {
+                assert!(
+                    sd.is_disabled(),
+                    "an empty NOTIFY_SOCKET must not open a socket"
+                );
+            } else {
+                assert!(
+                    !sd.is_disabled(),
+                    "a nonempty NOTIFY_SOCKET must enable notifications"
+                );
+                sd.ready();
+                sd.watchdog();
+            }
+            return;
+        }
+
+        let run_child = |case: &str, socket: &std::ffi::OsStr| {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sd_notify::tests::notify_socket_env_requires_a_nonempty_address",
+                    "--nocapture",
+                ])
+                .env(CHILD, case)
+                .env("NOTIFY_SOCKET", socket)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{case} NOTIFY_SOCKET case must pass: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run_child("disabled", std::ffi::OsStr::new(""));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("env.sock");
+        let listener = UnixDatagram::bind(&path).unwrap();
+        listener
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        run_child("enabled", path.as_os_str());
+        let mut buf = [0; 64];
+        for expected in [b"READY=1".as_slice(), b"WATCHDOG=1".as_slice()] {
+            let len = listener.recv(&mut buf).unwrap();
+            assert_eq!(
+                &buf[..len],
+                expected,
+                "notification payload from NOTIFY_SOCKET"
+            );
+        }
+    }
+
+    #[test]
     fn watchdog_interval_from_env_matrix() {
         let _guard = ENV_MUTEX.lock().unwrap();
         let prior = std::env::var("WATCHDOG_USEC").ok();

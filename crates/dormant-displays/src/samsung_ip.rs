@@ -1754,6 +1754,21 @@ mod tests {
             .expect("token-state before-rename hook poisoned") = None;
     }
 
+    #[test]
+    fn token_temp_cleanup_only_ignores_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token.tmp");
+        assert!(
+            remove_token_state_tmp(&path).is_ok(),
+            "cleanup must tolerate a missing token temp file"
+        );
+        std::fs::create_dir(&path).unwrap();
+        assert!(
+            remove_token_state_tmp(&path).is_err(),
+            "cleanup must report a non-missing temporary file error"
+        );
+    }
+
     /// `load_token_state` returns an empty map for a missing file (the
     /// common case on first daemon run) and a parse error for a
     /// malformed file (so the operator notices corruption rather than

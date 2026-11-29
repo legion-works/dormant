@@ -120,10 +120,7 @@ impl CommandController {
                             local.extend_from_slice(&chunk[..n]);
                             // Bound the buffer to the last STDERR_DRAIN_CAP
                             // bytes — the tail is what carries the diagnostic.
-                            if local.len() > STDERR_DRAIN_CAP {
-                                let drop = local.len() - STDERR_DRAIN_CAP;
-                                local.drain(..drop);
-                            }
+                            cap_stderr_tail(&mut local);
                         }
                     }
                 }
@@ -224,6 +221,13 @@ impl DisplayController for CommandController {
 
     async fn wake(&self) -> Result<(), CmdFailure> {
         self.run_shell(&self.wake_command).await
+    }
+}
+
+fn cap_stderr_tail(bytes: &mut Vec<u8>) {
+    if bytes.len() > STDERR_DRAIN_CAP {
+        let drop = bytes.len() - STDERR_DRAIN_CAP;
+        bytes.drain(..drop);
     }
 }
 
@@ -406,6 +410,22 @@ mod tests {
         let err = c.blank(BlankMode::PowerOff).await.unwrap_err();
         assert_eq!(err.controller, "command");
         assert!(err.error.contains("not in declared modes"));
+    }
+
+    #[test]
+    fn stderr_drain_bounds_memory_and_retains_the_tail() {
+        let tail = vec![b't'; STDERR_DRAIN_CAP];
+        let mut stderr = vec![b'p'; 1024];
+        stderr.extend_from_slice(&tail);
+
+        cap_stderr_tail(&mut stderr);
+
+        assert_eq!(
+            stderr.len(),
+            STDERR_DRAIN_CAP,
+            "the stderr buffer must stay bounded"
+        );
+        assert_eq!(stderr, tail);
     }
 
     #[tokio::test]

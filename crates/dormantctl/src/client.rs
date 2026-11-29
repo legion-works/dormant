@@ -659,6 +659,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn read_response_distinguishes_eof_invalid_json_and_invalid_utf8() {
+        use std::io::Write;
+
+        for (frame, message) in [
+            (
+                &b""[..],
+                "daemon closed connection before sending a response",
+            ),
+            (&b"not JSON\n"[..], "parse daemon response"),
+            (&b"\xff\n"[..], "read response from daemon"),
+        ] {
+            let (client, mut daemon) = UnixStream::pair().expect("local socket pair");
+            daemon.write_all(frame).expect("write reply fixture");
+            drop(daemon);
+
+            let error = read_response(&client, &IpcRequest::Status).expect_err("bad daemon reply");
+            assert_eq!(
+                error.to_string(),
+                message,
+                "bad daemon reply {frame:?} must not be misclassified"
+            );
+        }
+    }
+
     /// A foreign/unrecognized `"event"` tag must deserialize to
     /// `DaemonEvent::Unknown` instead of erroring the iterator — an older
     /// `dormantctl` talking to a newer daemon must keep streaming past

@@ -697,6 +697,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn missing_daemon_has_a_socket_hint_and_is_a_connect_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("absent.sock");
+
+        let error = send_request(&socket, &IpcRequest::Status)
+            .expect_err("the missing socket must fail to connect");
+        let message = error.to_string();
+        assert!(
+            message.contains("daemon not running") && message.contains("--socket"),
+            "the connection error must retain the daemon and socket hints: {message}"
+        );
+        assert!(message.contains(&*socket.to_string_lossy()));
+
+        let outcome = send_request_typed(&socket, &IpcRequest::Doctor);
+        assert!(
+            matches!(outcome, IpcSendOutcome::ConnectFailed(_)),
+            "an absent daemon must not appear to accept the request: {outcome:?}"
+        );
+    }
+
     /// A foreign/unrecognized `"event"` tag must deserialize to
     /// `DaemonEvent::Unknown` instead of erroring the iterator — an older
     /// `dormantctl` talking to a newer daemon must keep streaming past

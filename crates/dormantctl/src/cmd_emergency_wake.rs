@@ -644,6 +644,7 @@ mod gamma_restore_ordering_tests {
     struct FakeDirectFallback {
         calls: Arc<AtomicUsize>,
         trace: Option<Arc<Mutex<Vec<String>>>>,
+        error: Option<&'static str>,
     }
 
     impl FakeDirectFallback {
@@ -658,6 +659,9 @@ mod gamma_restore_ordering_tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if let Some(trace) = &self.trace {
                 trace.lock().unwrap().push("direct-fallback".to_string());
+            }
+            if let Some(error) = self.error {
+                anyhow::bail!(error);
             }
             Ok(EmergencyWakeReport {
                 operation_id: None,
@@ -809,6 +813,54 @@ mod gamma_restore_ordering_tests {
                 "gamma-restore".to_string(),
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn emergency_wake_restores_gamma_after_failed_fallback_for_a_reply_without_a_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("dormant.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let restore = FakeGammaRestore::default();
+        let fallback = FakeDirectFallback {
+            trace: Some(Arc::clone(&restore.trace)),
+            error: Some("fallback config unreadable"),
+            ..FakeDirectFallback::default()
+        };
+        let daemon_trace = Arc::clone(&restore.trace);
+        let daemon = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut request = String::new();
+            stream.read_line(&mut request).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<IpcRequest>(&request).unwrap(),
+                IpcRequest::EmergencyWake
+            );
+            daemon_trace.lock().unwrap().push("ipc-reply".into());
+            stream
+                .get_mut()
+                .write_all(b"{\"ok\":true}\n")
+                .await
+                .unwrap();
+        });
+
+        let error = run_with_seams(&socket, &no_op_args(), &restore, &fallback, IPC_TIMEOUT)
+            .await
+            .expect_err("a reply without a wake report must run the fallback");
+
+        assert_eq!(error.to_string(), "fallback config unreadable");
+        assert_eq!(
+            *restore.trace.lock().unwrap(),
+            [
+                "gamma-restore",
+                "ipc-reply",
+                "direct-fallback",
+                "gamma-restore"
+            ],
+            "gamma restore must bracket the IPC attempt and the failing fallback"
+        );
+        daemon.await.unwrap();
     }
 
     /// Test 13 (Task 8 plan): `emergency_wake_times_out_wedged_ipc_then_runs_direct_and_final_restore`

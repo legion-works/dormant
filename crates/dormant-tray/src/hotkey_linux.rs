@@ -199,4 +199,47 @@ mod tests {
     fn create_linux_registrar_returns_valid_object() {
         drop(create_linux_registrar());
     }
+
+    #[tokio::test]
+    async fn unregister_calls_only_the_active_backend_once() {
+        for (primary_fails, expected) in [
+            (false, vec!["kglobalaccel", "kglobalaccel:unregister"]),
+            (
+                true,
+                vec![
+                    "kglobalaccel",
+                    "kglobalaccel:unregister",
+                    "portal",
+                    "portal:unregister",
+                ],
+            ),
+        ] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let mut registrar = FallbackHotkeyRegistrar::new(
+                Box::new(FakeBackend {
+                    name: "kglobalaccel",
+                    fail: primary_fails,
+                    calls: Arc::clone(&calls),
+                }),
+                Box::new(FakeBackend {
+                    name: "portal",
+                    fail: false,
+                    calls: Arc::clone(&calls),
+                }),
+            );
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            registrar
+                .register_claim(&Accelerator::parse("Meta+F12").unwrap(), "monitor", tx)
+                .await
+                .unwrap();
+
+            registrar.unregister_claim().await;
+            registrar.unregister_claim().await;
+            assert_eq!(
+                *calls.lock().unwrap(),
+                expected,
+                "cleanup must unregister the active backend exactly once"
+            );
+        }
+    }
 }

@@ -196,6 +196,22 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn ha_probe_auth_rejection_tells_operator_to_check_token() {
+        let result = probe_loopback_ha(
+            r#"{"type":"auth_invalid","message":"Invalid password"}"#,
+            None,
+        )
+        .await;
+
+        assert_eq!(result.status, ProbeStatus::Fail);
+        assert!(
+            result.detail.ends_with("(check ha_token)"),
+            "expected HA token hint, got {}",
+            result.detail
+        );
+    }
+
     /// Test that the HA probe's message-handling path works with canned
     /// messages (same pattern as `HaProtocol` tests).
     #[test]

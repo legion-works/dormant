@@ -1717,6 +1717,41 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn wear_enable_resolves_the_compositor_output_when_consent_is_needed() {
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .finish(),
+        );
+        let (registry, oled_a_rx, _tv_rx) = consent_test_registry();
+        drop(oled_a_rx);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let recorded = calls.clone();
+        let outputs: CompositorOutputResolver = Arc::new(move |display| {
+            assert_eq!(
+                display, "oled-a",
+                "resolve the output for the consent target"
+            );
+            recorded.fetch_add(1, Ordering::Relaxed);
+            Some("DP-1".to_owned())
+        });
+
+        handle_wear_enable_for(
+            &registry,
+            "oled-a",
+            &selected_consent_displays(),
+            &outputs,
+            &ConsentGate::default(),
+        )
+        .await;
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            1,
+            "include the compositor output in the consent diagnostic"
+        );
+    }
+
     #[test]
     fn sampler_status_views_keep_two_display_lifecycles_independent() {
         let now = dormant_core::types::Tick::now();

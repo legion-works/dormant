@@ -5830,6 +5830,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn source_gate_logs_poll_failure_separately_from_unknown() {
+        let dir = tempdir().unwrap();
+        let config = gated_tv_config(Duration::from_secs(10));
+        let display = DisplayId("tv".to_owned());
+        let mut runtime = Runtime::new(&config, &dir.path().join("consent.json"), &display);
+        let latest = runtime.latest_grids.clone();
+        let (status_tx, _) = watch::channel(initial_status(&config));
+
+        for (reason, event) in [
+            ("poll_failed", "wear_sampling_source_poll_failed"),
+            ("awaiting_first_poll", "wear_sampling_source_unknown"),
+        ] {
+            let (buffer, _guard) = capture_tracing(tracing::Level::WARN);
+            apply_gate_observation(
+                &mut runtime,
+                &source_gate::SourceGate::Unknown { reason },
+                &status_tx,
+                &latest,
+                &display,
+            );
+
+            let log = traced_output(&buffer);
+            assert!(
+                log.contains(event),
+                "source gate log for {reason} must contain {event}: {log}"
+            );
+        }
+    }
+
     /// Step 2 (RED): the `WearSamplingSourceGate` event must fire
     /// EXACTLY ONCE per full-gate-value change — not per poll. The
     /// spec calls out `unknown -> mismatched -> mismatched -> matched`

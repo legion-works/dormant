@@ -219,7 +219,10 @@ fn not_authorized_detail(broker_url: &str, credential: Option<&MqttCredential>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::ProbeStatus;
     use indexmap::IndexMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
 
     #[test]
     fn broker_connection_failure_has_no_hint_off_macos() {
@@ -270,6 +273,61 @@ mod tests {
             availability_payload_online: "online".into(),
             availability_payload_offline: "offline".into(),
         }
+    }
+
+    async fn read_mqtt_request(stream: &mut TcpStream, header: u8) -> std::io::Result<Vec<u8>> {
+        let actual = stream.read_u8().await?;
+        if actual != header {
+            return Err(std::io::Error::other(format!(
+                "expected MQTT header {header:#04x}, got {actual:#04x}"
+            )));
+        }
+        let size = stream.read_u8().await?;
+        let mut body = vec![0; usize::from(size)];
+        stream.read_exact(&mut body).await?;
+        Ok(body)
+    }
+
+    async fn probe_loopback_broker(publishes: &[(bool, &str)]) -> ProbeResult {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = test_mqtt_cfg(format!("mqtt://{}", listener.local_addr().unwrap()));
+        let broker = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_mqtt_request(&mut stream, 0x10).await.unwrap();
+            stream.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+            let subscribe = read_mqtt_request(&mut stream, 0x82).await.unwrap();
+            let [id_high, id_low] = subscribe[..2].try_into().unwrap();
+            let mut response = vec![0x90, 3, id_high, id_low, 1];
+            for &(retained, payload) in publishes {
+                let topic = cfg.topic.as_bytes();
+                let topic_len = u16::try_from(topic.len()).unwrap().to_be_bytes();
+                let body_len = u8::try_from(2 + topic.len() + payload.len()).unwrap();
+                response.extend([0x30 | u8::from(retained), body_len]);
+                response.extend(topic_len);
+                response.extend(topic);
+                response.extend(payload.as_bytes());
+            }
+            stream.write_all(&response).await.unwrap();
+            std::future::pending::<()>().await;
+        };
+
+        let creds = Credentials::default();
+        tokio::select! {
+            result = probe_mqtt_one("desk", &cfg, &creds) => result,
+            () = broker => unreachable!(),
+        }
+    }
+
+    #[tokio::test]
+    async fn mqtt_retained_only_topic_is_not_a_pass() {
+        let result = probe_loopback_broker(&[(true, r#"{"occupancy":"OFF"}"#)]).await;
+
+        assert_eq!(
+            result.status,
+            ProbeStatus::Skip,
+            "retained data is not live"
+        );
+        assert!(result.detail.contains("retained value 'absent'"));
     }
 
     // ── classify ───────────────────────────────────────────────────────────────

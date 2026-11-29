@@ -558,4 +558,32 @@ mod tests {
             desk.detail,
         );
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn per_display_streaming_requires_its_own_live_display() {
+        let statuses = [
+            (
+                "desk".into(),
+                status_for("desk", WearSamplingState::Streaming),
+            ),
+            ("tv".into(), status_for("tv", WearSamplingState::Streaming)),
+        ]
+        .into_iter()
+        .collect();
+        let results = probe_wear_sampling_per_display(
+            &two_display_config(),
+            &["desk".into(), "tv".into()],
+            &["desk".into()],
+            &statuses,
+        );
+
+        assert_eq!(results[0].status, ProbeStatus::Pass, "desk is live");
+        assert_eq!(results[1].status, ProbeStatus::Fail, "tv is not live");
+        assert!(
+            results[1]
+                .detail
+                .contains("missing from the live display set")
+        );
+    }
 }

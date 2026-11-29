@@ -8687,4 +8687,34 @@ unavailable_policy = "absent"
             "aggregate and action timeouts at 100ms must be accepted: {errors:?}"
         );
     }
+
+    #[test]
+    fn ha_passthrough_requires_ha_token() {
+        let cfg: Config = toml::from_str(
+            r#"
+config_version = 1
+[displays.panel]
+controllers = ["ha-passthrough"]
+blank_mode = "power_off"
+modes = ["power_off"]
+ha_url = "http://ha.local"
+blank_service = "switch.turn_off"
+wake_service = "switch.turn_on"
+"#,
+        )
+        .unwrap();
+        let errors = validate(&cfg, &test_capabilities(), &Credentials::default());
+        assert!(
+            errors.iter().any(|error| {
+                error.what == "missing credential"
+                    && error.detail.contains("uses ha-passthrough but no ha_token")
+            }),
+            "HA passthrough without ha_token must be rejected: {errors:?}"
+        );
+        let errors = validate(&cfg, &test_capabilities(), &test_creds());
+        assert!(
+            errors.is_empty(),
+            "HA passthrough with a token must pass: {errors:?}"
+        );
+    }
 }

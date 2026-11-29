@@ -1050,6 +1050,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn threshold_length_mqtt_username_is_redacted_once() {
+        let cfg = config_with_displays(IndexMap::new());
+        let mut creds = Credentials::default();
+        creds.mqtt.insert(
+            "tcp://localhost:1883".into(),
+            dormant_core::config::schema::MqttCredential {
+                username: "reda".into(),
+                password: "fake".into(),
+            },
+        );
+        let set = SecretSet::collect(&cfg, &creds, None);
+        assert_eq!(
+            redact(&set, "rejected user 'reda'"),
+            "rejected user '[redacted]'",
+            "a second copy of a username must not redact the replacement marker"
+        );
+    }
+
     struct TestConsent {
         token: String,
         ids: Vec<String>,

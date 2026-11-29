@@ -64,6 +64,8 @@ pub fn send_request(socket_path: &Path, request: &IpcRequest) -> Result<IpcRespo
     use std::io::Write;
 
     let mut stream = connect(socket_path)?;
+    #[cfg(unix)]
+    set_response_timeout(&stream, request)?;
     let line = serde_json::to_string(request)?;
     writeln!(stream, "{line}")?;
     stream.flush()?;
@@ -151,6 +153,10 @@ pub fn send_request_typed(socket_path: &Path, request: &IpcRequest) -> IpcSendOu
         Ok(s) => s,
         Err(e) => return IpcSendOutcome::ConnectFailed(e),
     };
+    #[cfg(unix)]
+    if let Err(error) = set_response_timeout(&stream, request) {
+        return IpcSendOutcome::PostConnectError(error);
+    }
     if let Err(e) = (|| -> std::io::Result<()> {
         let line = serde_json::to_string(request).expect("IpcRequest is always serializable");
         writeln!(stream, "{line}")?;
@@ -599,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn read_response_applies_the_deadline_for_each_request() {
+    fn set_response_timeout_applies_the_deadline_for_each_request() {
         use dormant_core::ipc_proto::BlankRequestMode;
         use std::io::Write;
 
@@ -660,6 +666,7 @@ mod tests {
 
         for (request, seconds) in deadlines {
             let (client, mut daemon) = UnixStream::pair().expect("local socket pair");
+            set_response_timeout(&client, &request).expect("set response timeout");
             daemon.write_all(b"{\"ok\":true}\n").expect("write reply");
             let response = read_response(&client, &request).expect("read successful reply");
 
@@ -673,33 +680,41 @@ mod tests {
     }
 
     #[test]
+    fn read_response_preserves_the_configured_socket_timeout() {
+        use std::io::Write;
+
+        let (client, mut daemon) = UnixStream::pair().expect("local socket pair");
+        let configured = Some(Duration::from_secs(1));
+        client
+            .set_read_timeout(configured)
+            .expect("set socket timeout");
+        daemon.write_all(b"{\"ok\":true}\n").expect("write reply");
+
+        assert!(read_response(&client, &IpcRequest::Status).unwrap().ok);
+        assert_eq!(
+            client.read_timeout().expect("read socket option"),
+            configured,
+            "reading the reply must not set a socket option after the request"
+        );
+    }
+
+    #[test]
     fn read_response_distinguishes_eof_invalid_json_and_invalid_utf8() {
         use std::io::Write;
 
-        let mut cases = vec![
+        let cases = [
             (&b"not JSON\n"[..], "parse daemon response"),
             (&b"\xff\n"[..], "read response from daemon"),
-        ];
-        // On macOS, `set_read_timeout` fails once the peer has closed, so the
-        // EOF case cannot reach `read_line` there. The EOF classification
-        // itself has no platform code.
-        if cfg!(not(target_os = "macos")) {
-            cases.push((
+            (
                 &b""[..],
                 "daemon closed connection before sending a response",
-            ));
-        }
+            ),
+        ];
         for (frame, message) in cases {
             let (client, mut daemon) = UnixStream::pair().expect("local socket pair");
+            set_response_timeout(&client, &IpcRequest::Status).expect("set response timeout");
             daemon.write_all(frame).expect("write reply fixture");
-            // Only the EOF case needs a closed peer. Each data frame ends in a
-            // newline, so the daemon end stays open for it.
-            let _open_daemon = if frame.is_empty() {
-                drop(daemon);
-                None
-            } else {
-                Some(daemon)
-            };
+            drop(daemon);
 
             let error = read_response(&client, &IpcRequest::Status).expect_err("bad daemon reply");
             assert_eq!(
@@ -1072,14 +1087,19 @@ pub fn check_response(resp: &IpcResponse) -> Result<()> {
 }
 
 #[cfg(unix)]
+fn set_response_timeout(stream: &UnixStream, request: &IpcRequest) -> Result<()> {
+    // Set the timeout before writing the request. On macOS, this socket
+    // option cannot be set after the daemon closes the connection.
+    stream
+        .set_read_timeout(Some(response_timeout(request)))
+        .context("set daemon response timeout")
+}
+
+#[cfg(unix)]
 fn read_response(stream: &UnixStream, request: &IpcRequest) -> Result<IpcResponse> {
     use std::io::BufRead;
 
     let timeout = response_timeout(request);
-    stream
-        .set_read_timeout(Some(timeout))
-        .context("set daemon response timeout")?;
-
     let mut reader = BufReader::new(stream);
     let mut response_line = String::new();
     match reader.read_line(&mut response_line) {

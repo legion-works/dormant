@@ -8942,4 +8942,33 @@ topic = "shared"
             "an explicit write code alongside its read code must be accepted: {errors:?}"
         );
     }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn screensaver_accepts_url_only_source() {
+        let errors = validate_str(
+            r#"
+config_version = 1
+[sensors.radar]
+type = "usb-ld2410"
+port = "/dev/ttyUSB0"
+[zones.room]
+mode = "any"
+members = ["radar"]
+[displays.panel]
+controllers = ["ddcci"]
+output = "DP-1"
+ladder = [{ kind = "render_screensaver" }]
+[displays.panel.screensaver]
+source = [{ urls = ["https://example.com/image.jpg"] }]
+[rules.blank]
+zone = "room"
+displays = ["panel"]
+"#,
+        );
+        assert!(
+            errors.is_empty(),
+            "screensaver with a URL and no local path must be accepted: {errors:?}"
+        );
+    }
 }

@@ -589,7 +589,7 @@ pub mod mqtt_transport {
 
     use super::PublishRecord;
     use super::TransportLifecycle;
-    use rumqttc::{AsyncClient, Event, EventLoop, MqttOptions, Packet, QoS};
+    use rumqttc::{AsyncClient, ConnectionError, Event, EventLoop, MqttOptions, Packet, QoS};
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 
@@ -783,13 +783,7 @@ pub mod mqtt_transport {
                             let _ = lifecycle_tx.send(TransportLifecycle::Disconnected).await;
                             return Ok(());
                         };
-                        if drained > 0 {
-                            tracing::debug!(
-                                event = "publish_stale_records_dropped",
-                                drained,
-                                "stale records from aborted flush dropped on reconnect"
-                            );
-                        }
+                        report_stale_records(drained);
                         // First connect: emit Connected.
                         if lifecycle_tx
                             .send(TransportLifecycle::Connected)
@@ -821,19 +815,19 @@ pub mod mqtt_transport {
                         // Other early events — keep retrying. We do NOT
                         // attempt to forward records until ConnAck lands.
                         tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(self.backoff_max);
+                        backoff = next_backoff(backoff, self.backoff_max);
                         continue 'connect_loop;
                     }
                     Ok(Err(_)) => {
                         tracing::debug!(event = "publish_connect_error");
                         tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(self.backoff_max);
+                        backoff = next_backoff(backoff, self.backoff_max);
                         continue 'connect_loop;
                     }
                     Err(_) => {
                         tracing::debug!(event = "publish_connect_timeout");
                         tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(self.backoff_max);
+                        backoff = next_backoff(backoff, self.backoff_max);
                         continue 'connect_loop;
                     }
                 }
@@ -975,8 +969,46 @@ pub mod mqtt_transport {
                 }
                 // Dropped — reconnect with backoff.
                 tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(self.backoff_max);
+                backoff = next_backoff(backoff, self.backoff_max);
             }
+        }
+    }
+
+    trait PublishEventSource {
+        fn poll_event(
+            &mut self,
+        ) -> impl std::future::Future<Output = Result<Event, ConnectionError>> + Send;
+    }
+
+    impl PublishEventSource for EventLoop {
+        async fn poll_event(&mut self) -> Result<Event, ConnectionError> {
+            self.poll().await
+        }
+    }
+
+    fn next_backoff(current: Duration, max: Duration) -> Duration {
+        (current * 2).min(max)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn reconnect_backoff_doubles_until_capped() {
+        let max = Duration::from_secs(5);
+        assert_eq!(
+            next_backoff(Duration::from_millis(100), max),
+            Duration::from_millis(200),
+            "a retry must double its delay"
+        );
+        assert_eq!(next_backoff(Duration::from_secs(4), max), max);
+    }
+
+    pub(super) fn report_stale_records(drained: usize) {
+        if drained > 0 {
+            tracing::debug!(
+                event = "publish_stale_records_dropped",
+                drained,
+                "stale records from aborted flush dropped on reconnect"
+            );
         }
     }
 
@@ -997,12 +1029,12 @@ pub mod mqtt_transport {
     /// collapse to one re-flush, which is correct (multiple births in a
     /// single flush is implausible but the dedup costs nothing).
     async fn wait_for_publish_id(
-        eventloop: &mut EventLoop,
+        events: &mut impl PublishEventSource,
         status_topic: &str,
         pending_birth: &mut bool,
     ) -> Result<(), String> {
         loop {
-            match eventloop.poll().await {
+            match events.poll_event().await {
                 Ok(Event::Incoming(packet)) => {
                     let is_ack = matches!(&packet, Packet::PubAck(_));
                     observe_birth_packet(&packet, status_topic, pending_birth);
@@ -1014,6 +1046,35 @@ pub mod mqtt_transport {
                 Err(e) => return Err(e.to_string()),
             }
         }
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn publish_wait_reports_disconnect_before_ack() {
+        struct Disconnected;
+
+        impl PublishEventSource for Disconnected {
+            fn poll_event(
+                &mut self,
+            ) -> impl std::future::Future<Output = Result<Event, ConnectionError>> {
+                std::future::ready(Err(ConnectionError::Io(std::io::Error::other(
+                    "scripted MQTT disconnect",
+                ))))
+            }
+        }
+
+        let mut pending_birth = false;
+        let result = wait_for_publish_id(
+            &mut Disconnected,
+            "homeassistant/status",
+            &mut pending_birth,
+        )
+        .await;
+        assert_eq!(
+            result,
+            Err("I/O: scripted MQTT disconnect".into()),
+            "a disconnect before the ack must not report a successful publish"
+        );
     }
 
     pub(crate) fn observe_birth_packet(
@@ -2005,6 +2066,31 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_reports_stale_record_drops_only_for_nonempty_drains() {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(TraceCapture(buffer.clone()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            mqtt_transport::report_stale_records(0);
+            mqtt_transport::report_stale_records(2);
+        });
+
+        let output = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            output.matches("publish_stale_records_dropped").count(),
+            1,
+            "only a nonempty drain must log a drop: {output}"
+        );
+        assert!(
+            output.contains("drained=2"),
+            "only a nonempty drain must log a drop: {output}"
+        );
+    }
+
+    #[test]
     fn discovery_records_exact_occupancy_json_for_zone_and_sensor() {
         let cfg = enabled_cfg();
         let inv = EntityInventory::from_config(&cfg);
@@ -2387,6 +2473,23 @@ mod tests {
     }
 
     // ── Collision rule: first-wins ─────────────────────────────────────
+
+    #[test]
+    fn snapshot_drops_display_that_loses_to_a_zone() {
+        let mut cfg = enabled_cfg();
+        let display = cfg.displays.shift_remove("main").unwrap();
+        cfg.displays.insert("Office".into(), display);
+        let mut snapshot = snapshot_one_of_each();
+        snapshot.displays[0].0 = "Office".into();
+
+        let records = snapshot_records(&cfg, &snapshot, "office-pc");
+        assert!(
+            !records
+                .iter()
+                .any(|record| record.topic == "dormant/office-pc/display/office/phase"),
+            "display that loses a slug collision must not publish a retained phase"
+        );
+    }
 
     #[test]
     #[allow(clippy::too_many_lines)]
@@ -3420,6 +3523,47 @@ mod async_tests {
     }
 
     #[tokio::test]
+    async fn enabled_publisher_requests_event_subscription() {
+        let (ctl_tx, mut ctl_rx) = mpsc::channel(1);
+        let handle = spawn(StatePublisherDeps {
+            config: Arc::new(enabled_publish_config()),
+            credentials: publish_creds_for("tcp://h:1883"),
+            ctl_tx,
+            cancel: tokio_util::sync::CancellationToken::new(),
+        })
+        .expect("enabled publisher must spawn");
+
+        let subscription = tokio::time::timeout(Duration::from_secs(2), ctl_rx.recv())
+            .await
+            .unwrap();
+        assert!(matches!(subscription, Some(ControlMsg::SubscribeEvents(_))));
+        drop(subscription);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mqtt_transport_rejects_invalid_broker_url() {
+        let mut cfg = enabled_publish_config();
+        cfg.publish.broker_url = Some("tcp://".into());
+        let transport =
+            mqtt_transport::MqttTransport::for_config(&cfg, &Credentials::default(), "office-pc");
+        let (_record_tx, record_rx) = mpsc::channel(1);
+        let (lifecycle_tx, _lifecycle_rx) = mpsc::channel(1);
+
+        let result = transport
+            .run(
+                record_rx,
+                lifecycle_tx,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            result.is_err_and(|error| error.starts_with("invalid broker_url")),
+            "transport must report a malformed broker URL before connecting"
+        );
+    }
+
+    #[tokio::test]
     async fn disabled_publisher_spawn_with_transport_also_short_circuits() {
         let cfg = Arc::new(disabled_publish_config());
         let deps = deps_for(cfg, publish_creds_for("tcp://h:1883"));
@@ -3554,6 +3698,24 @@ mod async_tests {
     }
 
     #[test]
+    fn birth_requires_the_status_topic_and_online_payload() {
+        let status_topic = "homeassistant/status";
+        for (topic, payload) in [("other/status", "online"), (status_topic, "offline")] {
+            let packet = rumqttc::Packet::Publish(rumqttc::Publish::new(
+                topic,
+                rumqttc::QoS::AtLeastOnce,
+                payload.as_bytes(),
+            ));
+            let mut pending = false;
+            super::mqtt_transport::observe_birth_packet(&packet, status_topic, &mut pending);
+            assert!(
+                !pending,
+                "{topic} with payload {payload} is not an HA birth"
+            );
+        }
+    }
+
+    #[test]
     fn reconnect_drain_discards_stale_records_and_preserves_fresh_record() {
         let (tx, mut rx) = mpsc::channel(4);
         tx.blocking_send(PublishRecord {
@@ -3580,6 +3742,26 @@ mod async_tests {
 
         assert!(super::mqtt_transport::drain_stale_records(&mut rx).is_none());
         assert_eq!(rx.try_recv().unwrap().topic, "fresh");
+    }
+
+    #[test]
+    fn reconnect_drain_counts_records_even_with_empty_payload() {
+        let (tx, mut rx) = mpsc::channel(2);
+        for payload in ["old", ""] {
+            tx.blocking_send(PublishRecord {
+                topic: "stale".into(),
+                payload: payload.into(),
+                qos: 1,
+                retain: true,
+            })
+            .unwrap();
+        }
+
+        assert_eq!(
+            super::mqtt_transport::drain_stale_records(&mut rx),
+            Some(2),
+            "reconnect must count both records and stop at the empty queue"
+        );
     }
 
     // ── RED: reconnect republishes discovery + snapshot ──────────
@@ -4114,6 +4296,27 @@ mod async_tests {
         responder.abort();
     }
 
+    #[tokio::test]
+    async fn snapshot_request_reports_cancellation_with_reply_pending() {
+        let (ctl_tx, mut ctl_rx) = mpsc::channel(1);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let request_cancel = cancel.clone();
+        let request = tokio::spawn(async move { request_snapshot(&ctl_tx, &request_cancel).await });
+        let Some(ControlMsg::Snapshot(_reply)) = ctl_rx.recv().await else {
+            panic!("publisher must request a snapshot before cancellation");
+        };
+        cancel.cancel();
+
+        let result = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .expect("cancellation must end a pending snapshot request")
+            .unwrap();
+        assert!(
+            matches!(result, SnapshotResult::Cancelled),
+            "cancellation must not be reported as snapshot unavailability"
+        );
+    }
+
     // ── RED: broadcast lag requests a fresh snapshot ───────────
 
     #[tokio::test]
@@ -4577,6 +4780,25 @@ mod async_tests {
         let _ = cancel; // explicitly DO NOT call cancel()
         drop(handle);
         drop(ctrl_tx);
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_transport_and_waits_for_its_offline_work() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let transport_cancel = cancel.clone();
+        let (offline_tx, mut offline_rx) = tokio::sync::oneshot::channel();
+        let transport = tokio::spawn(async move {
+            transport_cancel.cancelled().await;
+            tokio::task::yield_now().await;
+            offline_tx.send(()).unwrap();
+        });
+
+        finalize_shutdown(cancel, transport).await;
+
+        assert!(
+            offline_rx.try_recv().is_ok(),
+            "publisher shutdown must cancel and join the transport before returning"
+        );
     }
 
     // ── RED: cancellation publishes a retained `offline` ───────────

@@ -532,4 +532,26 @@ mod tests {
         );
         assert!(!policy.breaker_is_open());
     }
+
+    #[test]
+    fn repeated_reap_cap_extends_the_cooldown_without_reopening_the_breaker() {
+        let base = Instant::now();
+        let mut policy = AudioPolicy::new(MIN_ACTIVE, BREAKER_COOLDOWN);
+        let _ = policy.step(base, ProbeOutcome::ReapCapReached);
+
+        let still_full = base + BREAKER_COOLDOWN / 2;
+        assert_eq!(
+            policy.step(still_full, ProbeOutcome::ReapCapReached),
+            [
+                AudioTransition::Deassert(InhibitorKind::AudioPlayback),
+                AudioTransition::Deassert(InhibitorKind::Call),
+            ],
+            "a full reap list must keep the breaker open without a second open edge"
+        );
+        assert!(policy.breaker_is_open());
+        assert_eq!(
+            policy.cooldown_remaining(still_full),
+            Some(BREAKER_COOLDOWN)
+        );
+    }
 }

@@ -100,3 +100,57 @@ pub fn spawn(
     )?;
     Some(tokio::spawn(async move { source.run(ctl, cancel).await }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dormant_core::config::{IdleSource, InputFilterConfig};
+
+    #[tokio::test]
+    async fn activity_inhibitor_with_no_rules_does_not_spawn_even_with_filter() {
+        let (ctl, _messages) = mpsc::channel(1);
+        let (filtered_tx, _filtered_rx) = crate::filtered_activity::filtered_activity_channel();
+        let task = spawn(
+            Vec::new(),
+            Duration::from_millis(100),
+            IdleSource::Dbus,
+            IdleTimeUnit::Ms,
+            crate::macos_idle::MacosIdleGuardConfig::default(),
+            None,
+            &InputFilterConfig {
+                ignore_devices: vec!["jiggler".into()],
+            },
+            filtered_tx,
+            ctl,
+            CancellationToken::new(),
+        );
+        assert!(
+            task.is_none(),
+            "input filtering alone must not spawn the activity inhibitor"
+        );
+    }
+
+    #[tokio::test]
+    async fn activity_inhibitor_spawns_a_task_for_a_declared_rule() {
+        let (ctl, _messages) = mpsc::channel(1);
+        let (filtered_tx, _filtered_rx) = crate::filtered_activity::filtered_activity_channel();
+        let task = spawn(
+            vec![ActivityRule {
+                rule: dormant_core::types::RuleId("panel".into()),
+                idle_threshold: Duration::from_secs(1),
+            }],
+            Duration::from_millis(100),
+            IdleSource::Dbus,
+            IdleTimeUnit::Ms,
+            crate::macos_idle::MacosIdleGuardConfig::default(),
+            None,
+            &InputFilterConfig::default(),
+            filtered_tx,
+            ctl,
+            CancellationToken::new(),
+        )
+        .expect("an activity rule must spawn its idle source");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+}

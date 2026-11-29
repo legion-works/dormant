@@ -1939,6 +1939,16 @@ mod tests {
         assert_eq!(calls, 1);
     }
 
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn real_display_awake_probe_reports_unsupported_platform() {
+        let result = RealDisplayAwakeProbe.online_sleep_states().await;
+        assert!(
+            result.is_err(),
+            "an unsupported display probe must not report a sleep state: {result:?}"
+        );
+    }
+
     struct StartCheckingRunner(Arc<Mutex<Vec<String>>>);
 
     #[async_trait]

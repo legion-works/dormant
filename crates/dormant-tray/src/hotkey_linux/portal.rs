@@ -531,6 +531,38 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn portal_requests_reject_a_peer_without_a_session_bus_identity() {
+        use tokio::net::UnixStream;
+        use zbus::connection::Builder;
+
+        let (server, client) = UnixStream::pair().unwrap();
+        let server = Builder::unix_stream(server)
+            .server(zbus::Guid::generate())
+            .unwrap()
+            .p2p();
+        let client = Builder::unix_stream(client).p2p();
+        let (_server, client) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::try_join!(server.build(), client.build())
+        })
+        .await
+        .expect("start an isolated peer with no session bus identity")
+        .unwrap();
+
+        let is_missing_name = |err: &HotkeyError| matches!(err, HotkeyError::DbusError(detail) if detail == "session bus has no unique name");
+        assert!(
+            matches!(create_session(&client).await, Err(err) if is_missing_name(&err)),
+            "CreateSession must not report success without a session bus identity"
+        );
+        let session =
+            ObjectPath::try_from("/org/freedesktop/portal/desktop/session/test/claim").unwrap();
+        let accelerator = Accelerator::parse("Meta+F12").unwrap();
+        assert!(
+            matches!(bind_shortcut(&client, &session, &accelerator).await, Err(err) if is_missing_name(&err)),
+            "BindShortcuts must not report success without a session bus identity"
+        );
+    }
+
     #[test]
     fn drop_without_registration_does_not_panic() {
         drop(PortalHotkeyRegistrar::new());

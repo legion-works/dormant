@@ -3301,6 +3301,23 @@ mod tests {
         assert!(err.to_string().starts_with(E_HOOK_TIMEOUT));
     }
 
+    #[tokio::test]
+    async fn hook_mqtt_reports_transport_failure_reason() {
+        let transport = Arc::new(ScriptedMqttTransport::new(vec![Err(MqttPublishError::Io(
+            "broker down".into(),
+        ))]));
+        let publisher = MqttPublisher::with_transport("mqtt://broker:1883".into(), None, transport);
+        let runner = RealHookRunner::new(Arc::new(publisher));
+        let error = runner
+            .publish_mqtt("test/topic", "payload", Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error, "io: broker down",
+            "MQTT hook failures must keep the transport reason"
+        );
+    }
+
     // ── fixed PATH not inherited from daemon ─────────
 
     #[cfg(not(windows))]

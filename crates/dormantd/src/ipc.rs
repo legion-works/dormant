@@ -1953,6 +1953,39 @@ mod tests {
         handler.await.expect("handler task completes on disconnect");
     }
 
+    #[tokio::test]
+    async fn bounded_read_counts_content_bytes_with_or_without_newline() {
+        const CAP: usize = 1_048_576;
+        for terminated in [false, true] {
+            for length in [CAP, CAP + 1] {
+                let mut input = vec![b'x'; length];
+                if terminated {
+                    input.push(b'\n');
+                }
+                let mut reader = tokio::io::BufReader::new(input.as_slice());
+                let result = super::read_line_bounded(&mut reader).await;
+                if length == CAP {
+                    assert!(
+                        result
+                            .expect("accept content at the byte cap")
+                            .as_deref()
+                            .map(str::as_bytes)
+                            == Some(&input[..length]),
+                        "return the full request without the terminator (terminated={terminated})"
+                    );
+                } else {
+                    assert!(
+                        result
+                            .expect_err("reject content one byte above the cap")
+                            .to_string()
+                            .contains("line exceeds maximum length"),
+                        "report the byte cap (terminated={terminated})"
+                    );
+                }
+            }
+        }
+    }
+
     // ── Fix C (#138): exit code stability ─────────────────────────────────
 
     /// `SwitchOutcome::WriteFailed` → `IpcResponse::error(...)` — the error

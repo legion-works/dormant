@@ -141,7 +141,7 @@ pub(crate) async fn security_guard(
             }
         } else {
             // Origin / Sec-Fetch-Site check: reject unless same-origin.
-            let origin_ok = is_same_origin(&headers);
+            let origin_ok = is_same_origin(&headers, state.inner.web_bind.port());
             if !origin_ok {
                 tracing::warn!(event = "web_reject_origin", reason = "cross_site");
                 let body = serde_json::json!({ "error": "web_reject_origin" });
@@ -152,7 +152,7 @@ pub(crate) async fn security_guard(
 
     // ── WebSocket upgrade security: Origin check (CSWSH) ──────────────────
     if is_websocket_upgrade(&headers) {
-        let origin_ok = is_same_origin(&headers);
+        let origin_ok = is_same_origin(&headers, state.inner.web_bind.port());
         if !origin_ok {
             tracing::warn!(event = "web_reject_origin", reason = "cswsh_ws_upgrade");
             let body = serde_json::json!({ "error": "web_reject_origin" });
@@ -187,7 +187,7 @@ fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
 
 /// Returns `true` when the request's Origin / `Sec-Fetch-Site` headers
 /// indicate same-origin or "none" (browser-initiated navigation).
-fn is_same_origin(headers: &HeaderMap) -> bool {
+fn is_same_origin(headers: &HeaderMap, bound_port: u16) -> bool {
     // Sec-Fetch-Site: "same-origin" or "none" → OK.
     if let Some(fetch_site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
         let lower = fetch_site.to_lowercase();
@@ -203,9 +203,7 @@ fn is_same_origin(headers: &HeaderMap) -> bool {
         .get(axum::http::header::ORIGIN)
         .and_then(|v| v.to_str().ok())
     {
-        // If an Origin is present, it must be loopback.
-        let origin_lower = origin.to_lowercase();
-        return is_loopback_origin(&origin_lower);
+        return is_bound_loopback_origin(origin, bound_port);
     }
 
     // No Origin and no Sec-Fetch-Site → allow (non-browser client, or same-origin
@@ -247,10 +245,11 @@ fn check_apply_origin(headers: &HeaderMap, web_bind: std::net::SocketAddr) -> bo
     else {
         return false; // absent Origin → reject
     };
+    is_bound_loopback_origin(origin, web_bind.port())
+}
 
+fn is_bound_loopback_origin(origin: &str, bound_port: u16) -> bool {
     let origin_lower = origin.to_lowercase();
-
-    // Must be http:// scheme.
     let Some(after_scheme) = origin_lower
         .strip_prefix("http://")
         .or_else(|| origin_lower.strip_prefix("https://"))
@@ -258,14 +257,7 @@ fn check_apply_origin(headers: &HeaderMap, web_bind: std::net::SocketAddr) -> bo
         return false;
     };
 
-    // Check the host is loopback.
-    if !is_loopback_origin(&origin_lower) {
-        return false;
-    }
-
-    // Extract the port from the origin and require it matches the bound port.
-    let origin_port = extract_port(after_scheme);
-    origin_port == web_bind.port()
+    is_loopback_origin(&origin_lower) && extract_port(after_scheme) == bound_port
 }
 
 /// Extract the port from a `host[:port]` string (scheme already stripped).
@@ -632,6 +624,7 @@ mod tests {
             (Some("same-origin"), loopback, StatusCode::OK),
             (Some("none"), loopback, StatusCode::OK),
             (None, loopback, StatusCode::OK),
+            (None, Some("http://localhost:8081"), StatusCode::FORBIDDEN),
             (None, Some("https://example.test"), StatusCode::FORBIDDEN),
             (None, None, StatusCode::OK),
         ];

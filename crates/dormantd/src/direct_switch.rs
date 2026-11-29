@@ -300,9 +300,7 @@ impl DirectSwitchHandle {
                 "pull suppressed: panel already on local input"
             );
             if reason != SwitchReason::Activity {
-                let _ = self
-                    .front_ctl_tx
-                    .try_send(dormant_core::rules::ControlMsg::InputWake(display.clone()));
+                self.send_input_wake(&display, reason).await;
             }
             return SwitchOutcome::AlreadyLocal;
         }
@@ -416,9 +414,7 @@ impl DirectSwitchHandle {
                     }),
                 );
                 if reason != SwitchReason::Activity {
-                    let _ = self
-                        .front_ctl_tx
-                        .try_send(dormant_core::rules::ControlMsg::InputWake(display.clone()));
+                    self.send_input_wake(&display, reason).await;
                 }
                 SwitchOutcome::Switched
             }
@@ -570,9 +566,7 @@ impl DirectSwitchHandle {
                     }),
                 );
                 if reason != SwitchReason::Activity {
-                    let _ = self
-                        .front_ctl_tx
-                        .try_send(dormant_core::rules::ControlMsg::InputWake(display.clone()));
+                    self.send_input_wake(&display, reason).await;
                 }
                 SwitchOutcome::Switched
             }
@@ -597,6 +591,26 @@ impl DirectSwitchHandle {
     }
 
     // ── Private helpers ────────────────────────────────────────────────────
+
+    async fn send_input_wake(&self, display: &DisplayId, reason: SwitchReason) {
+        // The hook deadline can expire before the input write ends.
+        if let Err(error) = self
+            .front_ctl_tx
+            .send_timeout(
+                dormant_core::rules::ControlMsg::InputWake(display.clone()),
+                Duration::from_millis(250),
+            )
+            .await
+        {
+            let display_name = &display.0;
+            warn!(
+                event = "switch_input_wake_send_failed",
+                display_name = %display_name,
+                cause = reason.as_str(),
+                %error,
+            );
+        }
+    }
 
     /// Resolve the display config and build the local [`InputSourceTarget`].
     fn resolve_local_target(
@@ -1454,6 +1468,44 @@ mod tests {
             SwitchOutcome::Switched
         );
         assert_eq!(input_wake_count(&mut rx), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pull_sends_input_wake_after_full_control_queue_drains() {
+        use dormant_core::rules::ControlMsg;
+
+        let (tx, mut rx) = mpsc::channel(1);
+        let display = display_id();
+        tx.try_send(ControlMsg::OwnershipPoll {
+            display: display.clone(),
+        })
+        .unwrap();
+        let sink = Arc::new(FakeSink::new("ddcci"));
+        let handle = build_handle(display_config(), sink.clone(), noop_hook_engine(), tx);
+        let pull = handle.pull(display.clone(), SwitchReason::Cli, false);
+        tokio::pin!(pull);
+        let outcome = tokio::select! {
+            biased;
+            outcome = &mut pull => Some(outcome),
+            () = std::future::ready(()) => None,
+        };
+        assert_eq!(sink.write_calls(), 1);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ControlMsg::OwnershipPoll { .. })
+        ));
+
+        let outcome = match outcome {
+            Some(outcome) => outcome,
+            None => tokio::time::timeout(Duration::from_secs(1), pull)
+                .await
+                .expect("pull did not complete after the control queue drained"),
+        };
+        assert_eq!(outcome, SwitchOutcome::Switched);
+        assert!(
+            matches!(rx.try_recv(), Ok(ControlMsg::InputWake(id)) if id == display),
+            "operator pull lost InputWake while the control queue was full"
+        );
     }
 
     #[tokio::test]

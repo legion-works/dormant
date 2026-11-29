@@ -263,6 +263,24 @@ mod tests {
     use proptest::prelude::*;
 
     #[test]
+    fn srgb_transfer_matches_endpoints_and_knee() {
+        for (encoded, expected, tolerance) in [
+            (0.0, 0.0, f32::EPSILON),
+            (0.04044, 0.003_130_031, 1e-9),
+            (0.04045, 0.003_130_805, 1e-9),
+            (0.04046, 0.003_131_595, 3e-9),
+            (0.5, 0.214_041_14, f32::EPSILON),
+            (1.0, 1.0, f32::EPSILON),
+        ] {
+            let linear = srgb_to_linear(encoded);
+            assert!(
+                (linear - expected).abs() < tolerance,
+                "sRGB {encoded}: expected linear {expected}, got {linear}"
+            );
+        }
+    }
+
+    #[test]
     fn resample_area_identity_is_exact() {
         let values: Vec<f32> = (0_u16..144).map(|value| f32::from(value) / 10.0).collect();
         assert_eq!(resample_area(&values, 9, 16, 9, 16), Some(values));
@@ -275,24 +293,6 @@ mod tests {
             let result = resample_area(&values, rows, cols, 9, 16).unwrap();
             assert!(result.iter().all(|value| (*value - 0.375).abs() < 1e-6));
         }
-    }
-
-    #[test]
-    fn luma_grid_rejects_non_finite_and_out_of_range_values() {
-        let valid = vec![0.5; usize::from(LUMA_GRID_ROWS) * usize::from(LUMA_GRID_COLS)];
-        assert!(LumaGrid::new(valid.clone()).is_some());
-
-        let mut too_high = valid.clone();
-        too_high[0] = 1.1;
-        assert!(LumaGrid::new(too_high).is_none());
-
-        let mut negative = valid.clone();
-        negative[0] = -0.1;
-        assert!(LumaGrid::new(negative).is_none());
-
-        let mut nan = valid;
-        nan[0] = f32::NAN;
-        assert!(LumaGrid::new(nan).is_none());
     }
 
     #[test]
@@ -338,6 +338,24 @@ mod tests {
     }
 
     #[test]
+    fn luma_grid_rejects_non_finite_and_out_of_range_values() {
+        let valid = vec![0.5; usize::from(LUMA_GRID_ROWS) * usize::from(LUMA_GRID_COLS)];
+        assert!(LumaGrid::new(valid.clone()).is_some());
+
+        let mut too_high = valid.clone();
+        too_high[0] = 1.1;
+        assert!(LumaGrid::new(too_high).is_none());
+
+        let mut negative = valid.clone();
+        negative[0] = -0.1;
+        assert!(LumaGrid::new(negative).is_none());
+
+        let mut nan = valid;
+        nan[0] = f32::NAN;
+        assert!(LumaGrid::new(nan).is_none());
+    }
+
+    #[test]
     fn reduce_rgba8_maps_black_white_and_primary_colors() {
         let cases = [
             ([0, 0, 0, 255], 0.0),
@@ -359,18 +377,18 @@ mod tests {
 
     #[test]
     fn reduce_rgba8_matches_srgb_branch_boundary() {
-        let low = [10_u8, 10, 10, 255];
-        let high = [11_u8, 11, 11, 255];
-        for pixel in [low, high] {
+        for (pixel, expected) in [
+            ([10_u8, 10, 10, 255], 0.003_035_27),
+            ([11_u8, 11, 11, 255], 0.003_346_536),
+        ] {
             let rgba = pixel.repeat(16 * 9);
             let grid = reduce_rgba8_to_luma_grid(&rgba, 16, 9, 64, 9, 16).unwrap();
-            let channel = f32::from(rgba[0]) / 255.0;
-            let expected = if channel <= 0.04045 {
-                channel / 12.92
-            } else {
-                ((channel + 0.055) / 1.055).powf(2.4)
-            };
-            assert!((grid.cells[0] - expected).abs() < 1e-6);
+            assert!(
+                (grid.cells[0] - expected).abs() < 1e-8,
+                "RGBA8 gray {} must have linear luma {expected}, got {}",
+                pixel[0],
+                grid.cells[0]
+            );
         }
     }
 
@@ -390,15 +408,31 @@ mod tests {
 
     #[test]
     fn reduce_rgba8_covers_non_divisible_source_dimensions() {
-        let mut rgba = vec![0_u8; 17 * 10 * 4];
-        for row in 0..10 {
-            for col in 0..17 {
-                let offset = (row * 17 + col) * 4;
-                rgba[offset..offset + 4].copy_from_slice(&[255, 255, 255, 255]);
-            }
+        let mut rgba = [0, 0, 0, 255].repeat(35 * 20);
+        for (x, y, pixel) in [
+            (2, 2, [255, 255, 255, 255]),
+            (3, 2, [255, 0, 0, 255]),
+            (2, 3, [0, 255, 0, 255]),
+            (3, 3, [0, 0, 255, 255]),
+            (34, 19, [255, 255, 255, 255]),
+        ] {
+            let offset = (y * 35 + x) * 4;
+            rgba[offset..offset + 4].copy_from_slice(&pixel);
         }
-        let grid = reduce_rgba8_to_luma_grid(&rgba, 17, 10, 17 * 4, 9, 16).unwrap();
-        assert!(grid.cells.iter().all(|value| (*value - 1.0).abs() < 1e-6));
+        let grid = reduce_rgba8_to_luma_grid(&rgba, 35, 20, 140, 9, 16).unwrap();
+        let mut expected = [0.0; 144];
+        expected[0] = 1.0 / 9.0;
+        expected[1] = 0.2126 / 6.0;
+        expected[16] = 0.7152 / 6.0;
+        expected[17] = 0.0722 / 4.0;
+        expected[143] = 0.25;
+        assert_eq!(grid.cells.len(), expected.len());
+        for (cell, (actual, expected)) in grid.cells.iter().zip(expected).enumerate() {
+            assert!(
+                (actual - expected).abs() < 1e-7,
+                "35x20 pixel placement: cell {cell} expected {expected}, got {actual}"
+            );
+        }
     }
 
     #[test]
@@ -429,6 +463,26 @@ mod tests {
         assert!(reduce_rgba8_to_luma_grid(&rgba[..rgba.len() - 1], 16, 9, 64, 9, 16).is_err());
         assert!(reduce_rgba8_to_luma_grid(&rgba, 16, 9, 63, 9, 16).is_err());
         assert!(reduce_rgba8_to_luma_grid(&rgba, 16, 9, 64, 0, 16).is_err());
+    }
+
+    #[test]
+    fn reduce_rgba8_reports_which_dimension_is_invalid() {
+        for (width, height, rows, cols) in
+            [(0, 9, 9, 16), (16, 0, 9, 16), (16, 9, 0, 16), (16, 9, 9, 0)]
+        {
+            assert_eq!(
+                reduce_rgba8_to_luma_grid(&[], width, height, 64, rows, cols),
+                Err(GridError::InvalidDimensions),
+                "zero dimension in {width}x{height} input, {rows}x{cols} grid"
+            );
+        }
+        for (rows, cols) in [(8, 16), (9, 15)] {
+            assert_eq!(
+                reduce_rgba8_to_luma_grid(&[], 16, 9, 64, rows, cols),
+                Err(GridError::InvalidOutputDimensions { rows, cols }),
+                "unsupported output dimensions {rows}x{cols}"
+            );
+        }
     }
 
     #[test]

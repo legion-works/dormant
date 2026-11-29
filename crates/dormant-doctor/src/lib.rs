@@ -158,10 +158,7 @@ pub async fn probe_all_offline(cfg: &Config, creds: &Credentials) -> Vec<ProbeRe
 
     // DDC/CI probe if any display uses ddcci (serial after sensors).
     if config_ok {
-        let has_ddcci = cfg
-            .displays
-            .values()
-            .any(|d| d.controllers.iter().any(|c| c == "ddcci"));
+        let has_ddcci = has_ddcci_display(cfg);
         if has_ddcci {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             {
@@ -231,11 +228,32 @@ pub async fn probe_all_offline(cfg: &Config, creds: &Credentials) -> Vec<ProbeRe
     results
 }
 
+fn has_ddcci_display(cfg: &Config) -> bool {
+    cfg.displays
+        .values()
+        .any(|d| d.controllers.iter().any(|c| c == "ddcci"))
+}
+
 // ── Tests ───────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_ddcci_is_selected_by_the_controller_name() {
+        let mut cfg: Config = serde_json::from_value(serde_json::json!({
+            "config_version": 1,
+            "displays": {"desk": {"controllers": ["command"]}},
+        }))
+        .unwrap();
+        assert!(
+            !has_ddcci_display(&cfg),
+            "a non-DDC display must not trigger DDC"
+        );
+        cfg.displays["desk"].controllers.push("ddcci".into());
+        assert!(has_ddcci_display(&cfg), "DDC may be a fallback controller");
+    }
 
     // ── ProbeResult construction ────────────────────────────────────────────
 
@@ -316,6 +334,53 @@ mod tests {
         assert!(
             json.contains("only Linux"),
             "detail should be included: {json}"
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_report_probes_sensors_only_after_config_passes() {
+        let mut cfg: Config = serde_json::from_value(serde_json::json!({
+            "config_version": 1,
+            "sensors": {"motion": {"type": "ha", "url": "ws://127.0.0.1:0", "entity": "binary_sensor.motion"}},
+        }))
+        .unwrap();
+        let creds = Credentials::default();
+        let results = probe_all_offline(&cfg, &creds).await;
+        assert_eq!(
+            results.first().map(|result| result.status),
+            Some(ProbeStatus::Pass),
+            "the first check must report a valid configuration"
+        );
+        assert_eq!(
+            results.get(1),
+            Some(
+                &ProbeResult::fail("ha motion", "no ha_token configured in credentials")
+                    .with_category("sensor")
+                    .with_subject("motion")
+            ),
+            "a valid configuration must report the configured HA probe"
+        );
+
+        let dormant_core::config::schema::SensorConfig::Ha(sensor) = &mut cfg.sensors["motion"]
+        else {
+            unreachable!();
+        };
+        sensor.hold_time = Some(std::time::Duration::from_secs(2));
+        sensor.stale_timeout = Some(std::time::Duration::from_secs(1));
+        let results = probe_all_offline(&cfg, &creds).await;
+        assert_eq!(
+            results[0].status,
+            ProbeStatus::Fail,
+            "invalid timings must fail config"
+        );
+        assert_eq!(
+            results.get(1),
+            Some(
+                &ProbeResult::skip("ha motion", "config invalid — fix config first")
+                    .with_category("sensor")
+                    .with_subject("motion")
+            ),
+            "an invalid configuration must skip the configured sensor"
         );
     }
 }

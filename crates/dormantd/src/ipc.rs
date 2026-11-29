@@ -2486,6 +2486,32 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
+        async fn wake_dispatches_only_the_display_named_in_the_snapshot() {
+            for display in ["main", "missing"] {
+                let (ctl_tx, mut ctl_rx) = mpsc::channel(2);
+                let handler = tokio::spawn(async move { handle_wake(&ctl_tx, display).await });
+                let Some(ControlMsg::Snapshot(reply)) = ctl_rx.recv().await else {
+                    panic!("wake must request a snapshot before dispatch");
+                };
+                reply.send(single_display_snapshot("main")).unwrap();
+
+                let response = handler.await.unwrap();
+                let dispatched = ctl_rx.try_recv().ok();
+                if display == "main" {
+                    assert!(response.ok, "wake for a known display must succeed");
+                    assert!(
+                        matches!(dispatched, Some(ControlMsg::ForceWake(ref id)) if id.0 == display),
+                        "known display must dispatch ForceWake(main), got {dispatched:?}"
+                    );
+                } else {
+                    assert!(!response.ok, "wake for an unknown display must fail");
+                    assert_eq!(response.error.as_deref(), Some("unknown display 'missing'"));
+                    assert!(dispatched.is_none(), "must not dispatch an unknown display");
+                }
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
         async fn exercise_dispatches_and_maps_terminal_engine_replies() {
             let expected = ExerciseReport {
                 display: DisplayId("main".to_owned()),

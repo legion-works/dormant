@@ -225,9 +225,11 @@ mod tests {
     use std::path::Path;
     use std::sync::{Arc, Mutex};
 
-    use super::{DispatchCapabilities, DispatchPlan, execute_plan, plan_action};
+    use super::{
+        DispatchCapabilities, DispatchPlan, SystemCapabilities, execute_plan, plan_action,
+    };
     use crate::menu::Action;
-    use dormant_core::ipc_proto::{BlankRequestMode, IpcRequest};
+    use dormant_core::ipc_proto::{BlankRequestMode, IpcRequest, IpcResponse};
     use dormant_core::rules::{DisplaySnapshot, StateSnapshot};
 
     fn display(id: &str) -> (String, DisplaySnapshot) {
@@ -393,6 +395,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn unreachable_suppresses_mutation_but_not_open_or_quit() {
         assert!(matches!(
             plan_action(&Action::Resume, None, true),
@@ -406,6 +409,21 @@ mod tests {
             plan_action(&Action::Quit, None, true),
             DispatchPlan::Quit
         ));
+    #[test]
+    fn system_ipc_reports_daemon_rejection() {
+        let capabilities = SystemCapabilities {
+            send_request: Arc::new(|_, _| Ok(IpcResponse::error("display disappeared"))),
+            ..SystemCapabilities::new(Arc::new(|| {}))
+        };
+        let error = capabilities
+            .send_ipc(Path::new("unused"), &IpcRequest::Status)
+            .expect_err("daemon rejection must not report success");
+        assert_eq!(
+            error.to_string(),
+            "daemon returned error: display disappeared"
+        );
+    }
+
     }
 
     #[derive(Default)]

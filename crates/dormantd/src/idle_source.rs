@@ -470,8 +470,6 @@ impl WaylandIdleNotifier {
         let timeouts = rules
             .iter()
             .map(|rule| wayland_timeout_ms(rule.idle_threshold))
-            .min()
-            .into_iter()
             .collect();
         Self {
             rules,
@@ -708,6 +706,7 @@ fn publish_wayland_event(
     idle_tx: Option<&IdleObservationTx>,
     ctl: &mpsc::Sender<ControlMsg>,
 ) {
+    // The shortest timeout supplies the activity-claim observation, as before.
     if let Some(timeout_ms) = event.timeout()
         && Some(timeout_ms) == shortest_timeout
         && let Some(tx) = idle_tx
@@ -725,6 +724,12 @@ fn publish_wayland_event(
         });
     }
     for r in rules {
+        if event
+            .timeout()
+            .is_some_and(|timeout_ms| timeout_ms != wayland_timeout_ms(r.idle_threshold))
+        {
+            continue;
+        }
         let _ = ctl.try_send(ControlMsg::SetInhibited {
             rule: Some(r.rule.clone()),
             kind: InhibitorKind::UserActivity,
@@ -736,8 +741,7 @@ fn publish_wayland_event(
 /// Run the Wayland idle notification event loop in a blocking thread.
 ///
 /// Start with the user active before the compositor sends its first event.
-/// On `idled` → publish all rules as inactive (not inhibited).
-/// On `resumed` → publish all rules as active (inhibited).
+/// `idled` and `resumed` change only rules with the notification's timeout.
 /// On error or compositor disconnect → treat as inactive and retry.
 ///
 /// The blocking thread is verified live on hardware (Wayland compositor); the
@@ -791,7 +795,7 @@ async fn wayland_run(
                 .bind(&qh, 1..=2, ())
                 .map_err(|e| format!("bind ext_idle_notifier_v1: {e}"))?;
 
-            // Create the idle notification with our timeout.
+            // Create one idle notification for each timeout.
             //
             // v2 `get_input_idle_notification` reports RAW INPUT idle and is
             // immune to application idle inhibitors. That is the correct

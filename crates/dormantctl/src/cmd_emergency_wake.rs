@@ -1471,19 +1471,24 @@ mod tests {
         let responsive = ProbeRequiringController::new();
         responsive.push_wake_result(Ok(()));
 
-        let run = tokio::spawn(probe_and_wake_all(
+        let start = tokio::time::Instant::now();
+        let mut run = tokio::spawn(probe_and_wake_all(
             vec![
                 executor_with_controller(wedged_display.clone(), wedged),
                 executor_with_controller(responsive_display.clone(), responsive),
             ],
             HashMap::new(),
         ));
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(6)).await;
+        assert!(
+            tokio::time::timeout_at(start + Duration::from_millis(4_900), &mut run)
+                .await
+                .is_err(),
+            "a display must get five seconds to wake"
+        );
 
-        let report = tokio::time::timeout(Duration::from_millis(1), run)
+        let report = tokio::time::timeout_at(start + Duration::from_millis(5_100), run)
             .await
-            .expect("a wedged display must not prevent the fallback report")
+            .expect("a wedged display must not delay the fallback report past five seconds")
             .expect("wake aggregation task must not panic");
 
         let wedged_row = report
@@ -1492,12 +1497,10 @@ mod tests {
             .find(|row| row.display == wedged_display)
             .expect("wedged display must be reported");
         assert!(!wedged_row.ok);
-        assert!(
-            wedged_row
-                .error
-                .as_deref()
-                .is_some_and(|detail| detail.contains("timed out")),
-            "wedged display must name the timeout: {wedged_row:?}"
+        assert_eq!(
+            wedged_row.error.as_deref(),
+            Some("direct-hardware wake timed out after 5 seconds"),
+            "wedged display must name the timeout"
         );
         let responsive_row = report
             .displays

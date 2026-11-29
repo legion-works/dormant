@@ -3707,6 +3707,35 @@ mod tests {
     }
 
     #[test]
+    fn adoption_warns_for_unreadable_sources_but_not_missing_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = ledger_identity_key("panel");
+        let mut result = LoadResult {
+            ledger: adoption_fixture(&key, 4.0, 1),
+            needs_seed: false,
+            persist_readonly: false,
+        };
+        let sources = ["mon".into()];
+        let missing =
+            capture_tracing(|| adopt_panel_ledgers(dir.path(), &key, &sources, &mut result));
+        assert!(
+            !missing.contains("wear_ledger_adoption_failed"),
+            "a missing source is not an adoption failure"
+        );
+
+        let source = dir
+            .path()
+            .join(format!("wear-{}.json", ledger_identity_key("mon")));
+        std::fs::create_dir(source).unwrap();
+        let unreadable =
+            capture_tracing(|| adopt_panel_ledgers(dir.path(), &key, &sources, &mut result));
+        assert!(
+            unreadable.contains("wear_ledger_adoption_failed"),
+            "an unreadable source must report an adoption failure"
+        );
+    }
+
+    #[test]
     fn adoption_accepts_new_config_history_after_a_later_unresolved_start() {
         let dir = tempfile::tempdir().unwrap();
         let key = ledger_identity_key("AOC:AG326UZD:serial");
@@ -4851,6 +4880,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn canonical_ledger_warns_only_if_a_distinct_legacy_file_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = ledger_identity_key("mon");
+        let canonical = dir.path().join(format!("wear-{key}.json"));
+        let legacy = dir.path().join("wear-mon.json");
+        std::fs::write(canonical, "canonical").unwrap();
+
+        for (legacy_key, warns) in [("mon", false), ("mon", true), (key.as_str(), false)] {
+            let log = capture_tracing(|| {
+                let result = read_ledger_contents(dir.path(), &key, legacy_key, "mon");
+                assert!(matches!(result, Ok(ledger) if ledger.contents == "canonical"));
+            });
+            assert_eq!(
+                log.contains("wear_ledger_legacy_ignored"),
+                warns,
+                "warn only when a distinct legacy file is ignored"
+            );
+            std::fs::write(&legacy, "legacy").unwrap();
+        }
+    }
+
+    #[test]
+    fn loading_a_ledger_reports_when_its_runtime_identity_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = adoption_fixture("panel", 4.0, 1);
+        let key = ledger_identity_key("panel");
+        persist_ledger(dir.path(), &key, &ledger).unwrap();
+        let mut identity = ledger.identity;
+        identity.config_display_id = Some("renamed-display".into());
+
+        let log = capture_tracing(|| {
+            let result = load_or_create_ledger(
+                dir.path(),
+                &key,
+                "panel",
+                identity.clone(),
+                ledger.panel_type,
+                ledger.grid_rows,
+                ledger.grid_cols,
+                100,
+                &ObservationHub::new(1),
+            );
+            assert_eq!(result.ledger.identity, identity);
+        });
+        assert!(
+            log.contains("wear_identity_refreshed"),
+            "report a runtime identity change without losing its ledger"
+        );
+    }
+
     /// Issue #94: two `persist_ledger` calls for the SAME key must never
     /// derive the same tmp filename — the old fixed `wear-<key>.json.tmp`
     /// let a shutdown persist race a periodic Persist for the same display
@@ -5234,6 +5314,29 @@ mod tests {
             &ObservationHub::new(1),
         );
         assert!(!again.needs_seed);
+    }
+
+    #[test]
+    fn legacy_ledger_read_distinguishes_missing_from_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = ledger_identity_key("mon");
+        assert!(
+            matches!(
+                read_ledger_contents(dir.path(), &key, "mon", "mon"),
+                Err(LedgerReadError::Absent)
+            ),
+            "an absent legacy ledger must allow seeding"
+        );
+
+        let legacy = dir.path().join("wear-mon.json");
+        std::fs::write(&legacy, [0xff]).unwrap();
+        assert!(
+            matches!(
+                read_ledger_contents(dir.path(), &key, "mon", "mon"),
+                Err(LedgerReadError::Unreadable { path, .. }) if path == legacy
+            ),
+            "an unreadable legacy ledger must not be treated as absent"
+        );
     }
 
     #[tokio::test]

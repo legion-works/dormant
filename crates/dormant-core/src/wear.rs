@@ -823,6 +823,48 @@ mod tests {
     }
 
     #[test]
+    fn merge_rejects_empty_grids_and_each_shape_mismatch() {
+        let valid = WearLedger::new(ident(), PanelType::Unknown, 1, 1, 0);
+        let empty = WearLedger::new(ident(), PanelType::Unknown, 1, 0, 0);
+        let mut wrong_cell_count = valid.clone();
+        wrong_cell_count.cells.clear();
+        let mut wrong_columns = valid.clone();
+        wrong_columns.grid_cols = 2;
+        let mut wrong_rows = valid.clone();
+        wrong_rows.grid_rows = 2;
+        for (dest, source, case) in [
+            (&empty, &empty, "empty grids"),
+            (&wrong_cell_count, &valid, "wrong destination cell count"),
+            (&valid, &wrong_cell_count, "wrong source cell count"),
+            (&valid, &wrong_columns, "different column counts"),
+            (&valid, &wrong_rows, "different row counts"),
+        ] {
+            let mut merged = dest.clone();
+            assert!(
+                matches!(merged.merge(source), Err(WearMergeError::GridMismatch)),
+                "merge must reject {case}"
+            );
+            assert_eq!(&merged, dest);
+        }
+    }
+
+    #[test]
+    fn merge_preserves_each_adoption_marker_once() {
+        let mut dest = WearLedger::new(ident(), PanelType::Unknown, 1, 1, 100);
+        let mut source = dest.clone();
+        dest.adopted_sources = vec!["config:100:old".into()];
+        source.adopted_sources = vec!["config:100:old".into(), "bus:100:new".into()];
+
+        dest.merge(&source).unwrap();
+
+        assert_eq!(
+            dest.adopted_sources,
+            ["config:100:old", "bus:100:new"],
+            "merge must carry forward source history markers without duplicating them"
+        );
+    }
+
+    #[test]
     fn attribute_uniform_advances_all_cells_and_total() {
         let mut l = WearLedger::new(ident(), PanelType::Unknown, 2, 2, 0);
         l.attribute_uniform(Duration::from_secs(3600), 0.5);
@@ -1097,6 +1139,15 @@ mod tests {
     }
 
     #[test]
+    fn adoption_marker_keeps_generation_and_sha256_of_exact_source_bytes() {
+        assert_eq!(
+            ledger_adoption_key("id-6d6f6e:42", b"abc"),
+            "id-6d6f6e:42:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "adoption markers must keep the source key, baseline, and snapshot digest"
+        );
+    }
+
+    #[test]
     fn future_schema_version_is_detectable() {
         let mut l = WearLedger::new(ident(), PanelType::Unknown, 1, 1, 0);
         l.schema_version = 99;
@@ -1134,6 +1185,17 @@ mod tests {
             Duration::from_secs(3600),
             now
         ));
+    }
+
+    #[test]
+    fn advisory_starts_only_after_the_threshold() {
+        let baseline = 1_000;
+        let threshold = Duration::from_secs(3_600);
+        assert!(
+            !advisory_active(None, baseline, threshold, baseline + 3_600),
+            "advisory must not start at the exact threshold"
+        );
+        assert!(advisory_active(None, baseline, threshold, baseline + 3_601));
     }
 
     #[test]

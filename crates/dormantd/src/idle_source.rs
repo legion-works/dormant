@@ -215,6 +215,15 @@ impl IdleSource for DbusIdleSource {
     }
 }
 
+#[cfg(target_os = "linux")]
+async fn connect_idle_bus() -> zbus::Result<zbus::Connection> {
+    #[cfg(test)]
+    if let Ok(conn) = tests::IDLE_BUS.try_with(Clone::clone) {
+        return conn.ok_or_else(|| zbus::Error::Failure("idle bus unavailable".to_owned()));
+    }
+    zbus::Connection::session().await
+}
+
 /// Run the `DBus` idle poller.
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_lines)]
@@ -235,7 +244,7 @@ async fn dbus_run(
     loop {
         // Establish (or re-establish) the session-bus connection.
         if conn.is_none() {
-            match zbus::Connection::session().await {
+            match connect_idle_bus().await {
                 Ok(c) => {
                     conn = Some(c);
                     warned_offline = false;
@@ -419,6 +428,27 @@ pub(crate) async fn sleep_or_cancel(dur: Duration, cancel: &CancellationToken) -
 
 // ── Wayland idle source ────────────────────────────────────────────────────────
 
+#[cfg(target_os = "linux")]
+fn wayland_connector()
+-> impl FnOnce() -> Result<wayland_client::Connection, wayland_client::ConnectError> {
+    #[cfg(test)]
+    let supplied = wayland_tests::WAYLAND_PEER
+        .try_with(|connections| connections.borrow_mut().pop_front())
+        .map(Option::flatten)
+        .ok();
+    move || {
+        #[cfg(test)]
+        if let Some(connection) = supplied {
+            return connection.ok_or(wayland_client::ConnectError::NoCompositor);
+        }
+        wayland_client::Connection::connect_to_env()
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "idle_wayland_tests.rs"]
+mod wayland_tests;
+
 /// Connects to the compositor's `ext_idle_notifier_v1` global and listens for
 /// `idled` / `resumed` events. The Wayland event loop runs in a blocking thread;
 /// idled → inactive (not inhibited), resumed → active (inhibited).
@@ -469,7 +499,7 @@ fn check_wayland_available() -> Result<bool, Box<dyn std::error::Error>> {
         protocol::{wl_registry, wl_seat},
     };
 
-    let conn = Connection::connect_to_env()?;
+    let conn = wayland_connector()()?;
     let mut event_queue = conn.new_event_queue();
     let display = conn.display();
     let _registry = display.get_registry(&event_queue.handle(), ());
@@ -677,14 +707,15 @@ async fn wayland_run(
         let cancel_flag = Arc::new(AtomicBool::new(false));
 
         let cancel_flag_clone = Arc::clone(&cancel_flag);
+        let connect = wayland_connector();
         let wl_handle = tokio::task::spawn_blocking::<_, Result<(), String>>(move || {
             use rustix::event::{PollFd, PollFlags, poll};
             use rustix::time::Timespec;
             use wayland_client::Proxy as _;
-            use wayland_client::{Connection, globals::registry_queue_init, protocol::wl_seat};
+            use wayland_client::{globals::registry_queue_init, protocol::wl_seat};
             use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::ExtIdleNotifierV1;
 
-            let conn = Connection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?;
+            let conn = connect().map_err(|e| format!("wayland connect: {e}"))?;
 
             let (globals, mut event_queue) = registry_queue_init::<WlState>(&conn)
                 .map_err(|e| format!("wayland registry: {e}"))?;
@@ -1087,6 +1118,224 @@ mod tests {
     // ── Unit detector tests (copied from inhibit_activity.rs) ────────────────
 
     const POLL: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn configured_units_override_auto_detection() {
+        assert_eq!(configured_unit(IdleTimeUnit::Auto), None);
+        assert_eq!(
+            configured_unit(IdleTimeUnit::Ms),
+            Some(ResolvedUnit::Ms),
+            "explicit milliseconds must bypass unit detection"
+        );
+        assert_eq!(
+            configured_unit(IdleTimeUnit::Secs),
+            Some(ResolvedUnit::Secs)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    tokio::task_local! {
+        pub(super) static IDLE_BUS: Option<zbus::Connection>;
+    }
+
+    #[cfg(target_os = "linux")]
+    struct IdleEndpoint(std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+    #[cfg(target_os = "linux")]
+    #[zbus::interface(name = "org.freedesktop.ScreenSaver")]
+    impl IdleEndpoint {
+        fn get_session_idle_time(&self) -> zbus::fdo::Result<u32> {
+            let raw = self.0.load(std::sync::atomic::Ordering::Relaxed);
+            if raw == u32::MAX {
+                return Err(zbus::fdo::Error::Failed("probe failed".to_owned()));
+            }
+            Ok(raw)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn fake_idle_bus(
+        sample: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    ) -> (zbus::Connection, zbus::Connection) {
+        use std::sync::Arc;
+        use tokio::net::UnixStream;
+        use zbus::connection::Builder;
+
+        let (server, client) = UnixStream::pair().unwrap();
+        let server = Builder::unix_stream(server)
+            .server(zbus::Guid::generate())
+            .unwrap()
+            .p2p()
+            .serve_at(
+                "/org/freedesktop/ScreenSaver",
+                IdleEndpoint(Arc::clone(&sample)),
+            )
+            .unwrap();
+        let client = Builder::unix_stream(client).p2p();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::try_join!(server.build(), client.build())
+        })
+        .await
+        .expect("fake idle bus must connect")
+        .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dbus_probe_honors_each_rule_boundary_and_clears_edges_on_failure() {
+        use crate::inhibitor_test_trace::InhibitorEvents;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use tracing::instrument::WithSubscriber as _;
+
+        type RuleEdges<'a> = &'a [(&'a RuleId, bool)];
+        let sample = Arc::new(AtomicU32::new(1000));
+        let (_server, client) = fake_idle_bus(Arc::clone(&sample)).await;
+        let long = RuleId("long".into());
+        let short = RuleId("short".into());
+        let rules = vec![
+            ActivityRule {
+                rule: long.clone(),
+                idle_threshold: Duration::from_secs(1),
+            },
+            ActivityRule {
+                rule: short.clone(),
+                idle_threshold: Duration::from_millis(250),
+            },
+        ];
+        let (idle_tx, mut idle_rx) = crate::idle_observation::idle_observation_channel();
+        let (ctl, mut messages) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let source = Box::new(DbusIdleSource::new(
+            rules,
+            Duration::from_millis(1),
+            IdleTimeUnit::Ms,
+            Some(idle_tx),
+        ));
+        let events = InhibitorEvents::default();
+        let handle = tokio::spawn(
+            IDLE_BUS
+                .scope(Some(client), source.run(ctl, cancel.clone()))
+                .with_subscriber(events.subscriber()),
+        );
+
+        let cases: &[(u32, RuleEdges<'_>)] = &[
+            (1000, &[(&long, false), (&short, false)]),
+            (999, &[(&long, true)]),
+            (250, &[]),
+            (249, &[(&short, true)]),
+            (u32::MAX, &[(&long, false), (&short, false)]),
+        ];
+        for &(raw, expected) in cases {
+            sample.store(raw, Ordering::Relaxed);
+            let expected_idle = (raw != u32::MAX).then_some(u64::from(raw));
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    idle_rx
+                        .changed()
+                        .await
+                        .expect("the DBus poller must publish observations");
+                    let observation = idle_rx.borrow_and_update();
+                    if crate::idle_observation::idle_ms(&observation, observation.observed_at)
+                        == expected_idle
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("the DBus poller must publish each fresh idle sample");
+
+            let actual: Vec<_> = std::iter::from_fn(|| messages.try_recv().ok())
+                .map(|message| match message {
+                    ControlMsg::SetInhibited {
+                        rule: Some(rule),
+                        kind: InhibitorKind::UserActivity,
+                        inhibited,
+                    } => (rule, inhibited),
+                    other => panic!("unexpected DBus inhibitor message: {other:?}"),
+                })
+                .collect();
+            assert_eq!(
+                actual
+                    .iter()
+                    .map(|(rule, inhibited)| (rule, *inhibited))
+                    .collect::<Vec<_>>(),
+                expected,
+                "each rule changes only below its own threshold and clears on probe failure (sample {raw})"
+            );
+        }
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("DBus reconnect wait must stop on cancellation")
+            .unwrap();
+        assert_eq!(
+            events.count("idle_unit_determined"),
+            0,
+            "an explicitly configured unit needs no detection log"
+        );
+        assert_eq!(
+            events.count("activity_inhibitor_probe_failed"),
+            1,
+            "a failed query must warn"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dbus_warns_when_no_connection_or_idle_unit_is_available() {
+        use crate::inhibitor_test_trace::InhibitorEvents;
+        use std::sync::{Arc, atomic::AtomicU32};
+        use tracing::instrument::WithSubscriber as _;
+
+        let (_server, client) = fake_idle_bus(Arc::new(AtomicU32::new(10))).await;
+        for (connection, event) in [
+            (None, "activity_inhibitor_unreachable"),
+            (Some(client), "idle_unit_undetermined"),
+        ] {
+            let (ctl, mut rx) = mpsc::channel(1);
+            let cancel = CancellationToken::new();
+            let source = Box::new(DbusIdleSource::new(
+                vec![ActivityRule {
+                    rule: RuleId("panel".into()),
+                    idle_threshold: POLL,
+                }],
+                POLL,
+                IdleTimeUnit::Auto,
+                None,
+            ));
+            let events = InhibitorEvents::default();
+            let task = tokio::spawn(
+                IDLE_BUS
+                    .scope(connection, source.run(ctl, cancel.clone()))
+                    .with_subscriber(events.subscriber()),
+            );
+            let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    first,
+                    Some(ControlMsg::SetInhibited {
+                        inhibited: false,
+                        ..
+                    })
+                ),
+                "idle uncertainty must leave the rule uninhibited"
+            );
+            cancel.cancel();
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                events.count(event),
+                1,
+                "the idle source must report {event}"
+            );
+        }
+    }
 
     fn detect(samples: &[u64]) -> Option<ResolvedUnit> {
         let mut d = UnitDetector::new(POLL, None);

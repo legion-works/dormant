@@ -24,6 +24,8 @@ pub mod idle_observation;
 pub mod idle_source;
 pub mod inhibit_activity;
 pub mod inhibit_audio;
+#[cfg(all(test, target_os = "linux"))]
+mod inhibitor_test_trace;
 pub mod ipc;
 #[cfg(windows)]
 mod ipc_pipe_security;

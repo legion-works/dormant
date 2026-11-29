@@ -94,6 +94,9 @@ tempfile = { workspace = true }
 test-case = { workspace = true }
 tracing-subscriber = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zbus = { workspace = true, features = ["p2p", "tokio"] }
+
 [package.metadata.dist]
 dist = true
 # Stage the checked-in launchd agent plist into every archive at

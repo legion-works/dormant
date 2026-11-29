@@ -8591,4 +8591,384 @@ availability_payload_offline = "down"
             "peer write without peer read must be accepted: {errors:?}"
         );
     }
+
+    #[test]
+    fn presence_hold_time_uses_sensor_stale_timeout_over_daemon_default() {
+        let errors = validate_str(
+            r#"
+config_version = 1
+[daemon]
+stale_sensor_timeout = "10s"
+[sensors.short]
+type = "usb-ld2410"
+port = "/dev/ttyUSB0"
+kind = "presence"
+hold_time = "9s"
+stale_timeout = "8s"
+[sensors.long]
+type = "usb-ld2410"
+port = "/dev/ttyUSB1"
+kind = "presence"
+hold_time = "12s"
+stale_timeout = "12s"
+"#,
+        );
+        assert_eq!(
+            errors.len(),
+            1,
+            "only the shorter override rejects its hold"
+        );
+        assert!(
+            errors[0]
+                .detail
+                .contains("sensor 'short' hold_time 9s exceeds effective stale_timeout 8s"),
+            "expected a hold_time error for the short override, got {errors:?}"
+        );
+    }
+
+    #[test]
+    fn strict_config_accepts_explicit_unavailable_policy() {
+        let result = load_str_strict(
+            r#"
+config_version = 1
+[sensors.motion]
+type = "usb-ld2410"
+port = "/dev/ttyUSB0"
+[zones.room]
+members = ["motion"]
+mode = "any"
+unavailable_policy = "absent"
+"#,
+        );
+        assert!(
+            result.is_ok(),
+            "explicit unavailable_policy is a known key: {result:?}"
+        );
+        let (cfg, _) = result.unwrap();
+        assert_eq!(
+            cfg.zones["room"].unavailable_policy,
+            crate::zone::UnavailablePolicy::Absent
+        );
+    }
+
+    #[test]
+    fn coordination_accepts_poll_floor_and_reprobe_ceiling() {
+        let errors = validate_str(
+            "config_version = 1\n[coordination]\npoll_interval = '1s'\nreprobe_interval = '120s'\n",
+        );
+        assert!(
+            errors.is_empty(),
+            "poll_interval at 1s and reprobe_interval at 120s must be accepted: {errors:?}"
+        );
+        let errors = validate_str(
+            "config_version = 1\n[coordination]\npoll_interval = '30s'\nreprobe_interval = '30s'\n",
+        );
+        assert!(
+            errors.is_empty(),
+            "reprobe_interval equal to poll_interval must be accepted: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn hook_timeouts_accept_inclusive_limits() {
+        let display = "config_version = 1\n[displays.main]\ncontrollers = ['ddcci']\nscope = 'shared'\nshared_input_code = 1\nblank_mode = 'power_off'\n[displays.main.hooks]\n";
+        let errors = validate_str(&format!("{display}timeout = '99ms'\n"));
+        assert!(
+            errors.iter().any(|error| error
+                .detail
+                .contains("hooks.timeout 99ms is below the minimum of 100ms")),
+            "aggregate timeout below 100ms must be rejected: {errors:?}"
+        );
+        let errors = validate_str(&format!(
+            "{display}timeout = '100ms'\nbefore_acquire = [{{ command = ['true'], timeout = '100ms' }}]\n"
+        ));
+        assert!(
+            errors.is_empty(),
+            "aggregate and action timeouts at 100ms must be accepted: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn ha_passthrough_requires_ha_token() {
+        let cfg: Config = toml::from_str(
+            r#"
+config_version = 1
+[displays.panel]
+controllers = ["ha-passthrough"]
+blank_mode = "power_off"
+modes = ["power_off"]
+ha_url = "http://ha.local"
+blank_service = "switch.turn_off"
+wake_service = "switch.turn_on"
+"#,
+        )
+        .unwrap();
+        let errors = validate(&cfg, &test_capabilities(), &Credentials::default());
+        assert!(
+            errors.iter().any(|error| {
+                error.what == "missing credential"
+                    && error.detail.contains("uses ha-passthrough but no ha_token")
+            }),
+            "HA passthrough without ha_token must be rejected: {errors:?}"
+        );
+        let errors = validate(&cfg, &test_capabilities(), &test_creds());
+        assert!(
+            errors.is_empty(),
+            "HA passthrough with a token must pass: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn ladder_checks_capability_of_intermediate_power_off_stage() {
+        let errors = validate_str(
+            r#"
+config_version = 1
+[sensors.radar]
+type = "usb-ld2410"
+port = "/dev/ttyUSB0"
+[zones.room]
+members = ["radar"]
+mode = "any"
+[displays.panel]
+controllers = ["macos-gamma-black"]
+output = "cg:14ed8345-6f61-4302-84d9-274c3c216047"
+ladder = [{ kind = "power_off", dwell = "1s" }, { kind = "brightness_zero" }]
+[rules.blank]
+zone = "room"
+displays = ["panel"]
+"#,
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.what == "unsupported blank mode"
+                    && error.detail.contains("ladder stage PowerOff")),
+            "unsupported power_off must be rejected even before the terminal stage: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn disabled_active_sampling_needs_no_suspension_warning() {
+        let cfg = wear_config("enabled = false\n[wear.active_sampling]\nenabled = false\n");
+        let warnings = collect_active_sampling_warnings(&cfg);
+        assert!(
+            warnings.is_empty(),
+            "disabled active sampling must not warn about suspension: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn strict_walk_checks_display_id_named_like_passthrough_key() {
+        let result = load_str_strict(
+            "config_version = 1\n[displays.blank_data]\ncontrollers = ['ddcci']\nblank_mode = 'power_off'\noutput_pnael = 'Example'\n",
+        );
+        assert!(
+            matches!(&result, Err(crate::error::DormantError::ConfigUnknownKey { key_path })
+                if key_path == "displays.blank_data.output_pnael"),
+            "blank_data is a display ID here, so its typo must be rejected: {result:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_parent_does_not_match_display_ladder_key_pattern() {
+        let value = toml::from_str("[otherkey.room.ladder]\nkind_typo = 'power_off'").unwrap();
+        let unknown = collect_unknown_keys(&value);
+        assert_eq!(unknown.len(), 1, "only the unknown root needs a warning");
+        assert_eq!(unknown[0].key_path, "otherkey");
+    }
+
+    #[test]
+    fn degraded_blank_mode_must_be_supported_by_controller() {
+        let errors = validate_str(
+            "config_version = 1\n[displays.panel]\ncontrollers = ['kwin-dpms']\nblank_mode = 'power_off'\ndegraded_mode = 'brightness_zero'\n",
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.what == "unsupported degraded mode"
+                    && error.detail.contains("BrightnessZero")),
+            "unsupported degraded mode must be rejected: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn validator_rejects_display_without_any_blank_mode() {
+        let errors =
+            validate_str("config_version = 1\n[displays.panel]\ncontrollers = ['ddcci']\n");
+        assert!(
+            errors.iter().any(|error| error.what == "empty ladder"),
+            "direct validation must reject a display with no blank mode or ladder: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn wake_guard_flag_matches_platform_support() {
+        for skip in [false, true] {
+            let action = toml::from_str(&format!(
+                "command = ['true']\nskip_if_display_awake = {skip}\n"
+            ))
+            .unwrap();
+            let mut errors = Vec::new();
+            validate_hook_action(
+                "panel",
+                "before_acquire",
+                0,
+                &action,
+                defaults::HOOK_TOTAL_TIMEOUT,
+                false,
+                &mut errors,
+            );
+            if skip && !cfg!(target_os = "macos") {
+                assert!(
+                    errors
+                        .iter()
+                        .any(|error| error.detail.contains("skip_if_display_awake is macOS-only"))
+                );
+            } else {
+                assert!(
+                    errors.is_empty(),
+                    "hook with skip_if_display_awake={skip} must be accepted: {errors:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_availability_rejects_one_literal_mismatch_among_three_sensors() {
+        let errors = availability_validation_errors(
+            r#"
+config_version = 1
+[sensors.a]
+type = "mqtt"
+broker_url = "tcp://localhost:1883"
+topic = "shared"
+[sensors.b]
+type = "mqtt"
+broker_url = "tcp://localhost:1883"
+topic = "shared"
+availability_payload_online = "up"
+[sensors.c]
+type = "mqtt"
+broker_url = "tcp://localhost:1883"
+topic = "shared"
+"#,
+        );
+        assert!(
+            errors.iter().any(|error| error
+                .detail
+                .contains("shares availability_topic 'shared/availability'")
+                && error.detail.contains("divergent literals")),
+            "one mismatched online literal among three sensors must be rejected: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn coordination_accepts_valid_modified_hotkey() {
+        for hotkey in ["Control+F12", "Control+-"] {
+            let errors = validate_str(&format!(
+                "config_version = 1\n[keymap]\nclaim_hotkey = '{hotkey}'\n"
+            ));
+            assert!(errors.is_empty(), "{hotkey} must be accepted: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn publish_discovery_prefix_rejects_mqtt_wildcards() {
+        let errors = validate_str(
+            "config_version = 1\n[publish]\nenabled = true\nbroker_url = 'tcp://localhost:1883'\ndiscovery_prefix = 'home/+'\n",
+        );
+        assert!(
+            errors.iter().any(|error| error
+                .detail
+                .contains("publish.discovery_prefix must not contain MQTT wildcards")),
+            "discovery_prefix with a plus wildcard must be rejected: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn active_sampling_accepts_capture_timeout_at_inclusive_bounds() {
+        let display = "[displays.panel]\ncontrollers = ['ddcci']\nblank_mode = 'power_off'\noutput = 'DP-1'\n";
+        for (sample, capture) in [("5s", "1s"), ("60s", "30s")] {
+            let errors = validate_str(&format!(
+                "config_version = 1\n[wear]\nsample_interval = '{sample}'\n[wear.active_sampling]\nenabled = true\nsampled_display = 'panel'\ncapture_timeout = '{capture}'\ncircuit_reset_after = '30s'\n{display}"
+            ));
+            assert!(
+                errors.is_empty(),
+                "sample {sample} and capture timeout {capture} must be accepted: {errors:?}"
+            );
+        }
+        let errors = validate_str(&format!(
+            "config_version = 1\n[wear]\nsample_interval = '10s'\n[wear.active_sampling]\nenabled = true\nsampled_display = 'panel'\ncapture_timeout = '6s'\n{display}"
+        ));
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.detail.contains("half of wear.sample_interval")),
+            "capture above half the sample interval must be rejected: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn active_sampling_short_interval_reports_only_relevant_constraints() {
+        let display = "[displays.panel]\ncontrollers = ['ddcci']\nblank_mode = 'power_off'\noutput = 'DP-1'\n";
+        for (sample, expected_capture_error) in [("1s", false), ("2s", true)] {
+            let errors = validate_str(&format!(
+                "config_version = 1\n[wear]\nsample_interval = '{sample}'\n[wear.active_sampling]\nenabled = true\nsampled_display = 'panel'\ncapture_timeout = '2s'\n{display}"
+            ));
+            assert_eq!(
+                errors
+                    .iter()
+                    .any(|error| error.detail.contains("too short for active sampling")),
+                sample == "1s",
+                "the active sampling floor itself is 2s: {errors:?}"
+            );
+            assert_eq!(
+                errors
+                    .iter()
+                    .any(|error| error.detail.contains("half of wear.sample_interval")),
+                expected_capture_error,
+                "the half-interval constraint applies only from 2s: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_display_accepts_different_explicit_local_read_and_write_codes() {
+        let errors = validate_str(
+            "config_version = 1\n[displays.panel]\ncontrollers = ['ddcci']\nblank_mode = 'power_off'\nscope = 'shared'\nshared_input_code = 17\nshared_input_write_code = 21\n",
+        );
+        assert!(
+            errors.is_empty(),
+            "an explicit write code alongside its read code must be accepted: {errors:?}"
+        );
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn screensaver_accepts_url_only_source() {
+        let errors = validate_str(
+            r#"
+config_version = 1
+[sensors.radar]
+type = "usb-ld2410"
+port = "/dev/ttyUSB0"
+[zones.room]
+mode = "any"
+members = ["radar"]
+[displays.panel]
+controllers = ["ddcci"]
+output = "DP-1"
+ladder = [{ kind = "render_screensaver" }]
+[displays.panel.screensaver]
+source = [{ urls = ["https://example.com/image.jpg"] }]
+[rules.blank]
+zone = "room"
+displays = ["panel"]
+"#,
+        );
+        assert!(
+            errors.is_empty(),
+            "screensaver with a URL and no local path must be accepted: {errors:?}"
+        );
+    }
 }

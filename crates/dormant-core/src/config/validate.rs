@@ -8832,4 +8832,33 @@ displays = ["panel"]
             }
         }
     }
+
+    #[test]
+    fn shared_availability_rejects_one_literal_mismatch_among_three_sensors() {
+        let errors = availability_validation_errors(
+            r#"
+config_version = 1
+[sensors.a]
+type = "mqtt"
+broker_url = "tcp://localhost:1883"
+topic = "shared"
+[sensors.b]
+type = "mqtt"
+broker_url = "tcp://localhost:1883"
+topic = "shared"
+availability_payload_online = "up"
+[sensors.c]
+type = "mqtt"
+broker_url = "tcp://localhost:1883"
+topic = "shared"
+"#,
+        );
+        assert!(
+            errors.iter().any(|error| error
+                .detail
+                .contains("shares availability_topic 'shared/availability'")
+                && error.detail.contains("divergent literals")),
+            "one mismatched online literal among three sensors must be rejected: {errors:?}"
+        );
+    }
 }

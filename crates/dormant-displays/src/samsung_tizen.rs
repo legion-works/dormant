@@ -3345,6 +3345,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn websocket_age_equal_to_silence_limit_is_fresh() {
+        let state = WsReaderState::fresh();
+        *state.last_seen.lock().unwrap() = Instant::now() + Duration::from_secs(60);
+        assert!(
+            !state.is_stale(Duration::ZERO),
+            "elapsed time equal to the silence limit must not trigger reconnect"
+        );
+    }
+
     // ── Pairing handshake ────────────────────────────────────────────────────
 
     /// Stand up a local WS server that sends a pairing token frame; assert

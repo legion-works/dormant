@@ -1,6 +1,7 @@
 //! Socket-pair tests for Wayland idle notifications and source selection.
 
-use super::{ActivityRule, IdleSource as _, WaylandIdleNotifier};
+use super::{ActivityRule, IdleSource as _, WaylandIdleNotifier, create_source};
+use dormant_core::config::{IdleSource, IdleTimeUnit};
 use dormant_core::rules::{ControlMsg, InhibitorKind};
 use dormant_core::types::RuleId;
 use std::cell::RefCell;
@@ -221,4 +222,34 @@ async fn wayland_probe_requires_the_idle_notifier_global() {
         !disconnected,
         "a failed Wayland connection must be unavailable"
     );
+}
+
+#[tokio::test]
+async fn explicit_and_auto_modes_fall_back_to_dbus_without_notifier() {
+    for mode in [IdleSource::Wayland, IdleSource::Auto] {
+        let (client, _peer) = fake_peer(None);
+        let (_server, dbus) =
+            super::tests::fake_idle_bus(std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)))
+                .await;
+        let (ctl, mut messages) = mpsc::channel(4);
+        let cancel = CancellationToken::new();
+        let cancel_task = cancel.clone();
+        let task = tokio::spawn(WAYLAND_PEER.scope(peers([Some(client)]), async move {
+            let source = create_source(
+                mode,
+                activity_rules(),
+                DEADLINE,
+                IdleTimeUnit::Ms,
+                crate::macos_idle::MacosIdleGuardConfig::default(),
+                None,
+            )
+            .expect("missing Wayland must select a fallback source");
+            super::tests::IDLE_BUS
+                .scope(Some(dbus), source.run(ctl, cancel_task))
+                .await;
+        }));
+        expect_edge(&mut messages, true, "missing Wayland must choose DBus").await;
+        cancel.cancel();
+        tokio::time::timeout(DEADLINE, task).await.unwrap().unwrap();
+    }
 }

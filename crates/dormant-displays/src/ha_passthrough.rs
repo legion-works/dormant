@@ -455,6 +455,22 @@ flag = false
     }
 
     #[tokio::test]
+    async fn controller_advertises_its_name_and_configured_modes() {
+        let server = MockServer::start().await;
+        let controller = test_controller(&server);
+        assert_eq!(
+            controller.name(),
+            "ha-passthrough",
+            "report the Home Assistant controller name"
+        );
+        assert_eq!(
+            controller.supported_modes(),
+            vec![BlankMode::PowerOff],
+            "advertise the configured blank modes"
+        );
+    }
+
+    #[tokio::test]
     async fn blank_with_trailing_slash_base_url() {
         // Trailing slash on base_url must be trimmed so the path doesn't
         // become `//api/services/...`.

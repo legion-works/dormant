@@ -2386,6 +2386,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pull_requires_a_confirmed_local_observation_before_reading_for_noop() {
+        let display = display_id();
+        let aliases = idempotency_aliases();
+        for (first, pending, failure, case) in [
+            (None, None, false, "verified write before first poll"),
+            (Some(LOCAL_READ), None, true, "poll failure"),
+            (None, Some(PEER_READ), false, "loss pending"),
+            (Some(PEER_READ), Some(LOCAL_READ), false, "gain pending"),
+        ] {
+            let coordination =
+                dormant_core::coordination::CoordinationHandle::new([display.clone()]);
+            if let Some(code) = first {
+                record_observation(&coordination, code);
+            } else {
+                coordination.mark_owned_immediate(&display, LOCAL_READ);
+            }
+            if let Some(code) = pending {
+                let _ = coordination.record_input_observation(&display, code, &aliases, 2, None);
+            }
+            if failure {
+                coordination.record_failure(&display);
+            }
+            let sink = Arc::new(FakeSink::new("ddcci"));
+            sink.set_input_read_result(Ok(Some(LOCAL_READ)));
+            let (tx, _rx) = mpsc::channel(16);
+            let handle = build_handle_with_coordination(
+                cs::DisplayConfig {
+                    shared_input_write_code: None,
+                    ..display_config()
+                },
+                sink.clone(),
+                noop_hook_engine(),
+                tx,
+                Some(coordination),
+            );
+
+            assert_eq!(
+                handle.pull(display.clone(), SwitchReason::Cli, false).await,
+                SwitchOutcome::Switched,
+                "an unconfirmed local observation cannot suppress an explicit pull: {case}"
+            );
+            assert!(sink.inner.lock().unwrap().read_times.is_empty(), "{case}");
+            assert_eq!(sink.write_calls(), 1, "{case}");
+        }
+    }
+
+    #[tokio::test]
     async fn poll_failure_streak_opens_pull_guard() {
         let sink = Arc::new(FakeSink::new("ddcci"));
         let runner = Arc::new(CountingHookRunner::new());

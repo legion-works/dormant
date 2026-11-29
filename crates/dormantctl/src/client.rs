@@ -204,23 +204,18 @@ pub fn connect_events(socket_path: &Path) -> Result<(EventStream, EventShutdown)
         let mut reader = BufReader::new(stream);
         let fd = reader.get_ref().as_raw_fd();
         let timeout_ms = i32::try_from(EVENTS_READY_TIMEOUT.as_millis()).unwrap_or(i32::MAX);
-        let readable = loop {
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: pfd is a valid, initialized single pollfd for the duration of the call.
-            let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
-            if rc < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(error).context("poll event stream readiness");
-            }
-            break rc > 0;
-        };
+        let readable = poll_event_stream_ready(
+            || {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: pfd is a valid, initialized single pollfd for the duration of the call.
+                unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) }
+            },
+            std::io::Error::last_os_error,
+        )?;
         // poll(2) guarantees bytes are readable, not that a full line has arrived;
         // acceptable for this trusted, newline-framed local daemon protocol.
         let pending = if readable {
@@ -293,6 +288,24 @@ pub fn connect_events(socket_path: &Path) -> Result<(EventStream, EventShutdown)
             "{}: IPC is only supported on Unix and Windows platforms in this release",
             dormant_core::error::E_IPC
         );
+    }
+}
+
+#[cfg(unix)]
+fn poll_event_stream_ready(
+    mut poll: impl FnMut() -> libc::c_int,
+    last_error: impl Fn() -> std::io::Error,
+) -> Result<bool> {
+    loop {
+        let rc = poll();
+        if rc < 0 {
+            let error = last_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error).context("poll event stream readiness");
+        }
+        return Ok(rc > 0);
     }
 }
 
@@ -793,6 +806,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn event_stream_readiness_treats_timeout_as_idle_and_retries_only_interrupts() {
+        use std::io::{Error, ErrorKind};
+
+        assert!(
+            !poll_event_stream_ready(|| 0, || ErrorKind::PermissionDenied.into())
+                .expect("a poll timeout is not an I/O error"),
+            "a poll timeout must not start a blocking read"
+        );
+
+        let mut responses = [-1, 1].into_iter();
+        let ready = poll_event_stream_ready(
+            || responses.next().expect("the second poll succeeds"),
+            || ErrorKind::Interrupted.into(),
+        )
+        .expect("an interrupted poll must be retried");
+        assert!(ready, "the poll after interruption must report readiness");
+
+        let mut failed = Some(-1);
+        let error = poll_event_stream_ready(
+            || failed.take().expect("a permanent error must not retry"),
+            || ErrorKind::PermissionDenied.into(),
+        )
+        .expect_err("a permanent error must propagate");
+        assert_eq!(
+            error.downcast_ref::<Error>().map(Error::kind),
+            Some(ErrorKind::PermissionDenied)
+        );
     }
 }
 

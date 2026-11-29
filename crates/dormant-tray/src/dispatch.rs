@@ -132,9 +132,11 @@ pub trait DispatchCapabilities: Send + Sync + 'static {
 pub struct SystemCapabilities {
     request_quit: Arc<dyn Fn() + Send + Sync>,
     send_request: Arc<IpcSender>,
+    open_url: Arc<UrlOpener>,
 }
 
 type IpcSender = dyn Fn(&Path, &IpcRequest) -> Result<IpcResponse> + Send + Sync;
+type UrlOpener = dyn Fn(&str) -> Result<()> + Send + Sync;
 
 impl SystemCapabilities {
     /// Create capabilities whose quit operation calls `request_quit`.
@@ -143,6 +145,7 @@ impl SystemCapabilities {
         Self {
             request_quit,
             send_request: Arc::new(client::send_request),
+            open_url: Arc::new(open_system_url),
         }
     }
 }
@@ -161,12 +164,7 @@ impl DispatchCapabilities for SystemCapabilities {
 
     fn open_web(&self, port: u16) -> Result<()> {
         let url = format!("http://127.0.0.1:{port}");
-        #[cfg(target_os = "linux")]
-        let opener = "xdg-open";
-        #[cfg(target_os = "macos")]
-        let opener = "open";
-
-        std::process::Command::new(opener).arg(&url).spawn()?;
+        (self.open_url)(&url)?;
         info!(%url, "opened web UI");
         Ok(())
     }
@@ -174,6 +172,15 @@ impl DispatchCapabilities for SystemCapabilities {
     fn request_quit(&self) {
         (self.request_quit)();
     }
+}
+
+fn open_system_url(url: &str) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let opener = "xdg-open";
+    #[cfg(target_os = "macos")]
+    let opener = "open";
+    std::process::Command::new(opener).arg(url).spawn()?;
+    Ok(())
 }
 
 /// Execute a plan through the supplied platform capabilities.
@@ -409,6 +416,8 @@ mod tests {
             plan_action(&Action::Quit, None, true),
             DispatchPlan::Quit
         ));
+    }
+
     #[test]
     fn system_ipc_reports_daemon_rejection() {
         let capabilities = SystemCapabilities {
@@ -424,6 +433,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn system_open_web_requests_loopback_url() {
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let urls = Arc::clone(&opened);
+        let capabilities = SystemCapabilities {
+            open_url: Arc::new(move |url| {
+                urls.lock().unwrap().push(url.to_owned());
+                Ok(())
+            }),
+            ..SystemCapabilities::new(Arc::new(|| {}))
+        };
+        capabilities.open_web(4242).unwrap();
+        assert_eq!(
+            *opened.lock().unwrap(),
+            ["http://127.0.0.1:4242"],
+            "Open web UI must invoke the opener with the selected loopback port"
+        );
+    }
+
+    #[test]
+    fn system_request_quit_calls_platform_callback() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let quit = Arc::new(AtomicBool::new(false));
+        let called = Arc::clone(&quit);
+        let capabilities = SystemCapabilities::new(Arc::new(move || {
+            called.store(true, Ordering::Relaxed);
+        }));
+        capabilities.request_quit();
+        assert!(
+            quit.load(Ordering::Relaxed),
+            "Quit must call the platform callback"
+        );
     }
 
     #[derive(Default)]

@@ -4674,6 +4674,25 @@ mod async_tests {
         drop(ctrl_tx);
     }
 
+    #[tokio::test]
+    async fn shutdown_cancels_transport_and_waits_for_its_offline_work() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let transport_cancel = cancel.clone();
+        let (offline_tx, mut offline_rx) = tokio::sync::oneshot::channel();
+        let transport = tokio::spawn(async move {
+            transport_cancel.cancelled().await;
+            tokio::task::yield_now().await;
+            offline_tx.send(()).unwrap();
+        });
+
+        finalize_shutdown(cancel, transport).await;
+
+        assert!(
+            offline_rx.try_recv().is_ok(),
+            "publisher shutdown must cancel and join the transport before returning"
+        );
+    }
+
     // ── RED: cancellation publishes a retained `offline` ───────────
 
     #[tokio::test]

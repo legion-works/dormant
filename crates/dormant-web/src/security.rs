@@ -620,6 +620,49 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
+    #[tokio::test]
+    async fn post_and_websocket_apply_browser_origin_policy() {
+        let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080);
+        let (state, _cancel) = test_web_state_with_bind(bind);
+        let router = build_test_router(state);
+        let loopback = Some("http://localhost:8080");
+        let cases = [
+            (Some("cross-site"), loopback, StatusCode::FORBIDDEN),
+            (Some("same-site"), loopback, StatusCode::FORBIDDEN),
+            (Some("same-origin"), loopback, StatusCode::OK),
+            (Some("none"), loopback, StatusCode::OK),
+            (None, loopback, StatusCode::OK),
+            (None, Some("https://example.test"), StatusCode::FORBIDDEN),
+            (None, None, StatusCode::OK),
+        ];
+
+        for (fetch_site, origin, expected) in cases {
+            let post = Request::post("/api/blank").header("Content-Type", "application/json");
+            let upgrade = Request::get("/api/state")
+                .header("Upgrade", "websocket")
+                .header("Connection", "upgrade");
+            for (kind, mut request) in [("POST", post), ("WebSocket upgrade", upgrade)] {
+                request = request.header("Host", "localhost:8080");
+                if let Some(value) = fetch_site {
+                    request = request.header("Sec-Fetch-Site", value);
+                }
+                if let Some(value) = origin {
+                    request = request.header("Origin", value);
+                }
+                let response = router
+                    .clone()
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    expected,
+                    "{kind}: Sec-Fetch-Site={fetch_site:?}, Origin={origin:?}"
+                );
+            }
+        }
+    }
+
     // ── WebSocket upgrade Origin tests ─────────────────────────────────────
 
     #[tokio::test]
@@ -760,5 +803,51 @@ mod tests {
                 "{path} must already be lowercase"
             );
         }
+    }
+
+    #[test]
+    fn route_pattern_requires_the_same_segment_count() {
+        assert!(route_pattern_matches("/api/pair/:id", "/api/pair/abc"));
+        assert!(
+            !route_pattern_matches("/api/pair/:id", "/api/pair"),
+            "a shorter path must not match a longer pattern"
+        );
+        assert!(
+            !route_pattern_matches("/api/pair", "/api/pair/abc"),
+            "a longer path must not match a shorter pattern"
+        );
+    }
+
+    #[test]
+    fn websocket_upgrade_needs_both_upgrade_and_connection_headers() {
+        let mut both = HeaderMap::new();
+        both.insert(axum::http::header::UPGRADE, "websocket".parse().unwrap());
+        both.insert(
+            axum::http::header::CONNECTION,
+            "keep-alive, Upgrade".parse().unwrap(),
+        );
+        assert!(is_websocket_upgrade(&both));
+
+        let mut upgrade_only = HeaderMap::new();
+        upgrade_only.insert(axum::http::header::UPGRADE, "websocket".parse().unwrap());
+        assert!(
+            !is_websocket_upgrade(&upgrade_only),
+            "Upgrade without Connection: upgrade is not a WebSocket handshake"
+        );
+
+        let mut connection_only = HeaderMap::new();
+        connection_only.insert(axum::http::header::CONNECTION, "upgrade".parse().unwrap());
+        assert!(
+            !is_websocket_upgrade(&connection_only),
+            "Connection: upgrade without Upgrade: websocket is not a WebSocket handshake"
+        );
+        assert!(!is_websocket_upgrade(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn extract_port_reads_bracketed_ipv6_ports() {
+        assert_eq!(extract_port("[::1]:8080"), 8080);
+        assert_eq!(extract_port("[::1]"), 0);
+        assert_eq!(extract_port("127.0.0.1:9000"), 9000);
     }
 }

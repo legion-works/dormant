@@ -499,6 +499,17 @@ flag = false
     }
 
     #[tokio::test]
+    async fn debug_identifies_the_controller_without_the_bearer_token() {
+        let server = MockServer::start().await;
+        let debug = format!("{:?}", test_controller(&server));
+        assert!(
+            debug.contains("HaPassthroughController") && debug.contains("***"),
+            "debug output must identify the controller and show a redacted token"
+        );
+        assert!(!debug.contains("test-token"));
+    }
+
+    #[tokio::test]
     async fn non_2xx_maps_cmdfailure_with_status() {
         let mock = MockServer::start().await;
 

@@ -1260,6 +1260,61 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dbus_warns_when_no_connection_or_idle_unit_is_available() {
+        use crate::inhibitor_test_trace::InhibitorEvents;
+        use std::sync::{Arc, atomic::AtomicU32};
+        use tracing::instrument::WithSubscriber as _;
+
+        let (_server, client) = fake_idle_bus(Arc::new(AtomicU32::new(10))).await;
+        for (connection, event) in [
+            (None, "activity_inhibitor_unreachable"),
+            (Some(client), "idle_unit_undetermined"),
+        ] {
+            let (ctl, mut rx) = mpsc::channel(1);
+            let cancel = CancellationToken::new();
+            let source = Box::new(DbusIdleSource::new(
+                vec![ActivityRule {
+                    rule: RuleId("panel".into()),
+                    idle_threshold: POLL,
+                }],
+                POLL,
+                IdleTimeUnit::Auto,
+                None,
+            ));
+            let events = InhibitorEvents::default();
+            let task = tokio::spawn(
+                IDLE_BUS
+                    .scope(connection, source.run(ctl, cancel.clone()))
+                    .with_subscriber(events.subscriber()),
+            );
+            let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    first,
+                    Some(ControlMsg::SetInhibited {
+                        inhibited: false,
+                        ..
+                    })
+                ),
+                "idle uncertainty must leave the rule uninhibited"
+            );
+            cancel.cancel();
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                events.count(event),
+                1,
+                "the idle source must report {event}"
+            );
+        }
+    }
+
     fn detect(samples: &[u64]) -> Option<ResolvedUnit> {
         let mut d = UnitDetector::new(POLL, None);
         let mut last = None;

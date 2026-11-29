@@ -1362,6 +1362,38 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn default_token_path_uses_process_state_directory() {
+        const FIXTURE_ROOT: &str = "DORMANT_TEST_SAMSUNG_TOKEN_STATE_ROOT";
+        if let Some(root) = std::env::var_os(FIXTURE_ROOT) {
+            assert_eq!(
+                default_state_path(),
+                Some(PathBuf::from(root).join("dormant/samsung-ip-tokens.json")),
+                "the production constructor must resolve the token file under XDG_STATE_HOME"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "samsung_ip::tests::default_token_path_uses_process_state_directory",
+                "--nocapture",
+            ])
+            .env(FIXTURE_ROOT, dir.path())
+            .env("XDG_STATE_HOME", dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child token path assertion failed: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[cfg(any(unix, windows))]
     #[test]
     fn token_state_file_lock_excludes_second_writer() {

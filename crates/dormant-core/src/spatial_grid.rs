@@ -296,6 +296,48 @@ mod tests {
     }
 
     #[test]
+    fn resample_area_weights_partial_rows_and_columns() {
+        for (src_rows, src_cols, dst_rows, dst_cols) in [(1, 3, 1, 2), (3, 1, 2, 1)] {
+            let output = resample_area(&[0.0, 3.0, 6.0], src_rows, src_cols, dst_rows, dst_cols);
+            assert_eq!(
+                output.as_deref(),
+                Some([1.0, 5.0].as_slice()),
+                "{src_rows}x{src_cols} to {dst_rows}x{dst_cols} must resample with one unchanged axis"
+            );
+        }
+        let output = resample_area(&[0.0, 3.0, 6.0, 9.0, 12.0, 15.0], 2, 3, 3, 2);
+        assert_eq!(
+            output.as_deref(),
+            Some([1.0, 5.0, 5.5, 9.5, 10.0, 14.0].as_slice()),
+            "a 2x3 to 3x2 resample must preserve asymmetric overlap weights"
+        );
+    }
+
+    #[test]
+    fn resample_area_rejects_zero_dimensions_and_malformed_values() {
+        assert_eq!(
+            resample_area(&[], 0, 1, 1, 1),
+            None,
+            "a source with zero rows cannot supply any luma"
+        );
+        assert_eq!(
+            resample_area(&[0.0], 1, 1, 1, 0),
+            None,
+            "a destination with zero columns cannot hold any luma"
+        );
+        assert_eq!(
+            resample_area(&[0.0, 1.0], 1, 1, 1, 1),
+            None,
+            "a surplus source cell must be rejected even for identity resampling"
+        );
+        assert_eq!(
+            resample_area(&[f32::INFINITY], 1, 1, 1, 1),
+            None,
+            "non-finite source luma must be rejected even for identity resampling"
+        );
+    }
+
+    #[test]
     fn reduce_rgba8_maps_black_white_and_primary_colors() {
         let cases = [
             ([0, 0, 0, 255], 0.0),

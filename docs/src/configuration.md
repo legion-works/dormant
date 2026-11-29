@@ -1,6 +1,8 @@
 # Configuration
 
-dormant configuration is a TOML file. Optional keys list their defaults here; required keys are marked required. The daemon rejects unknown keys at startup by default. Use `--lenient-keys` to report them as warnings instead.
+dormant reads a TOML configuration file. This page shows which keys are necessary and gives the defaults for optional keys.
+At startup, the daemon rejects unknown keys by default. This includes keys in tables with a dot in the ID, such as `[sensors."desk.left"]`.
+If you use `--lenient-keys`, the daemon reports unknown keys as warnings.
 
 ## Schema version
 
@@ -33,7 +35,8 @@ Required. Must be `1`. This gates backward compatibility — bump when making br
 
 ## `[sensors.<id>]` — sensor definitions
 
-Each sensor has a user-chosen `id` (e.g., `desk`). The `type` field selects the source.
+Give each sensor an ID, for example `desk`. Do not use `source` or `ladder` as a sensor ID.
+The `type` field selects the source.
 
 Common fields on all sensor types:
 
@@ -92,7 +95,8 @@ Connects to Home Assistant via WebSocket and subscribes to an entity state.
 | `url` | string | yes | HA WebSocket URL (e.g., `ws://ha.local:8123/api/websocket`) |
 | `entity` | string | yes | Entity ID to track (e.g., `binary_sensor.couch_presence`) |
 
-The HA long-lived access token goes in the credentials file, not in the main config:
+The validator rejects an `ha` sensor if `ha_token` is missing.
+Put the Home Assistant long-lived access token in `credentials.toml`, not in the main configuration file:
 
 ```toml
 # credentials.toml
@@ -145,7 +149,8 @@ When a sensor stops reporting (broker down, USB unplugged), it becomes *unavaila
 
 ## `[displays.<id>]` — display definitions
 
-Each display has a user-chosen `id`. The `controllers` list is an ordered fallback chain.
+Give each display an ID. Do not use `source` or `ladder` as a display ID.
+The `controllers` list is an ordered fallback chain.
 
 | Key | Type | Required | Description |
 |---|---|---|---|
@@ -164,13 +169,13 @@ Each display has a user-chosen `id`. The `controllers` list is an ordered fallba
 | `blank_data` | any | conditional | HA service data for blanking (TOML value) |
 | `wake_service` | string | conditional | HA service to call for waking |
 | `wake_data` | any | conditional | HA service data for waking (TOML value) |
-| `command_timeout` | duration | `"10s"` | Timeout for a single blank/wake command |
+| `command_timeout` | duration | `"10s"` | Shared time limit for the shell command and the wait for `stderr`. |
 | `restore_brightness` | integer | `80` | DDC/CI brightness restored on wake (1–100) |
 | `samsung_restore_backlight` | integer | `50` | Samsung IP Control G2 backlight restored when no saved value exists (1–50) |
 | `treat_unreachable_as_blanked` | boolean | `true` | If controller is unreachable, assume display is blanked (fail-safe) |
 | `panel_type` | string | `"unknown"` | Panel classification recorded by panel-wear tracking: `"woled"`, `"qd-oled"`, or `"unknown"` |
 | `compositor_output` | string | unset | Compositor output name the active sampler observes (e.g. `"HDMI-A-1"`). Opts a remote-only display into active wear sampling; separate from the `kwin-dpms` `output` key, which names the local render target. See [Active wear sampling](./active-wear-sampling.md) |
-| `output_panel` | string | unset | Case-insensitive substring of the panel's `MANUFACTURER:MODEL[:SERIAL]` identity on `compositor_output`, or `output` if unset. Requires one of those connector keys and a non-empty value. A positively identified different panel gates shared ownership and active wear sampling; missing identity preserves normal behaviour. For a non-shared display this only gates wear sampling. See [One connector, two panels](./multi-machine.md#one-connector-two-panels). |
+| `output_panel` | string | unset | Non-empty, case-insensitive substring of the panel's `MANUFACTURER:MODEL[:SERIAL]` identity. Specify a non-empty `compositor_output`, or a non-empty `output` if there is no `compositor_output`. A mismatch limits shared ownership and active wear sampling. If the daemon cannot read the identity, it continues as usual. See [One connector, two panels](./multi-machine.md#one-connector-two-panels). |
 | `sampling` | table | unset | Per-display `[displays.<id>.sampling]` source-gate declaration for active sampling. See [Active wear sampling](./active-wear-sampling.md) |
 
 ### Manual-only displays
@@ -476,6 +481,9 @@ pause is a real, separate mechanism — `dormantctl pause`/`resume`, the web
 UI's pause/resume action, or `POST`/`GET` `/api/pause`/`/api/resume` — which
 sets the display's `Overlays.paused` state directly and freezes the blank
 path independently of `inhibitors`.
+
+When the Wayland source connects at startup or reconnects, it sets the `user-activity` inhibitor for each rule that uses it.
+For each rule, the inhibitor stays active until the compositor reports no input for that rule's `activity_idle_threshold`.
 
 `"user-activity"` reads raw input idle. On Wayland compositors that offer
 `ext_idle_notifier_v1` version 2, dormant uses the input-idle notification,

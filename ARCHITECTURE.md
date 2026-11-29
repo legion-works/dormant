@@ -54,7 +54,7 @@ missing data fails open without blocking playback.
 1. **Sensors** send `PresenceEvent` values to the zone engine. Sensor states are present, absent, or unavailable.
 2. The **zone engine** combines states with `any`, `all`, `quorum`, or `weighted` logic. The default `unavailable_policy` treats an unavailable sensor as present.
 3. The **rules engine** maps zone state to display commands, applying grace periods, min-blank/min-wake floors, and per-kind inhibitor checks: user activity (`idle_source.rs`) and an opt-in PipeWire audio/call poller (`audio_source.rs` — audio playback and call detection via `pw-dump` polling; a rule reacts only to the kinds it declares in `inhibitors`). Kinds OR together per rule (any declared kind active holds the blank). Manual pause (`Overlays.paused`, driven by `dormantctl pause`/`resume` or the web UI) is a separate mechanism, not one of these inhibitor kinds.
-4. The **display executor** walks an ordered controller chain per display: tries the first controller, falls back on failure, retries wakes with bounded backoff, and escalates to the next controller if all retries are exhausted.
+4. The **display executor** tries controllers in order for each display. It retries wakes with a bounded backoff. If no retry succeeds, it tries the next controller. The executor checks for a newer request after each availability check. If there is one, the executor discards the earlier `blank` or `wake` request.
 5. For `scope = "shared"`, the coordination poller reads local VCP `0x60` at `coordination.poll_interval`. It refreshes brightness and power at `coordination.state_poll_interval` (default `max(30s, poll_interval)`). A positive `output_panel` mismatch skips the reads and counts toward `coordination.loss_confirmations`. Repeated ownership transitions can mark ownership contested until readback settles. The poller uses no network pairing or claim broadcasts.
 
 ## Shared-panel direct switch flow
@@ -87,6 +87,8 @@ flows through the direct-switch service in `dormantd/src/direct_switch.rs`.
 ```
 
 The `DirectSwitchHandle` in `dormantd/src/direct_switch.rs` performs local input switches over the machine's own DDC bus with no network protocol, peer transport, or frame signing. It handles hook execution (in-order slot, per-entry timeout, and aggregate `displays.<id>.hooks.timeout` ceiling) and DDC input-source writes (`VcpPriority::Command`), while `coordination_poll` periodically reads back VCP `0x60` to maintain debounced local vs peer observation state.
+
+After a pull succeeds, `DirectSwitchHandle` records the readback code, not the write code, in the ownership cache.
 
 The poller dispatches `on_observed_loss` after a confirmed loss. It dispatches `on_observed_gain` after a confirmed gain or a return from a brief peer reading. By default, `observed_gain_requires_presence` defers the gain hook until a driving zone confirms presence. `wake_hooks.rs` dispatches `on_wake` for input wake, force wake, and wake with confirmed presence. These hooks do not write the input source. On Windows, `hooks.rs` uses a Job Object to terminate the command and its descendants on timeout.
 
@@ -121,6 +123,10 @@ all downstream consumers. The supervisor's stock fallback runs a compositor
 idle-source while the filtered source is being probed, recovered, or has
 failed — activity reporting never stops, it degrades from filtered (per-device)
 to stock (per-seat) and back.
+
+On each Wayland connection, `idle_source.rs` sets the `user-activity` inhibitor for all rules that use it.
+Each `idled` or `resumed` event updates only the rules that use the event's `activity_idle_threshold`.
+If the control queue is full, Wayland updates wait for space or task cancellation.
 
 ## Where do I look for X?
 

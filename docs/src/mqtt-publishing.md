@@ -150,3 +150,6 @@ rejects an edit to `[publish]`, the previous generation stays online.
 `dormantctl doctor mqtt` checks configured MQTT sensors, not the publisher.
 To check the publisher, subscribe to its availability and state topics on
 the broker specified in `[publish]` and check for the expected payloads.
+
+If the broker refuses the Home Assistant birth subscription, the daemon logs the warning `state_publisher_subscribe_refused`.
+Home Assistant's startup message does not refresh discovery in this case.

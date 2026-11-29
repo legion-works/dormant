@@ -73,6 +73,9 @@ The server validates the `Host` header on every request. It accepts `localhost`,
 
 Every `POST` must carry `Content-Type: application/json`. The server uses the standard origin check for most write routes. The strict check applies to `POST /api/config/apply`, `POST /api/pair/samsung`, and `POST /api/star-nudge/star`. These routes require a loopback `Origin` with the bound port. Browser extensions with loopback access are outside this protection.
 
+For other `POST` routes and WebSocket upgrades, the server checks `Origin` if the browser sends it without `Sec-Fetch-Site`.
+In that case the `Origin` must use a loopback host and the port on which the server listens.
+
 ### What this defends, and what it doesn't
 
 The Host and Origin guards defend against DNS rebinding and cross-origin browser CSRF (a malicious page open in the same browser as the dashboard) — the realistic threat for a loopback tool with no login. They do **not** defend against another local process running as the same OS user: anything that can already execute code as the operator can forge `Host`/`Origin` headers and drive every route, including entity creation/deletion and the pairing wizard. This was never in scope for a single-user loopback tool — if an attacker already has code execution as the operator, the config and credentials are theirs regardless of any header check.
@@ -101,7 +104,14 @@ A per-display card list. Each card shows a screen preview glyph (ON / grace / �
 
 ### Events
 
-A scrolling, auto-pruning event log. It shows presence changes, display phase transitions, wake retries, blank/wake failures and recoveries, panel-wear advisories, and config reloads. Timestamps use the browser's clock when each WebSocket message arrives. Reloading the page seeds the log from `/api/events/recent` so recent history is preserved; events that arrive while the page is loading are deduplicated.
+The event log shows sensor state and display phase changes, wake retries, and display command failures and recoveries. It also shows panel-wear advisories and configuration reloads.
+For live events, the browser records the time when it gets each WebSocket message.
+
+When you reload the page, the dashboard requests the newest 100 events and removes duplicates.
+
+The `GET /api/events/recent?limit=N` response contains the newest `N` events in the buffer, oldest first.
+If the buffer has fewer events, the response includes all of them.
+The server limits `N` to the range 1 to 500.
 
 ### Switching
 

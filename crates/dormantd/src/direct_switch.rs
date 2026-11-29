@@ -973,7 +973,7 @@ mod tests {
         write_result: Option<Result<(), CmdFailure>>,
         input_read_result: Option<Result<Option<u8>, String>>,
         power_result: Option<Result<bool, String>>,
-        power_delay: Duration,
+        power_gate: Option<Arc<Notify>>,
         write_time: Option<TokioInstant>,
         calls: Vec<&'static str>,
         last_target: Option<InputSourceTarget>,
@@ -992,7 +992,7 @@ mod tests {
                     write_result: Some(Ok(())),
                     input_read_result: Some(Ok(None)),
                     power_result: Some(Ok(true)),
-                    power_delay: Duration::ZERO,
+                    power_gate: None,
                     write_time: None,
                     calls: vec![],
                     last_target: None,
@@ -1061,16 +1061,16 @@ mod tests {
         }
 
         async fn ensure_powered_on(&self) -> Result<bool, String> {
-            let (result, delay) = {
+            let (result, gate) = {
                 let mut inner = self.inner.lock().unwrap();
                 inner.calls.push("ensure_powered_on");
                 (
                     inner.power_result.take().unwrap_or(Ok(false)),
-                    inner.power_delay,
+                    inner.power_gate.take(),
                 )
             };
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
+            if let Some(gate) = gate {
+                gate.notified().await;
             }
             result
         }
@@ -1385,9 +1385,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn input_write_waits_for_power_on_or_its_deadline() {
         for push in [false, true] {
-            for (delay, expected_wait) in [(1, 1), (3, 2)] {
+            for (release, expected_wait) in [(true, 1), (false, 2)] {
                 let sink = Arc::new(FakeSink::new("ddcci"));
-                sink.inner.lock().unwrap().power_delay = Duration::from_secs(delay);
+                let gate = Arc::new(Notify::new());
+                sink.inner.lock().unwrap().power_gate = Some(gate.clone());
                 let (tx, _rx) = mpsc::channel(16);
                 let dc = cs::DisplayConfig {
                     shared_peer_input_code: Some(PEER_READ),
@@ -1396,17 +1397,33 @@ mod tests {
                 };
                 let handle = build_handle(dc, sink.clone(), noop_hook_engine(), tx);
                 let start = TokioInstant::now();
-                let outcome = if push {
-                    handle.push(display_id(), SwitchReason::Cli, false).await
-                } else {
-                    handle.pull(display_id(), SwitchReason::Cli, false).await
+                let switch = async {
+                    if push {
+                        handle.push(display_id(), SwitchReason::Cli, false).await
+                    } else {
+                        handle.pull(display_id(), SwitchReason::Cli, false).await
+                    }
                 };
+                tokio::pin!(switch);
+                std::future::poll_fn(|cx| {
+                    assert!(
+                        switch.as_mut().poll(cx).is_pending(),
+                        "switch must remain pending while power-on is blocked"
+                    );
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                assert_eq!(sink.calls(), ["ensure_powered_on"]);
 
-                assert_eq!(outcome, SwitchOutcome::Switched);
+                if release {
+                    advance(Duration::from_secs(1)).await;
+                    gate.notify_one();
+                }
+                assert_eq!(switch.await, SwitchOutcome::Switched);
                 assert_eq!(
                     sink.inner.lock().unwrap().write_time,
                     Some(start + Duration::from_secs(expected_wait)),
-                    "input write must wait for power-on but not past its deadline (push={push}, delay={delay}s)"
+                    "input write must wait for power-on but not past its deadline (push={push}, released={release})"
                 );
             }
         }

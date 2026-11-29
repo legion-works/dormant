@@ -2206,6 +2206,39 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn pull_disarms_observed_return_after_a_brief_peer_sighting() {
+        let display = display_id();
+        let aliases = idempotency_aliases();
+        let coordination = dormant_core::coordination::CoordinationHandle::new([display.clone()]);
+        let peer = coordination.record_input_observation(&display, PEER_READ, &aliases, 2, None);
+        assert_eq!(peer.deferred_loss_count, Some(1));
+        assert!(coordination.snapshot()[&display].owned);
+
+        let sink = Arc::new(FakeSink::new("ddcci"));
+        let (tx, _rx) = mpsc::channel(16);
+        let handle = build_handle_with_coordination(
+            display_config(),
+            sink,
+            noop_hook_engine(),
+            tx,
+            Some(coordination.clone()),
+        );
+        assert_eq!(
+            handle.pull(display.clone(), SwitchReason::Cli, false).await,
+            SwitchOutcome::Switched
+        );
+
+        for _ in 0..3 {
+            let local =
+                coordination.record_input_observation(&display, LOCAL_READ, &aliases, 2, None);
+            assert!(
+                !local.observed_return,
+                "local readback after an explicit pull must not arm the observed-gain hook"
+            );
+        }
+    }
+
     /// A `build_handle` variant that accepts an optional [`CoordinationHandle`].
     fn build_handle_with_coordination(
         dc: cs::DisplayConfig,

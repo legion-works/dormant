@@ -5,6 +5,7 @@ use dormant_core::config::schema::{Credentials, MqttCredential, MqttSensorCfg};
 use dormant_core::mqtt::parse_broker_url;
 use dormant_core::types::SensorState;
 use dormant_sensors::mqtt::{macos_local_network_hint, parse_payload};
+use rumqttc::mqttbytes::v4::SubscribeReasonCode;
 use rumqttc::{AsyncClient, MqttOptions, QoS};
 use std::time::Duration;
 
@@ -76,6 +77,18 @@ pub(crate) async fn probe_mqtt_one(
             }
             Ok(Ok(rumqttc::Event::Incoming(rumqttc::Packet::ConnAck(_)))) => {
                 broker_connected = true;
+            }
+            Ok(Ok(rumqttc::Event::Incoming(rumqttc::Packet::SubAck(suback))))
+                if !suback
+                    .return_codes
+                    .iter()
+                    .all(|code| matches!(code, SubscribeReasonCode::Success(_))) =>
+            {
+                let _ = client.disconnect().await;
+                return ProbeResult::fail(
+                    name,
+                    format!("broker refused subscription to '{}'", cfg.topic),
+                );
             }
             Ok(Ok(_)) => {} // Ignore other packets.
             Ok(Err(e)) => {
@@ -288,7 +301,7 @@ mod tests {
         Ok(body)
     }
 
-    async fn probe_loopback_broker(publishes: &[(bool, &str)]) -> ProbeResult {
+    async fn probe_loopback_broker(suback_code: u8, publishes: &[(bool, &str)]) -> ProbeResult {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let cfg = test_mqtt_cfg(format!("mqtt://{}", listener.local_addr().unwrap()));
         let broker = async {
@@ -297,7 +310,7 @@ mod tests {
             stream.write_all(&[0x20, 2, 0, 0]).await.unwrap();
             let subscribe = read_mqtt_request(&mut stream, 0x82).await.unwrap();
             let [id_high, id_low] = subscribe[..2].try_into().unwrap();
-            let mut response = vec![0x90, 3, id_high, id_low, 1];
+            let mut response = vec![0x90, 3, id_high, id_low, suback_code];
             for &(retained, payload) in publishes {
                 let topic = cfg.topic.as_bytes();
                 let topic_len = u16::try_from(topic.len()).unwrap().to_be_bytes();
@@ -319,8 +332,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mqtt_refused_subscription_fails_the_probe() {
+        let result = probe_loopback_broker(0x80, &[]).await;
+
+        assert_eq!(
+            result.status,
+            ProbeStatus::Fail,
+            "a broker refusal must not look like a quiet sensor: {}",
+            result.detail
+        );
+        assert_eq!(
+            result.detail,
+            "broker refused subscription to 'sensors/test'"
+        );
+    }
+
+    #[tokio::test]
     async fn mqtt_retained_only_topic_is_not_a_pass() {
-        let result = probe_loopback_broker(&[(true, r#"{"occupancy":"OFF"}"#)]).await;
+        let result = probe_loopback_broker(1, &[(true, r#"{"occupancy":"OFF"}"#)]).await;
 
         assert_eq!(
             result.status,
@@ -332,10 +361,13 @@ mod tests {
 
     #[tokio::test]
     async fn mqtt_live_publish_supersedes_retained_state() {
-        let result = probe_loopback_broker(&[
-            (true, r#"{"occupancy":"OFF"}"#),
-            (false, r#"{"occupancy":"ON"}"#),
-        ])
+        let result = probe_loopback_broker(
+            1,
+            &[
+                (true, r#"{"occupancy":"OFF"}"#),
+                (false, r#"{"occupancy":"ON"}"#),
+            ],
+        )
         .await;
 
         assert_eq!(result.status, ProbeStatus::Pass, "live publish must pass");

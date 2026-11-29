@@ -8591,4 +8591,38 @@ availability_payload_offline = "down"
             "peer write without peer read must be accepted: {errors:?}"
         );
     }
+
+    #[test]
+    fn presence_hold_time_uses_sensor_stale_timeout_over_daemon_default() {
+        let errors = validate_str(
+            r#"
+config_version = 1
+[daemon]
+stale_sensor_timeout = "10s"
+[sensors.short]
+type = "usb-ld2410"
+port = "/dev/ttyUSB0"
+kind = "presence"
+hold_time = "9s"
+stale_timeout = "8s"
+[sensors.long]
+type = "usb-ld2410"
+port = "/dev/ttyUSB1"
+kind = "presence"
+hold_time = "12s"
+stale_timeout = "12s"
+"#,
+        );
+        assert_eq!(
+            errors.len(),
+            1,
+            "only the shorter override rejects its hold"
+        );
+        assert!(
+            errors[0]
+                .detail
+                .contains("sensor 'short' hold_time 9s exceeds effective stale_timeout 8s"),
+            "expected a hold_time error for the short override, got {errors:?}"
+        );
+    }
 }

@@ -4273,6 +4273,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn active_sampler_accepts_consent_request_in_wayland_only_session() {
+        let dir = tempdir().unwrap();
+        let consent_path = dir.path().join("consent.json");
+        let config = active_config(Duration::from_secs(10));
+        let mut runtime = Runtime::new(&config, &consent_path, &DisplayId("oled".to_owned()));
+        let (status_tx, _) = watch::channel(initial_status(&config));
+        let mut source = ScriptedCaptureSource {
+            grants: VecDeque::from([ScriptedOutcome::Ready(Err(CaptureError::ConsentDenied))]),
+            ..ScriptedCaptureSource::default()
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let (_command_tx, mut command_rx) = mpsc::channel(1);
+
+        handle_command(
+            &mut runtime,
+            &mut source,
+            &consent_path,
+            SamplerCommand::Enable { reply: reply_tx },
+            &mut command_rx,
+            &status_tx,
+            &CancellationToken::new(),
+            |name| (name == "WAYLAND_DISPLAY").then(|| "wayland-0".to_owned()),
+        )
+        .await;
+
+        assert_eq!(
+            reply_rx.await.unwrap(),
+            ConsentFlowStatus::Denied,
+            "Wayland alone is enough to reach the portal"
+        );
+    }
+
+    #[tokio::test]
     async fn active_sampler_config_disabled_replies_without_opening_consent() {
         let dir = tempdir().unwrap();
         let consent_path = dir.path().join("consent.json");

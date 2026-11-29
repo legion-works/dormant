@@ -3076,6 +3076,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hook_mqtt_broker_url_preserves_host_and_port() {
+        assert_eq!(
+            parse_broker_url_or_err("mqtt://broker.example:1884").unwrap(),
+            ("broker.example", 1884),
+            "MQTT hooks must use the configured broker host and port"
+        );
+    }
+
     // ── client reuse across calls ────────────────────
 
     /// Client-reuse test (SHOULD-3): after a successful publish the

@@ -8871,4 +8871,17 @@ topic = "shared"
             assert!(errors.is_empty(), "{hotkey} must be accepted: {errors:?}");
         }
     }
+
+    #[test]
+    fn publish_discovery_prefix_rejects_mqtt_wildcards() {
+        let errors = validate_str(
+            "config_version = 1\n[publish]\nenabled = true\nbroker_url = 'tcp://localhost:1883'\ndiscovery_prefix = 'home/+'\n",
+        );
+        assert!(
+            errors.iter().any(|error| error
+                .detail
+                .contains("publish.discovery_prefix must not contain MQTT wildcards")),
+            "discovery_prefix with a plus wildcard must be rejected: {errors:?}"
+        );
+    }
 }

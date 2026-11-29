@@ -973,6 +973,8 @@ mod tests {
         write_result: Option<Result<(), CmdFailure>>,
         input_read_result: Option<Result<Option<u8>, String>>,
         power_result: Option<Result<bool, String>>,
+        power_delay: Duration,
+        write_time: Option<TokioInstant>,
         calls: Vec<&'static str>,
         last_target: Option<InputSourceTarget>,
         write_calls: usize,
@@ -990,6 +992,8 @@ mod tests {
                     write_result: Some(Ok(())),
                     input_read_result: Some(Ok(None)),
                     power_result: Some(Ok(true)),
+                    power_delay: Duration::ZERO,
+                    write_time: None,
                     calls: vec![],
                     last_target: None,
                     write_calls: 0,
@@ -1057,15 +1061,25 @@ mod tests {
         }
 
         async fn ensure_powered_on(&self) -> Result<bool, String> {
-            let mut inner = self.inner.lock().unwrap();
-            inner.calls.push("ensure_powered_on");
-            inner.power_result.take().unwrap_or(Ok(false))
+            let (result, delay) = {
+                let mut inner = self.inner.lock().unwrap();
+                inner.calls.push("ensure_powered_on");
+                (
+                    inner.power_result.take().unwrap_or(Ok(false)),
+                    inner.power_delay,
+                )
+            };
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            result
         }
 
         async fn write_input_source(&self, target: InputSourceTarget) -> Result<(), CmdFailure> {
             let mut inner = self.inner.lock().unwrap();
             inner.calls.push("write_input_source");
             inner.last_target = Some(target);
+            inner.write_time = Some(TokioInstant::now());
             inner.write_calls += 1;
             inner.write_result.take().unwrap_or(Ok(()))
         }
@@ -1366,6 +1380,36 @@ mod tests {
             SwitchOutcome::Switched
         );
         assert_eq!(sink.calls(), ["ensure_powered_on", "write_input_source"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn input_write_waits_for_power_on_or_its_deadline() {
+        for push in [false, true] {
+            for (delay, expected_wait) in [(1, 1), (3, 2)] {
+                let sink = Arc::new(FakeSink::new("ddcci"));
+                sink.inner.lock().unwrap().power_delay = Duration::from_secs(delay);
+                let (tx, _rx) = mpsc::channel(16);
+                let dc = cs::DisplayConfig {
+                    shared_peer_input_code: Some(PEER_READ),
+                    shared_peer_input_write_code: Some(PEER_WRITE),
+                    ..display_config()
+                };
+                let handle = build_handle(dc, sink.clone(), noop_hook_engine(), tx);
+                let start = TokioInstant::now();
+                let outcome = if push {
+                    handle.push(display_id(), SwitchReason::Cli, false).await
+                } else {
+                    handle.pull(display_id(), SwitchReason::Cli, false).await
+                };
+
+                assert_eq!(outcome, SwitchOutcome::Switched);
+                assert_eq!(
+                    sink.inner.lock().unwrap().write_time,
+                    Some(start + Duration::from_secs(expected_wait)),
+                    "input write must wait for power-on but not past its deadline (push={push}, delay={delay}s)"
+                );
+            }
+        }
     }
 
     fn input_wake_count(rx: &mut mpsc::Receiver<dormant_core::rules::ControlMsg>) -> usize {

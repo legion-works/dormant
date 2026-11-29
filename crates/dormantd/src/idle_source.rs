@@ -583,6 +583,8 @@ struct WlState {
 #[cfg(target_os = "linux")]
 impl WlState {
     fn new(idle_events: mpsc::UnboundedSender<WaylandIdleEvent>) -> Self {
+        // The compositor sends no `resumed` event before the first `idled` event.
+        let _ = idle_events.send(WaylandIdleEvent::Started);
         Self { idle_events }
     }
 }
@@ -733,6 +735,7 @@ fn publish_wayland_event(
 
 /// Run the Wayland idle notification event loop in a blocking thread.
 ///
+/// Start with the user active before the compositor sends its first event.
 /// On `idled` → publish all rules as inactive (not inhibited).
 /// On `resumed` → publish all rules as active (inhibited).
 /// On error or compositor disconnect → treat as inactive and retry.

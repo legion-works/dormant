@@ -958,4 +958,11 @@ mod tests {
             "fresh tempdir must report the dismiss flag as not yet set"
         );
     }
+
+    #[tokio::test]
+    async fn unmatched_api_path_is_not_found() {
+        let (status, body) = api_not_found().await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, "not found");
+    }
 }

@@ -1688,6 +1688,35 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn closed_sampler_command_reports_the_error_and_releases_consent() {
+        use dormant_core::ipc_proto::WearSamplingStatus;
+
+        let (registry, oled_a_rx, _tv_rx) = consent_test_registry();
+        drop(oled_a_rx);
+        let gate = ConsentGate::default();
+        let response = handle_wear_enable_for(
+            &registry,
+            "oled-a",
+            &selected_consent_displays(),
+            &consent_outputs(),
+            &gate,
+        )
+        .await;
+
+        assert_eq!(
+            response.wear_sampling,
+            Some(WearSamplingStatus::Error(
+                "wear_sampling_command_closed".to_owned()
+            )),
+            "a closed command channel must return a specific sampler error"
+        );
+        assert!(
+            gate.try_acquire("tv").is_ok(),
+            "send failure must release consent"
+        );
+    }
+
     #[test]
     fn sampler_status_views_keep_two_display_lifecycles_independent() {
         let now = dormant_core::types::Tick::now();

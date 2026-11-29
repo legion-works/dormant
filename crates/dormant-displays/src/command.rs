@@ -326,6 +326,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn configured_commands_are_available_to_the_executor() {
+        let controller = CommandController::new(
+            shell::ok(),
+            shell::ok(),
+            vec![BlankMode::PowerOff],
+            Duration::from_secs(5),
+        );
+        assert!(
+            controller.is_available().await,
+            "configured commands must be eligible for executor fallback"
+        );
+    }
+
+    #[tokio::test]
     async fn exit1_err_with_code_and_stderr() {
         let c = CommandController::new(
             shell::stderr_then_exit("boom", 7),

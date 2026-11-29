@@ -589,7 +589,10 @@ pub mod mqtt_transport {
 
     use super::PublishRecord;
     use super::TransportLifecycle;
-    use rumqttc::{AsyncClient, ConnectionError, Event, EventLoop, MqttOptions, Packet, QoS};
+    use rumqttc::{
+        AsyncClient, ConnectionError, Event, EventLoop, MqttOptions, Packet, QoS,
+        SubscribeReasonCode,
+    };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 
@@ -962,6 +965,9 @@ pub mod mqtt_transport {
                                         }
                                     }
                                 }
+                                Ok(Event::Incoming(Packet::SubAck(ack))) => {
+                                    report_birth_subscription_ack(&ack.return_codes, &self.status_topic);
+                                }
                                 Ok(_) => {}
                             }
                         }
@@ -1012,6 +1018,20 @@ pub mod mqtt_transport {
         }
     }
 
+    fn report_birth_subscription_ack(return_codes: &[SubscribeReasonCode], status_topic: &str) {
+        if !return_codes
+            .iter()
+            .all(|code| matches!(code, SubscribeReasonCode::Success(_)))
+        {
+            tracing::warn!(
+                event = "state_publisher_subscribe_refused",
+                topic = %status_topic,
+                return_code = 0x80_u8,
+                "broker refused the Home Assistant birth subscription; discovery will not refresh on HA birth"
+            );
+        }
+    }
+
     /// Event-loop drain until a [`Packet::PubAck`] lands for the most
     /// recent publish. The publisher pushes records one at a time through
     /// a bounded mpsc, so order is preserved by the caller's sequential
@@ -1035,6 +1055,9 @@ pub mod mqtt_transport {
     ) -> Result<(), String> {
         loop {
             match events.poll_event().await {
+                Ok(Event::Incoming(Packet::SubAck(ack))) => {
+                    report_birth_subscription_ack(&ack.return_codes, status_topic);
+                }
                 Ok(Event::Incoming(packet)) => {
                     let is_ack = matches!(&packet, Packet::PubAck(_));
                     observe_birth_packet(&packet, status_topic, pending_birth);
@@ -1074,6 +1097,72 @@ pub mod mqtt_transport {
             result,
             Err("I/O: scripted MQTT disconnect".into()),
             "a disconnect before the ack must not report a successful publish"
+        );
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn publish_wait_warns_once_for_refused_birth_subscription() {
+        use rumqttc::{PubAck, SubAck, SubscribeReasonCode};
+        use std::sync::{Arc, Mutex};
+        use tracing::instrument::WithSubscriber;
+
+        struct ScriptedSubAck(Option<SubscribeReasonCode>);
+
+        impl PublishEventSource for ScriptedSubAck {
+            fn poll_event(
+                &mut self,
+            ) -> impl std::future::Future<Output = Result<Event, ConnectionError>> {
+                let packet = match self.0.take() {
+                    Some(code) => Packet::SubAck(SubAck::new(1, vec![code])),
+                    None => Packet::PubAck(PubAck::new(2)),
+                };
+                std::future::ready(Ok(Event::Incoming(packet)))
+            }
+        }
+
+        async fn capture(code: SubscribeReasonCode) -> String {
+            let buffer = Arc::new(Mutex::new(Vec::new()));
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(super::tests::TraceCapture(buffer.clone()))
+                .finish();
+            let mut pending_birth = false;
+            wait_for_publish_id(
+                &mut ScriptedSubAck(Some(code)),
+                "ha-custom/status",
+                &mut pending_birth,
+            )
+            .with_subscriber(subscriber)
+            .await
+            .expect("the publish must still complete after a SUBACK");
+            assert!(!pending_birth, "a SUBACK must not trigger a birth re-flush");
+            String::from_utf8(buffer.lock().unwrap().clone()).unwrap()
+        }
+
+        let granted = capture(SubscribeReasonCode::Success(QoS::AtLeastOnce)).await;
+        assert!(
+            granted.is_empty(),
+            "a granted SUBACK must not log: {granted}"
+        );
+
+        let refused = capture(SubscribeReasonCode::Failure).await;
+        let event = "state_publisher_subscribe_refused";
+        assert_eq!(
+            refused.matches(event).count(),
+            1,
+            "a refused birth SUBACK must log one warning: {refused}"
+        );
+        let warning = refused.lines().find(|line| line.contains(event)).unwrap();
+        assert!(warning.contains("WARN"), "wrong level: {warning}");
+        assert!(
+            warning.contains("topic=ha-custom/status"),
+            "missing topic: {warning}"
+        );
+        assert!(
+            warning.contains("return_code=128"),
+            "missing return code: {warning}"
         );
     }
 
@@ -1735,7 +1824,7 @@ mod tests {
     use std::time::Duration;
 
     #[derive(Clone)]
-    struct TraceCapture(Arc<Mutex<Vec<u8>>>);
+    pub(super) struct TraceCapture(pub(super) Arc<Mutex<Vec<u8>>>);
 
     impl Write for TraceCapture {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {

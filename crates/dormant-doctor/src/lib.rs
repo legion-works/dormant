@@ -344,21 +344,43 @@ mod tests {
             "sensors": {"motion": {"type": "ha", "url": "ws://127.0.0.1:0", "entity": "binary_sensor.motion"}},
         }))
         .unwrap();
-        let creds = Credentials::default();
+        let results = probe_all_offline(&cfg, &Credentials::default()).await;
+        assert_eq!(
+            results.first().map(|result| result.status),
+            Some(ProbeStatus::Fail),
+            "an HA sensor without ha_token must fail config"
+        );
+        assert_eq!(
+            results.get(1),
+            Some(
+                &ProbeResult::skip("ha motion", "config invalid — fix config first")
+                    .with_category("sensor")
+                    .with_subject("motion")
+            ),
+            "a missing ha_token must skip the configured sensor"
+        );
+
+        let creds = Credentials {
+            ha_token: Some("token".into()),
+            ..Credentials::default()
+        };
         let results = probe_all_offline(&cfg, &creds).await;
         assert_eq!(
             results.first().map(|result| result.status),
             Some(ProbeStatus::Pass),
             "the first check must report a valid configuration"
         );
+        let probe = results
+            .get(1)
+            .expect("a valid configuration must report the configured HA probe");
         assert_eq!(
-            results.get(1),
-            Some(
-                &ProbeResult::fail("ha motion", "no ha_token configured in credentials")
-                    .with_category("sensor")
-                    .with_subject("motion")
-            ),
+            (probe.name.as_str(), probe.subject.as_deref()),
+            ("ha motion", Some("motion")),
             "a valid configuration must report the configured HA probe"
+        );
+        assert_ne!(
+            probe.detail, "config invalid — fix config first",
+            "a valid configuration must run the HA probe"
         );
 
         let dormant_core::config::schema::SensorConfig::Ha(sensor) = &mut cfg.sensors["motion"]

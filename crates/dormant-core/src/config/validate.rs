@@ -8756,4 +8756,16 @@ displays = ["panel"]
             "disabled active sampling must not warn about suspension: {warnings:?}"
         );
     }
+
+    #[test]
+    fn strict_walk_checks_display_id_named_like_passthrough_key() {
+        let result = load_str_strict(
+            "config_version = 1\n[displays.blank_data]\ncontrollers = ['ddcci']\nblank_mode = 'power_off'\noutput_pnael = 'Example'\n",
+        );
+        assert!(
+            matches!(&result, Err(crate::error::DormantError::ConfigUnknownKey { key_path })
+                if key_path == "displays.blank_data.output_pnael"),
+            "blank_data is a display ID here, so its typo must be rejected: {result:?}"
+        );
+    }
 }

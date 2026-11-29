@@ -230,17 +230,24 @@ mod tests {
             .route("/doctor/exercise/{display}", post(post_exercise))
             .with_state(state);
 
-        let response = app
-            .oneshot(
-                Request::post("/doctor/exercise/missing")
-                    .header("content-type", "application/json")
-                    .body(Body::from("{}"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        for _ in 0..2 {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post("/doctor/exercise/missing")
+                        .header("content-type", "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
 
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "an unknown display must return 404 and not keep the exercise guard"
+            );
+        }
     }
 
     #[tokio::test]
@@ -424,6 +431,13 @@ mod tests {
         );
     }
 
+    async fn recv_exercise_control(ctl_rx: &mut mpsc::Receiver<ControlMsg>) -> ControlMsg {
+        tokio::time::timeout(Duration::from_secs(2), ctl_rx.recv())
+            .await
+            .expect("exercise route did not send the expected control message")
+            .expect("exercise control channel closed")
+    }
+
     #[tokio::test]
     async fn second_exercise_for_same_display_is_409_while_first_is_pending() {
         let (ctl_tx, mut ctl_rx) = mpsc::channel(8);
@@ -435,14 +449,14 @@ mod tests {
         // Drain PublishDaemonEvent frames (#184) before reaching the
         // Snapshot / Exercise control messages.
         let snapshot_reply = loop {
-            match ctl_rx.recv().await.unwrap() {
+            match recv_exercise_control(&mut ctl_rx).await {
                 ControlMsg::Snapshot(reply) => break reply,
                 ControlMsg::PublishDaemonEvent(_) => {}
                 other => panic!("expected Snapshot, got {other:?}"),
             }
         };
         let _ = snapshot_reply.send(snapshot_with_display(Some("main")));
-        let exercise_reply = match ctl_rx.recv().await.unwrap() {
+        let exercise_reply = match recv_exercise_control(&mut ctl_rx).await {
             ControlMsg::Exercise { reply, .. } => reply,
             other => panic!("expected Exercise, got {other:?}"),
         };
@@ -473,14 +487,14 @@ mod tests {
         // Drain PublishDaemonEvent frames (#184) before reaching the
         // Snapshot / Exercise control messages.
         let snapshot_reply = loop {
-            match ctl_rx.recv().await.unwrap() {
+            match recv_exercise_control(&mut ctl_rx).await {
                 ControlMsg::Snapshot(reply) => break reply,
                 ControlMsg::PublishDaemonEvent(_) => {}
                 other => panic!("expected Snapshot, got {other:?}"),
             }
         };
         let _ = snapshot_reply.send(snapshot_with_display(Some("main")));
-        let exercise_reply = match ctl_rx.recv().await.unwrap() {
+        let exercise_reply = match recv_exercise_control(&mut ctl_rx).await {
             ControlMsg::Exercise { reply, .. } => reply,
             other => panic!("expected Exercise, got {other:?}"),
         };

@@ -582,6 +582,14 @@ mod tests {
         daemon: DaemonConfig,
         pair_connect: Arc<dyn PairConnect>,
     ) -> (WebState, CancellationToken, UpsertLog) {
+        test_state_with_upsert_result(daemon, pair_connect, Ok(()))
+    }
+
+    fn test_state_with_upsert_result(
+        daemon: DaemonConfig,
+        pair_connect: Arc<dyn PairConnect>,
+        upsert_result: Result<(), DormantError>,
+    ) -> (WebState, CancellationToken, UpsertLog) {
         let cancel = CancellationToken::new();
         let (ctl_tx, _ctl_rx) = mpsc::channel::<ControlMsg>(8);
         let (reload_trigger_tx, _reload_trigger_rx) =
@@ -619,7 +627,7 @@ mod tests {
                 log.lock()
                     .unwrap()
                     .push((path.to_path_buf(), host.to_string(), token.to_string()));
-                Ok(())
+                upsert_result.clone()
             })
         };
 
@@ -782,6 +790,80 @@ mod tests {
         assert!(
             upsert_log.lock().unwrap().is_empty(),
             "upsert_token must never be called when pairing times out"
+        );
+        let (retry_status, retry_body) = post_pair(&router, "192.0.2.3").await;
+        assert_eq!(
+            retry_status,
+            StatusCode::ACCEPTED,
+            "a timed-out attempt must release the pairing lock: {retry_body}"
+        );
+    }
+
+    struct RefusedPairConnect;
+
+    #[async_trait::async_trait]
+    impl PairConnect for RefusedPairConnect {
+        async fn connect(&self, _host: &str, _timeout: Duration) -> Result<String, DormantError> {
+            Err(DormantError::DisplayIo {
+                controller: "samsung_tizen".into(),
+                detail: "TV refused the handshake".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_error_is_terminal_and_does_not_save_token() {
+        let (state, _cancel, upsert_log) = test_state(
+            daemon_cfg(true, Duration::from_secs(60)),
+            Arc::new(RefusedPairConnect),
+        );
+        let router = crate::server::build_router(state);
+        let (status, body) = post_pair(&router, "192.0.2.20").await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let id = body["pair_id"].as_str().unwrap();
+
+        let terminal = poll_until_terminal(&router, id).await;
+        assert_eq!(
+            terminal["state"], "error",
+            "connect refusal must be an error"
+        );
+        assert_eq!(
+            terminal["detail"],
+            "E_DISPLAY_IO: controller 'samsung_tizen' I/O error: TV refused the handshake"
+        );
+        assert!(
+            upsert_log.lock().unwrap().is_empty(),
+            "no token to save after handshake refusal"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_save_failure_is_terminal_not_paired() {
+        let (state, _cancel, upsert_log) = test_state_with_upsert_result(
+            daemon_cfg(true, Duration::from_secs(60)),
+            Arc::new(FakePairConnect::yielding("test-token")),
+            Err(DormantError::ConfigInvalid {
+                detail: "credentials are not writable".into(),
+            }),
+        );
+        let router = crate::server::build_router(state);
+        let (status, body) = post_pair(&router, "192.0.2.21").await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let id = body["pair_id"].as_str().unwrap();
+
+        let terminal = poll_until_terminal(&router, id).await;
+        assert_eq!(
+            terminal["state"], "error",
+            "an unsaved token must not count as paired"
+        );
+        assert_eq!(
+            terminal["detail"],
+            "failed to save token: E_CONFIG_INVALID: credentials are not writable"
+        );
+        assert_eq!(
+            upsert_log.lock().unwrap().len(),
+            1,
+            "save must be attempted once"
         );
     }
 

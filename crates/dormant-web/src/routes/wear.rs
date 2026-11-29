@@ -836,6 +836,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn each_live_attribution_blocker_independently_forces_uniform_wear() {
+        for (gate, reason, grant) in [
+            ("mismatched", None, Some(1_700_000_000)),
+            ("unknown", None, Some(1_700_000_000)),
+            ("matched", Some("capture_stale"), Some(1_700_000_000)),
+            ("matched", None, None),
+        ] {
+            let ledger = ledger_for("monitor", "Desk Monitor", PanelType::Woled);
+            let status = WearSamplingStatus {
+                source_gate: Some(gate.to_owned()),
+                uniform_reason: reason.map(str::to_owned),
+                granted_at_epoch_s: grant,
+                ..monitor_matched_status()
+            };
+            let state = test_state_with_sampling(
+                HashMap::from([("monitor".into(), ledger)]),
+                WearConfig::default(),
+                BIND,
+                BTreeMap::from([("monitor".into(), status)]),
+                None,
+            );
+            let Json(response) = get_wear(State(state)).await;
+            let summary = &response.displays[0];
+            assert_eq!(summary.content_weighted_since, grant);
+            assert_eq!(
+                summary.wear_attribution_mode,
+                WearAttributionMode::Uniform,
+                "expected uniform wear for gate={gate}, reason={reason:?}, grant={grant:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn per_display_source_gate_independent_of_insertion_order() {
         // Reverse both the ledger map and the status map insertion order.
         // Selection is by config_display_id, not row order, so the mapping

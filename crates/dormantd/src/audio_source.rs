@@ -790,6 +790,46 @@ mod tests {
         let err = classify(&huge, &default_cfg()).unwrap_err();
         assert_eq!(err, ClassifyError::TooLarge);
     }
+
+    #[test]
+    fn valid_dump_at_the_size_limit_is_accepted() {
+        let mut dump = " ".repeat(super::MAX_INPUT_LEN - 2);
+        dump.push_str("[]");
+        assert_eq!(
+            classify(&dump, &default_cfg()),
+            Ok(KindStates::default()),
+            "the size limit accepts a dump exactly at the cap"
+        );
+    }
+
+    #[test]
+    fn playback_roles_allow_a_matching_output_but_not_a_non_node() {
+        let cfg = AudioConfig {
+            playback_roles: Some(vec!["Music".into()]),
+            ..default_cfg()
+        };
+        let node = |kind: &str| {
+            serde_json::json!([{
+                "type": kind,
+                "info": {
+                    "state": "running",
+                    "props": {"media.class": "Stream/Output/Audio", "media.role": "Music"},
+                },
+            }])
+            .to_string()
+        };
+        assert!(
+            classify(&node("PipeWire:Interface:Node"), &cfg)
+                .unwrap()
+                .playback,
+            "an allowlisted role must inhibit playback"
+        );
+        assert_eq!(
+            classify(&node("PipeWire:Interface:Port"), &cfg),
+            Ok(KindStates::default()),
+            "an allowed role on a non-node must not inhibit playback"
+        );
+    }
 }
 
 /// Linux process contracts for the poller I/O boundary.
@@ -905,6 +945,59 @@ mod poller_tests {
     }
 
     #[tokio::test]
+    async fn fake_probe_at_the_capture_cap_can_exit_successfully() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_script(
+            dir.path(),
+            "pw-dump",
+            &format!("#!/bin/sh\nhead -c {} /dev/zero\n", super::MAX_INPUT_LEN),
+        );
+        let mut reap_list = Vec::new();
+        let mut probe = production_reap_probe();
+        let outcome = run_tick(
+            &script.to_string_lossy(),
+            Duration::from_secs(2),
+            &mut probe,
+            &mut reap_list,
+        )
+        .await;
+        assert!(
+            matches!(outcome, TickOutcome::Success(data) if data.len() == super::MAX_INPUT_LEN),
+            "a probe with exactly the capture budget must succeed"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_reaps_oversized_output_while_it_is_still_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_script(
+            dir.path(),
+            "pw-dump",
+            &format!(
+                "#!/bin/sh\nhead -c {} /dev/zero\nexec sleep 100000\n",
+                super::MAX_INPUT_LEN + 1
+            ),
+        );
+        let mut reap_list = Vec::new();
+        let mut probe = production_reap_probe();
+        let outcome = run_tick(
+            &script.to_string_lossy(),
+            Duration::from_secs(2),
+            &mut probe,
+            &mut reap_list,
+        )
+        .await;
+        assert!(
+            matches!(outcome, TickOutcome::Failure(FailureKind::TooLarge)),
+            "oversized stdout must fail before the poll timeout"
+        );
+        assert!(
+            reap_list.is_empty(),
+            "the oversized-output probe must be reaped"
+        );
+    }
+
+    #[tokio::test]
     async fn cancellation_stops_the_poller_after_a_completed_probe() {
         let dir = tempfile::tempdir().unwrap();
         let script = write_script(dir.path(), "pw-dump", &cat_script(MOVIE));
@@ -922,6 +1015,39 @@ mod poller_tests {
             .await
             .expect("cancellation must stop the poller")
             .expect("poller task must not panic");
+    }
+
+    #[tokio::test]
+    async fn spawned_audio_poller_publishes_only_the_declared_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_script(dir.path(), "pw-dump", &cat_script(MOVIE));
+        let (ctl, mut updates) = mpsc::channel(4);
+        let cancel = CancellationToken::new();
+        let handle = crate::inhibit_audio::spawn(
+            vec![rule("panel", &[InhibitorKind::AudioPlayback])],
+            cfg(&script, Duration::from_secs(1), Duration::ZERO),
+            ctl,
+            cancel.clone(),
+        )
+        .expect("audio inhibition must spawn a poller for a declared rule");
+        let edge = tokio::time::timeout(Duration::from_secs(2), updates.recv())
+            .await
+            .expect("a running stream must assert playback for the declaring rule");
+        assert!(
+            matches!(edge, Some(ControlMsg::SetInhibited {
+            rule: Some(id), kind: InhibitorKind::AudioPlayback, inhibited: true,
+        }) if id.0 == "panel"),
+            "a running stream must assert playback for the declaring rule"
+        );
+        assert!(
+            matches!(updates.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "the poller must not publish undeclared kinds"
+        );
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

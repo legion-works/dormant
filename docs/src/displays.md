@@ -42,6 +42,9 @@ modes = ["power_off"]
 
 Set `modes` to declare which blank modes your commands support. dormant cannot auto-detect this for shell commands, so you must be honest — declaring a mode your commands don't actually deliver leaves the screen on.
 
+The shell command and its `stderr` share one `command_timeout`.
+If a child process keeps `stderr` open after the shell exits, dormant stops waiting for `stderr` at that deadline.
+
 **The shell is platform-specific.** Commands run through `sh -c` on Linux and
 macOS, and through `cmd /C` on Windows — write them in the syntax of the host
 they run on. A Windows config carrying POSIX text (`printf X >> file`,

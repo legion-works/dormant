@@ -147,6 +147,9 @@ input_wake_hold = "30s"
 
 **Cause:** `"user-activity"` is active, or the rule was paused manually.
 
+When the Wayland source connects or reconnects, it sets the `user-activity` inhibitor for each rule that uses it.
+The inhibitor stays active until the compositor reports no input for that rule's `activity_idle_threshold`.
+
 ```bash
 dormantctl status
 ```

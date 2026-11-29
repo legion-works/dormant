@@ -136,12 +136,14 @@ even when the requested input is already selected. The existing input-wake hold
 applies; if the room remains vacant after the hold, the display returns to its
 normal blanking cycle.
 
+The daemon waits a maximum of 250 ms for space in the control queue to send the operator's wake request.
+If it cannot send the request, it logs `switch_input_wake_send_failed`.
+
 ### PULL — write my input code
 
-`dormantctl switch <display>`, the tray hotkey, the tray "Switch to here"
-menu item, the web UI "Switch to here" button, and a local activity edge
-(when `activity_follow` is on) all **pull**: they write the acting machine's
-own `shared_input_write_code` to the panel's VCP `0x60`.
+`dormantctl switch <display>`, the tray hotkey, and **Switch to here** in the tray or web UI all **pull** the display to this machine.
+A local input event can also pull the display when `activity_follow` is on.
+To change the input, a pull writes the local `shared_input_write_code` to the panel's VCP `0x60`.
 
 Pulls are always safe: the acting machine is awake, its output is driving
 signal, and the write lands.
@@ -173,6 +175,10 @@ input is active; `shared_input_write_code` is what you **write** to select
 it. On the maintainer's AOC AG326UZD these differ: write `0x15`, read back
 `0x10`. A write is verified against the READ alias — a mismatch is a
 `write_input_source` failure.
+
+The daemon can skip the next pull's write and switch hooks before the next poll, also when the read and write codes are different.
+The daemon skips the write only if a new read shows that the local input is active.
+To write and run the hooks again, use `dormantctl switch <display> --force`.
 
 `shared_peer_input_code` and `shared_peer_input_write_code` are the peer-side
 pair. When the peer READ alias is absent, the push verification degrades to

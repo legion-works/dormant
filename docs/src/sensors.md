@@ -205,7 +205,9 @@ With default timing, the display can blank about 60 seconds after restart despit
 dormantctl doctor mqtt
 ```
 
-Verifies: broker reachability, topic subscription, payload parsing (last received value). If the check fails, verify the broker URL, topic spelling, and network connectivity.
+The check tests the broker connection, the topic subscription, and the payload format.
+If the broker refuses the subscription, `dormantctl doctor mqtt` reports a failure and shows the topic.
+For a connection failure, check the broker URL and network connection.
 
 ## Home Assistant WebSocket
 
@@ -233,7 +235,11 @@ Any binary sensor entity works: door sensors, motion sensors, mmWave presence se
 dormantctl doctor ha
 ```
 
-Verifies: WebSocket connection, authentication, entity subscription, last known state. If authentication fails (`E_HA_AUTH`), check the token and credentials file permissions. If the entity is unknown, verify the entity ID spelling and that the entity exists in HA.
+The check tests the WebSocket connection, authentication, and the entity subscription. It shows the last known state.
+If `ha_token` is missing, `dormantctl doctor ha` reports the missing token and does not connect.
+If `dormantctl doctor` cannot connect to the daemon, it reports a missing `ha_token` as a configuration failure and skips the sensor probe.
+For an authentication failure (`E_HA_AUTH`), check the token and credentials file permissions.
+If the entity is unknown, check the entity ID in Home Assistant.
 
 ## USB-serial LD2410
 

@@ -1027,6 +1027,33 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn fallback_loads_a_valid_credentials_fixture() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth-fixture.toml");
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"[samsung]\n\"tv.invalid\" = \"fixture-only\"\n")
+            .unwrap();
+        drop(file);
+
+        let credentials = load_credentials_resilient(&path);
+
+        assert_eq!(
+            credentials.samsung.get("tv.invalid").map(String::as_str),
+            Some("fixture-only"),
+            "fallback must retain credentials from a valid file"
+        );
+    }
+
     /// Path-selection unit test #3: the fallback does NOT short-circuit on
     /// a single per-display failure.  If the loaded config has one display
     /// that fails to build and one that builds cleanly, the report must

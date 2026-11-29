@@ -1152,6 +1152,29 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn pull_does_not_retry_readback_at_the_settle_deadline() {
+        let sink = Arc::new(FakeSink::new("ddcci"));
+        let start = TokioInstant::now();
+        let remaining = Duration::from_millis(500);
+        {
+            let mut inner = sink.inner.lock().unwrap();
+            inner.last_power_on = Some(start - POWER_ON_SETTLE.checked_sub(remaining).unwrap());
+            inner.input_reads = [Err("waking".into()), Ok(Some(LOCAL_READ))].into();
+        }
+        let (tx, _rx) = mpsc::channel(16);
+        let handle = build_handle(display_config(), sink.clone(), noop_hook_engine(), tx);
+
+        assert_eq!(
+            handle.pull(display_id(), SwitchReason::Cli, false).await,
+            SwitchOutcome::Switched,
+            "an expired settle window must not turn a pull into a no-op"
+        );
+        assert_eq!(sink.inner.lock().unwrap().read_times, [start]);
+        assert_eq!(sink.write_calls(), 1);
+        assert_eq!(TokioInstant::now() - start, remaining);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn pull_settle_bypasses_failed_observation() {
         let sink = Arc::new(FakeSink::new("ddcci"));
         sink.inner.lock().unwrap().last_power_on =

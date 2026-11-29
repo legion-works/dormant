@@ -1986,6 +1986,32 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn bounded_write_counts_response_bytes_and_adds_newline() {
+        const CAP: usize = 1_048_576;
+        let mut output = Vec::new();
+        let mut response = "é".repeat(CAP / 2);
+        super::write_line(&mut output, &response)
+            .await
+            .expect("accept a response at the byte cap");
+        assert!(
+            output.strip_suffix(b"\n") == Some(response.as_bytes()),
+            "write the entire response followed by exactly one newline"
+        );
+
+        output.clear();
+        response.push('x');
+        assert!(
+            super::write_line(&mut output, &response)
+                .await
+                .expect_err("reject a response one byte above the cap")
+                .to_string()
+                .contains("response line exceeds maximum length"),
+            "report the response byte cap"
+        );
+        assert!(output.is_empty(), "do not send an oversized response");
+    }
+
     // ── Fix C (#138): exit code stability ─────────────────────────────────
 
     /// `SwitchOutcome::WriteFailed` → `IpcResponse::error(...)` — the error

@@ -379,6 +379,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn status_info_row_is_named_and_not_clickable() {
+        let entry = menu_entry_to_ksni(MenuEntry::Info {
+            label: "Paused — Resume to restore".into(),
+            icon: crate::icon::Glyph::Info,
+        });
+        assert!(
+            matches!(entry, MenuItem::Standard(item) if !item.enabled && item.label == "Paused — Resume to restore"),
+            "the compositor must receive the status text as a disabled menu item"
+        );
+    }
+
     #[tokio::test]
     async fn menu_contention_keeps_cached_display_submenu_and_enabled_mutations() {
         let (tray, state) = reachable_tray().await;

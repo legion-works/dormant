@@ -8907,4 +8907,28 @@ topic = "shared"
             "capture above half the sample interval must be rejected: {errors:?}"
         );
     }
+
+    #[test]
+    fn active_sampling_short_interval_reports_only_relevant_constraints() {
+        let display = "[displays.panel]\ncontrollers = ['ddcci']\nblank_mode = 'power_off'\noutput = 'DP-1'\n";
+        for (sample, expected_capture_error) in [("1s", false), ("2s", true)] {
+            let errors = validate_str(&format!(
+                "config_version = 1\n[wear]\nsample_interval = '{sample}'\n[wear.active_sampling]\nenabled = true\nsampled_display = 'panel'\ncapture_timeout = '2s'\n{display}"
+            ));
+            assert_eq!(
+                errors
+                    .iter()
+                    .any(|error| error.detail.contains("too short for active sampling")),
+                sample == "1s",
+                "the active sampling floor itself is 2s: {errors:?}"
+            );
+            assert_eq!(
+                errors
+                    .iter()
+                    .any(|error| error.detail.contains("half of wear.sample_interval")),
+                expected_capture_error,
+                "the half-interval constraint applies only from 2s: {errors:?}"
+            );
+        }
+    }
 }

@@ -417,6 +417,7 @@ mod tests {
     use axum::http::{Method, Request, StatusCode};
     use axum::response::IntoResponse;
     use dormant_core::config::schema::{Config, Credentials, DaemonConfig};
+    use dormant_core::ipc_proto::{IpcRequest, IpcResponse};
     use dormant_core::rules::{DaemonEvent, DisplaySnapshot, StateSnapshot};
     use indexmap::IndexMap;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -451,6 +452,13 @@ mod tests {
     }
 
     fn test_web_state(ctl_tx: mpsc::Sender<ControlMsg>) -> WebState {
+        test_web_state_with_ipc(ctl_tx, Arc::new(crate::SocketDaemonIpc))
+    }
+
+    fn test_web_state_with_ipc(
+        ctl_tx: mpsc::Sender<ControlMsg>,
+        ipc: Arc<dyn crate::state::DaemonIpc>,
+    ) -> WebState {
         let cancel = tokio_util::sync::CancellationToken::new();
         let (reload_trigger_tx, _reload_trigger_rx) =
             mpsc::channel::<dormant_core::reload::ReloadRequest>(8);
@@ -482,7 +490,7 @@ mod tests {
         let doctor =
             dormant_doctor::DoctorService::new(ctl_tx.clone(), config_rx.clone(), creds_rx.clone());
 
-        WebState::new(crate::state::WebStateInner::new_for_test(
+        WebState::new(crate::state::WebStateInner::new_for_test_with_ipc(
             crate::state::WebStateInnerParams {
                 ctl_tx,
                 reload_requester: dormant_core::reload::ReloadRequester::new(reload_trigger_tx),
@@ -502,6 +510,7 @@ mod tests {
                 )
                 .1,
             },
+            ipc,
         ))
     }
 
@@ -929,7 +938,158 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
+    struct SwitchIpc {
+        expected: IpcRequest,
+        response: Option<IpcResponse>,
+    }
+
+    impl crate::state::DaemonIpc for SwitchIpc {
+        fn request<'a>(
+            &'a self,
+            _socket: std::path::PathBuf,
+            request: IpcRequest,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<IpcResponse, WebError>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                assert_eq!(
+                    request, self.expected,
+                    "route must forward the requested switch"
+                );
+                self.response
+                    .clone()
+                    .ok_or(WebError::CoordinationUnavailable)
+            })
+        }
+    }
+
+    async fn post_json(
+        router: axum::Router,
+        path: &str,
+        body: &'static str,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = router
+            .oneshot(
+                Request::post(path)
+                    .header("host", "127.0.0.1:8080")
+                    .header("origin", "http://127.0.0.1:8080")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn switch_and_push_preserve_force_and_daemon_outcome() {
+        for (path, expected, outcome) in [
+            (
+                "/api/switch",
+                IpcRequest::SwitchToLocal {
+                    display: "shared".into(),
+                    force: true,
+                },
+                "already_local",
+            ),
+            (
+                "/api/push",
+                IpcRequest::SwitchToPeer {
+                    display: "shared".into(),
+                    force: true,
+                },
+                "already_peer",
+            ),
+        ] {
+            let (ctl_tx, _) = spawn_fake_engine(snapshot_with_displays(&["shared"]));
+            let ipc = Arc::new(SwitchIpc {
+                expected,
+                response: Some(IpcResponse::switch(outcome, true, None)),
+            });
+            let router = crate::server::build_router(test_web_state_with_ipc(ctl_tx, ipc));
+            let (status, body) =
+                post_json(router, path, r#"{"display":"shared","force":true}"#).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{path} should accept a successful switch"
+            );
+            assert_eq!(
+                body,
+                serde_json::json!({"status": "ok", "outcome": outcome}),
+                "{path} must preserve the daemon outcome"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn switch_does_not_report_success_on_ipc_failure() {
+        let (ctl_tx, _) = spawn_fake_engine(snapshot_with_displays(&["shared"]));
+        let ipc = Arc::new(SwitchIpc {
+            expected: IpcRequest::SwitchToLocal {
+                display: "shared".into(),
+                force: false,
+            },
+            response: None,
+        });
+        let router = crate::server::build_router(test_web_state_with_ipc(ctl_tx, ipc));
+        let (status, body) = post_json(router, "/api/switch", r#"{"display":"shared"}"#).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "switch must fail if IPC is unavailable"
+        );
+        assert_eq!(
+            body,
+            serde_json::json!({"error": "coordination_unavailable"})
+        );
+    }
+
+    #[tokio::test]
+    async fn blank_and_wake_fail_if_engine_closes_after_snapshot() {
+        for path in ["/api/blank", "/api/wake"] {
+            let (ctl_tx, mut ctl_rx) = mpsc::channel(1);
+            let engine = tokio::spawn(async move {
+                let Some(ControlMsg::Snapshot(reply)) = ctl_rx.recv().await else {
+                    panic!("expected display validation snapshot request");
+                };
+                drop(ctl_rx);
+                reply.send(snapshot_with_displays(&["main"])).unwrap();
+            });
+            let (status, body) =
+                post_json(command_test_router(ctl_tx), path, r#"{"display":"main"}"#).await;
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{path} must fail if the engine closes after validating the display"
+            );
+            assert_eq!(body, serde_json::json!({"error": "engine_unavailable"}));
+            engine.await.unwrap();
+        }
+    }
+
     // ── Pause / Resume tests ──────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn pause_and_resume_fail_on_closed_engine_channel() {
+        let (ctl_tx, ctl_rx) = mpsc::channel(1);
+        drop(ctl_rx);
+        let router = command_test_router(ctl_tx);
+        for path in ["/api/pause", "/api/resume"] {
+            let (status, body) = post_json(router.clone(), path, "{}").await;
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{path} must fail if the command could not reach the engine"
+            );
+            assert_eq!(body, serde_json::json!({"error": "engine_unavailable"}));
+        }
+    }
 
     #[tokio::test]
     async fn pause_sends_control_msg() {

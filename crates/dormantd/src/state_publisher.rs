@@ -3456,6 +3456,28 @@ mod async_tests {
     }
 
     #[tokio::test]
+    async fn mqtt_transport_rejects_invalid_broker_url() {
+        let mut cfg = enabled_publish_config();
+        cfg.publish.broker_url = Some("tcp://".into());
+        let transport =
+            mqtt_transport::MqttTransport::for_config(&cfg, &Credentials::default(), "office-pc");
+        let (_record_tx, record_rx) = mpsc::channel(1);
+        let (lifecycle_tx, _lifecycle_rx) = mpsc::channel(1);
+
+        let result = transport
+            .run(
+                record_rx,
+                lifecycle_tx,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            result.is_err_and(|error| error.starts_with("invalid broker_url")),
+            "transport must report a malformed broker URL before connecting"
+        );
+    }
+
+    #[tokio::test]
     async fn disabled_publisher_spawn_with_transport_also_short_circuits() {
         let cfg = Arc::new(disabled_publish_config());
         let deps = deps_for(cfg, publish_creds_for("tcp://h:1883"));

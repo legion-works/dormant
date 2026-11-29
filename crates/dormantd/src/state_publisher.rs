@@ -589,7 +589,7 @@ pub mod mqtt_transport {
 
     use super::PublishRecord;
     use super::TransportLifecycle;
-    use rumqttc::{AsyncClient, Event, EventLoop, MqttOptions, Packet, QoS};
+    use rumqttc::{AsyncClient, ConnectionError, Event, EventLoop, MqttOptions, Packet, QoS};
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 
@@ -980,6 +980,18 @@ pub mod mqtt_transport {
         }
     }
 
+    trait PublishEventSource {
+        fn poll_event(
+            &mut self,
+        ) -> impl std::future::Future<Output = Result<Event, ConnectionError>> + Send;
+    }
+
+    impl PublishEventSource for EventLoop {
+        async fn poll_event(&mut self) -> Result<Event, ConnectionError> {
+            self.poll().await
+        }
+    }
+
     /// Event-loop drain until a [`Packet::PubAck`] lands for the most
     /// recent publish. The publisher pushes records one at a time through
     /// a bounded mpsc, so order is preserved by the caller's sequential
@@ -997,12 +1009,12 @@ pub mod mqtt_transport {
     /// collapse to one re-flush, which is correct (multiple births in a
     /// single flush is implausible but the dedup costs nothing).
     async fn wait_for_publish_id(
-        eventloop: &mut EventLoop,
+        events: &mut impl PublishEventSource,
         status_topic: &str,
         pending_birth: &mut bool,
     ) -> Result<(), String> {
         loop {
-            match eventloop.poll().await {
+            match events.poll_event().await {
                 Ok(Event::Incoming(packet)) => {
                     let is_ack = matches!(&packet, Packet::PubAck(_));
                     observe_birth_packet(&packet, status_topic, pending_birth);
@@ -1014,6 +1026,35 @@ pub mod mqtt_transport {
                 Err(e) => return Err(e.to_string()),
             }
         }
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn publish_wait_reports_disconnect_before_ack() {
+        struct Disconnected;
+
+        impl PublishEventSource for Disconnected {
+            fn poll_event(
+                &mut self,
+            ) -> impl std::future::Future<Output = Result<Event, ConnectionError>> {
+                std::future::ready(Err(ConnectionError::Io(std::io::Error::other(
+                    "scripted MQTT disconnect",
+                ))))
+            }
+        }
+
+        let mut pending_birth = false;
+        let result = wait_for_publish_id(
+            &mut Disconnected,
+            "homeassistant/status",
+            &mut pending_birth,
+        )
+        .await;
+        assert_eq!(
+            result,
+            Err("I/O: scripted MQTT disconnect".into()),
+            "a disconnect before the ack must not report a successful publish"
+        );
     }
 
     pub(crate) fn observe_birth_packet(

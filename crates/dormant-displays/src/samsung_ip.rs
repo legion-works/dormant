@@ -234,7 +234,10 @@ impl RealBacklightTransport {
     /// `danger_accept_invalid_certs` cannot trigger.
     #[must_use]
     pub fn with_timeout(timeout: Duration) -> Self {
-        let state_path = default_state_path();
+        Self::with_timeout_loading_state(timeout, default_state_path())
+    }
+
+    fn with_timeout_loading_state(timeout: Duration, state_path: Option<PathBuf>) -> Self {
         let transport = Self::with_timeout_state_path(timeout, state_path);
         // Seed the in-memory cache from the on-disk file so a restart
         // with a known-good token does NOT re-acquire.
@@ -1796,6 +1799,76 @@ mod tests {
         let path = dir.path().join("bad.json");
         std::fs::write(&path, "{not valid json").unwrap();
         assert!(load_token_state(&path).is_err());
+    }
+
+    #[test]
+    fn token_load_event_reports_nonempty_state_only() {
+        use std::sync::atomic::AtomicUsize;
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        struct Count(Arc<AtomicUsize>);
+
+        impl Subscriber for Count {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                metadata.fields().field("count").is_some()
+            }
+
+            fn event(&self, _: &Event<'_>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        const CHILD: &str = "DORMANT_TEST_SAMSUNG_TOKEN_LOAD_EVENT";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "samsung_ip::tests::token_load_event_reports_nonempty_state_only",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child token-load event assertion failed: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokens.json");
+        tracing::subscriber::set_global_default(Count(Arc::clone(&count))).unwrap();
+
+        let _empty =
+            RealBacklightTransport::with_timeout_loading_state(REQUEST_TIMEOUT, Some(path.clone()));
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            0,
+            "no token-load event for empty state"
+        );
+
+        std::fs::write(&path, r#"{"fixture-tv":"fixture-token"}"#).unwrap();
+        let _loaded =
+            RealBacklightTransport::with_timeout_loading_state(REQUEST_TIMEOUT, Some(path));
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            1,
+            "report a successful persisted-token load"
+        );
     }
 
     #[tokio::test]

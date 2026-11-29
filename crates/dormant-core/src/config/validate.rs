@@ -8861,4 +8861,14 @@ topic = "shared"
             "one mismatched online literal among three sensors must be rejected: {errors:?}"
         );
     }
+
+    #[test]
+    fn coordination_accepts_valid_modified_hotkey() {
+        for hotkey in ["Control+F12", "Control+-"] {
+            let errors = validate_str(&format!(
+                "config_version = 1\n[keymap]\nclaim_hotkey = '{hotkey}'\n"
+            ));
+            assert!(errors.is_empty(), "{hotkey} must be accepted: {errors:?}");
+        }
+    }
 }

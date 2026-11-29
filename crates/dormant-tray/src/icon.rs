@@ -640,6 +640,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn blend_pixel_drops_writes_past_the_buffer() {
+        let mut pixels = [0; 7];
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            blend_pixel(&mut pixels, 2, 1, 0, [255; 4]);
+        }));
+        assert!(
+            outcome.is_ok(),
+            "a partial destination pixel must not panic"
+        );
+        assert_eq!(
+            pixels, [0; 7],
+            "a partial destination pixel must not change"
+        );
+    }
+
     /// Icon blobs must be baked into the binary at compile time, not read
     /// from the filesystem at runtime.  Cargo sets `OUT_DIR` during build
     /// and test runs but never for an installed binary — an `IconSet::load`

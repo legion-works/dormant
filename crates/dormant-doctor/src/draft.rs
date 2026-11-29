@@ -628,6 +628,17 @@ mod tests {
         assert_eq!(env.desktop, "KDE");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn collect_env_keeps_the_linux_kernel_release() {
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+        assert_eq!(
+            collect_env().kernel_release,
+            kernel.trim(),
+            "a Linux bug draft must retain the kernel release"
+        );
+    }
+
     // ── build_display_inventory ─────────────────────────────────────────────
 
     fn sample_display(controllers: Vec<&str>, host: Option<&str>) -> DisplayConfig {

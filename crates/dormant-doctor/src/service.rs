@@ -747,6 +747,36 @@ mod tests {
             && !c.name.starts_with("ha ")));
     }
 
+    #[tokio::test]
+    async fn doctor_reports_each_nonexclusive_sensor_failure() {
+        let cfg = serde_json::from_value(serde_json::json!({
+            "config_version": 1,
+            "sensors": {
+                "desk": {"type": "mqtt", "broker_url": "mqtt://", "topic": "sensors/desk"},
+                "motion": {"type": "ha", "url": "ws://127.0.0.1:0", "entity": "binary_sensor.motion"},
+            },
+        }))
+        .unwrap();
+        let ctl_tx = spawn_fake_engine(empty_snapshot(), None, Arc::new(AtomicUsize::new(0)));
+        let (_config_tx, config_rx) = watch::channel(Arc::new(cfg));
+        let (_creds_tx, creds_rx) = watch::channel(test_creds());
+        let report = DoctorService::new(ctl_tx, config_rx, creds_rx).run().await;
+        for (name, subject, detail) in [
+            ("mqtt desk", "desk", "invalid broker_url"),
+            ("ha motion", "motion", "no ha_token configured"),
+        ] {
+            let check = report
+                .checks
+                .iter()
+                .find(|check| check.name == name)
+                .unwrap_or_else(|| panic!("doctor dropped the network probe for {name}"));
+            assert_eq!(check.status, CheckStatus::Fail);
+            assert_eq!(check.category.as_deref(), Some("sensor"));
+            assert_eq!(check.subject.as_deref(), Some(subject));
+            assert!(check.detail.as_deref().unwrap().contains(detail));
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn render_health_does_not_imply_controller_attempts() {
         use dormant_core::rules::{ControllerHealth, ControllerRole, RENDER_HEALTH_ROW};

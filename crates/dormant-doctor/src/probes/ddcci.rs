@@ -782,4 +782,42 @@ mod tests {
 
         assert_eq!(outcome, DdcutilOutcome::TimedOut);
     }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn real_ddcutil_does_not_report_a_spawn_error_as_not_installed() {
+        let directory = tempfile::tempdir().unwrap();
+        let outcome = RealDdcutil::at(directory.path())
+            .detect_brief(Duration::from_secs(5))
+            .await;
+
+        assert!(
+            matches!(outcome, DdcutilOutcome::SpawnError(_)),
+            "a path that exists but cannot execute must report a spawn error, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn ddcutil_disagrees_on_nonzero_exit_or_invalid_display() {
+        let nonzero = DdcutilOutcome::Completed {
+            success: false,
+            stdout: "Display 1\n".into(),
+            stderr: String::new(),
+        };
+        let invalid = DdcutilOutcome::Completed {
+            success: true,
+            stdout: "Display 1\n".into(),
+            stderr: "Invalid display".into(),
+        };
+
+        assert_eq!(
+            format_second_opinion(&nonzero),
+            "ddcutil disagreement (exit nonzero): 1 display(s) detected"
+        );
+        assert_eq!(
+            format_second_opinion(&invalid),
+            "ddcutil disagreement (exit 0): 1 display(s) detected"
+        );
+    }
 }

@@ -52,7 +52,7 @@ async fn probe_usb_with_observer(
     let mut total_frames = 0usize;
     let mut last_state: Option<SensorState> = None;
 
-    while tokio::time::Instant::now() < deadline {
+    while super::before_deadline(tokio::time::Instant::now(), deadline) {
         let timeout = deadline - tokio::time::Instant::now();
         let result = tokio::time::timeout(timeout, stream.read(&mut buf)).await;
 

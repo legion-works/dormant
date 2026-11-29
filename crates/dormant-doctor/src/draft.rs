@@ -628,6 +628,17 @@ mod tests {
         assert_eq!(env.desktop, "KDE");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn collect_env_keeps_the_linux_kernel_release() {
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+        assert_eq!(
+            collect_env().kernel_release,
+            kernel.trim(),
+            "a Linux bug draft must retain the kernel release"
+        );
+    }
+
     // ── build_display_inventory ─────────────────────────────────────────────
 
     fn sample_display(controllers: Vec<&str>, host: Option<&str>) -> DisplayConfig {
@@ -714,6 +725,20 @@ mod tests {
         // 2026-07-18T00:00:00Z = 1784332800
         let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_784_332_800);
         assert_eq!(format_date_ymd(t), "2026-07-18");
+    }
+
+    #[test]
+    fn format_date_ymd_obeys_gregorian_century_rules() {
+        assert_eq!(
+            format_date_ymd(std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_107_542_400)),
+            "2100-03-01",
+            "2100 is not a leap year"
+        );
+        assert_eq!(
+            format_date_ymd(std::time::UNIX_EPOCH + std::time::Duration::from_secs(951_782_400)),
+            "2000-02-29",
+            "2000 is a leap year"
+        );
     }
 
     // ── render_bug_draft / render_feature_draft ─────────────────────────────
@@ -1025,6 +1050,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn threshold_length_mqtt_username_is_redacted_once() {
+        let cfg = config_with_displays(IndexMap::new());
+        let mut creds = Credentials::default();
+        creds.mqtt.insert(
+            "tcp://localhost:1883".into(),
+            dormant_core::config::schema::MqttCredential {
+                username: "reda".into(),
+                password: "fake".into(),
+            },
+        );
+        let set = SecretSet::collect(&cfg, &creds, None);
+        assert_eq!(
+            redact(&set, "rejected user 'reda'"),
+            "rejected user '[redacted]'",
+            "a second copy of a username must not redact the replacement marker"
+        );
+    }
+
     struct TestConsent {
         token: String,
         ids: Vec<String>,
@@ -1086,6 +1130,15 @@ mod tests {
         // Not IPv4-shaped (three dot-separated groups, one 4-digit group).
         let out = scrub_ipv4_literals("version 1.88.2024 released");
         assert_eq!(out, "version 1.88.2024 released");
+    }
+
+    #[test]
+    fn scrub_ipv4_literals_does_not_accept_empty_octets() {
+        assert_eq!(
+            scrub_ipv4_literals("version 1..2.3"),
+            "version 1..2.3",
+            "empty octets are not IP addresses"
+        );
     }
 
     #[test]

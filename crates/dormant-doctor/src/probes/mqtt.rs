@@ -56,7 +56,7 @@ pub(crate) async fn probe_mqtt_one(
     // Track the credential lookup result for auth-failure detail.
     let credential_lookup = creds.mqtt.get(&cfg.broker_url);
 
-    while tokio::time::Instant::now() < deadline {
+    while super::before_deadline(tokio::time::Instant::now(), deadline) {
         let timeout = deadline - tokio::time::Instant::now();
         let result = tokio::time::timeout(timeout, eventloop.poll()).await;
 
@@ -219,7 +219,10 @@ fn not_authorized_detail(broker_url: &str, credential: Option<&MqttCredential>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::ProbeStatus;
     use indexmap::IndexMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
 
     #[test]
     fn broker_connection_failure_has_no_hint_off_macos() {
@@ -270,6 +273,99 @@ mod tests {
             availability_payload_online: "online".into(),
             availability_payload_offline: "offline".into(),
         }
+    }
+
+    async fn read_mqtt_request(stream: &mut TcpStream, header: u8) -> std::io::Result<Vec<u8>> {
+        let actual = stream.read_u8().await?;
+        if actual != header {
+            return Err(std::io::Error::other(format!(
+                "expected MQTT header {header:#04x}, got {actual:#04x}"
+            )));
+        }
+        let size = stream.read_u8().await?;
+        let mut body = vec![0; usize::from(size)];
+        stream.read_exact(&mut body).await?;
+        Ok(body)
+    }
+
+    async fn probe_loopback_broker(publishes: &[(bool, &str)]) -> ProbeResult {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = test_mqtt_cfg(format!("mqtt://{}", listener.local_addr().unwrap()));
+        let broker = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_mqtt_request(&mut stream, 0x10).await.unwrap();
+            stream.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+            let subscribe = read_mqtt_request(&mut stream, 0x82).await.unwrap();
+            let [id_high, id_low] = subscribe[..2].try_into().unwrap();
+            let mut response = vec![0x90, 3, id_high, id_low, 1];
+            for &(retained, payload) in publishes {
+                let topic = cfg.topic.as_bytes();
+                let topic_len = u16::try_from(topic.len()).unwrap().to_be_bytes();
+                let body_len = u8::try_from(2 + topic.len() + payload.len()).unwrap();
+                response.extend([0x30 | u8::from(retained), body_len]);
+                response.extend(topic_len);
+                response.extend(topic);
+                response.extend(payload.as_bytes());
+            }
+            stream.write_all(&response).await.unwrap();
+            std::future::pending::<()>().await;
+        };
+
+        let creds = Credentials::default();
+        tokio::select! {
+            result = probe_mqtt_one("desk", &cfg, &creds) => result,
+            () = broker => unreachable!(),
+        }
+    }
+
+    #[tokio::test]
+    async fn mqtt_retained_only_topic_is_not_a_pass() {
+        let result = probe_loopback_broker(&[(true, r#"{"occupancy":"OFF"}"#)]).await;
+
+        assert_eq!(
+            result.status,
+            ProbeStatus::Skip,
+            "retained data is not live"
+        );
+        assert!(result.detail.contains("retained value 'absent'"));
+    }
+
+    #[tokio::test]
+    async fn mqtt_live_publish_supersedes_retained_state() {
+        let result = probe_loopback_broker(&[
+            (true, r#"{"occupancy":"OFF"}"#),
+            (false, r#"{"occupancy":"ON"}"#),
+        ])
+        .await;
+
+        assert_eq!(result.status, ProbeStatus::Pass, "live publish must pass");
+        assert!(result.detail.contains("present (observed live)"));
+    }
+
+    #[tokio::test]
+    async fn mqtt_probe_all_skips_empty_config_and_reports_bad_broker() {
+        use dormant_core::config::schema::{Config, SensorConfig};
+
+        let mut cfg: Config = serde_json::from_str(r#"{"config_version":1}"#).unwrap();
+        let creds = Credentials::default();
+        let results = probe_mqtt_all(&cfg, &creds).await;
+        assert_eq!(
+            results,
+            [ProbeResult::skip("mqtt", "no MQTT sensors configured")],
+            "an empty sensor list must produce one MQTT skip"
+        );
+
+        cfg.sensors
+            .insert("desk".into(), SensorConfig::Mqtt(test_mqtt_cfg("mqtt://")));
+        let results = probe_mqtt_all(&cfg, &creds).await;
+        assert_eq!(
+            results.len(),
+            1,
+            "only the configured sensor must be reported"
+        );
+        assert_eq!(results[0].name, "mqtt desk");
+        assert_eq!(results[0].status, ProbeStatus::Fail);
+        assert!(results[0].detail.contains("invalid broker_url"));
     }
 
     // ── classify ───────────────────────────────────────────────────────────────

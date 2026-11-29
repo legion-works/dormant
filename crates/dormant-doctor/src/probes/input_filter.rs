@@ -9,7 +9,7 @@
 //! returns a `NotSupported` stub so `dormantctl doctor input-filter`
 //! reports honestly rather than panicking or silently hiding.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::types::ProbeResult;
 
@@ -44,7 +44,7 @@ pub fn probe_input_filter(ignore_devices: Option<&[String]>) -> ProbeResult {
         );
     }
 
-    probe_event_nodes(globs, live_enumerator)
+    probe_event_nodes(globs, || live_enumerator(Path::new("/dev/input")))
 }
 
 // ── Node list: (path, openable) — injected by tests via the enumerator ──────
@@ -111,10 +111,10 @@ fn probe_node_list(globs: &[String], nodes: &NodeList) -> ProbeResult {
 // ── Linux: live enumeration via File::open ──────────────────────────────────
 
 #[cfg(target_os = "linux")]
-fn live_enumerator() -> NodeList {
+fn live_enumerator(path: &Path) -> NodeList {
     let mut nodes: NodeList = Vec::new();
 
-    let Ok(dir) = std::fs::read_dir("/dev/input") else {
+    let Ok(dir) = std::fs::read_dir(path) else {
         return nodes; // unreadable directory → empty list → Fail above
     };
 
@@ -140,7 +140,7 @@ fn live_enumerator() -> NodeList {
 // ── macOS stub (CGEventTap / Accessibility check) ──────────────────────────
 
 #[cfg(target_os = "macos")]
-fn live_enumerator() -> NodeList {
+fn live_enumerator(_path: &Path) -> NodeList {
     Vec::new()
 }
 
@@ -199,7 +199,7 @@ fn macos_check_accessibility() -> bool {
 // ── Non-Linux, non-macOS stub ──────────────────────────────────────────────
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn live_enumerator() -> NodeList {
+fn live_enumerator(_path: &Path) -> NodeList {
     Vec::new()
 }
 
@@ -387,6 +387,21 @@ mod tests {
             result.detail.contains("no /dev/input/event* nodes found"),
             "detail must mention missing nodes; got: {}",
             result.detail,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_enumerator_includes_event_nodes_but_not_other_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let event = dir.path().join("event0");
+        std::fs::write(&event, b"").unwrap();
+        std::fs::write(dir.path().join("mouse0"), b"").unwrap();
+
+        assert_eq!(
+            live_enumerator(dir.path()),
+            [(event, true)],
+            "only the readable event node must be reported"
         );
     }
 }

@@ -54,7 +54,7 @@ pub(crate) async fn probe_ha_one(id: &str, cfg: &HaSensorCfg, creds: &Credential
     let mut found_state: Option<SensorState> = None;
     let mut auth_failure: Option<String> = None;
 
-    while tokio::time::Instant::now() < deadline {
+    while super::before_deadline(tokio::time::Instant::now(), deadline) {
         let timeout = deadline - tokio::time::Instant::now();
         let msg = tokio::time::timeout(timeout, read.next()).await;
 
@@ -131,6 +131,116 @@ fn classify_state(name: impl Into<String>, entity: &str, state: SensorState) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::ProbeStatus;
+    use serde_json::json;
+    use tokio::net::TcpListener;
+
+    async fn probe_loopback_ha(auth_reply: &str, initial_state: Option<&str>) -> ProbeResult {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = HaSensorCfg {
+            url: format!("ws://{}/api/websocket", listener.local_addr().unwrap()),
+            entity: "binary_sensor.motion".into(),
+            kind: dormant_core::config::schema::SensorKind::Presence,
+            hold_time: None,
+            stale_timeout: None,
+        };
+        let creds = Credentials {
+            ha_token: Some("test-token".into()),
+            ..Credentials::default()
+        };
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.send(Message::Text(r#"{"type":"auth_required"}"#.into()))
+                .await
+                .unwrap();
+            let auth = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let auth: serde_json::Value = serde_json::from_str(&auth).unwrap();
+            assert_eq!(auth, json!({"type": "auth", "access_token": "test-token"}));
+            ws.send(Message::Text(auth_reply.into())).await.unwrap();
+            if let Some(state) = initial_state {
+                let subscribe = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let subscribe: serde_json::Value = serde_json::from_str(&subscribe).unwrap();
+                assert_eq!(subscribe["type"], "subscribe_entities");
+                assert_eq!(subscribe["entity_ids"], json!([cfg.entity]));
+                ws.send(Message::Text(
+                    json!({
+                        "id": subscribe["id"],
+                        "type": "event",
+                        "event": {"a": {(&cfg.entity): {"s": state}}},
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(5), probe_ha_one("motion", &cfg, &creds)) => {
+                result.expect("HA probe must return after a conclusive WebSocket reply")
+            }
+            () = server => unreachable!(),
+        }
+    }
+
+    #[tokio::test]
+    async fn ha_probe_fails_for_unavailable_entity_from_websocket() {
+        let result = probe_loopback_ha(r#"{"type":"auth_ok"}"#, Some("unavailable")).await;
+
+        assert_eq!(result.status, ProbeStatus::Fail, "HA entity is unavailable");
+        assert_eq!(
+            result.detail,
+            "entity 'binary_sensor.motion' reports unavailable/unknown to HA"
+        );
+    }
+
+    #[tokio::test]
+    async fn ha_probe_auth_rejection_tells_operator_to_check_token() {
+        let result = probe_loopback_ha(
+            r#"{"type":"auth_invalid","message":"Invalid password"}"#,
+            None,
+        )
+        .await;
+
+        assert_eq!(result.status, ProbeStatus::Fail);
+        assert!(
+            result.detail.ends_with("(check ha_token)"),
+            "expected HA token hint, got {}",
+            result.detail
+        );
+    }
+
+    #[tokio::test]
+    async fn ha_probe_all_skips_empty_config_and_reports_missing_token() {
+        let mut cfg = serde_json::from_str(r#"{"config_version":1}"#).unwrap();
+        let creds = Credentials::default();
+        let results = probe_ha_all(&cfg, &creds).await;
+        assert_eq!(
+            results,
+            [ProbeResult::skip("ha", "no HA sensors configured")],
+            "an empty sensor list must produce one HA skip"
+        );
+
+        cfg.sensors.insert(
+            "motion".into(),
+            serde_json::from_value(json!({
+                "type": "ha",
+                "url": "ws://127.0.0.1:0/api/websocket",
+                "entity": "binary_sensor.motion",
+            }))
+            .unwrap(),
+        );
+        let results = probe_ha_all(&cfg, &creds).await;
+        assert_eq!(
+            results,
+            [ProbeResult::fail(
+                "ha motion",
+                "no ha_token configured in credentials"
+            )]
+        );
+    }
 
     /// Test that the HA probe's message-handling path works with canned
     /// messages (same pattern as `HaProtocol` tests).

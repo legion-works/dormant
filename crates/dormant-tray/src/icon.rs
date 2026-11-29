@@ -570,6 +570,35 @@ mod tests {
         assert_eq!(pix[0..4], [255, 200, 100, 50]);
     }
 
+    #[test]
+    fn failure_badge_has_a_stem_dot_and_empty_border() {
+        let cases = [
+            (18, 11..16, 13..14, 12..13, 13..14),
+            (22, 14..20, 16..17, 15..16, 17..18),
+            (24, 14..21, 17..18, 15..17, 18..19),
+            (32, 19..29, 23..25, 20..24, 25..27),
+            (48, 26..43, 32..36, 28..35, 36..40),
+        ];
+        for (size, fill, cols, stem, dot) in cases {
+            let mut pixels = vec![0; size * size * 4];
+            draw_failure_badge(&mut pixels, u32::try_from(size).unwrap());
+            for (idx, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                let (x, y) = (idx % size, idx / size);
+                let expected = if cols.contains(&x) && (stem.contains(&y) || dot.contains(&y)) {
+                    [255; 4]
+                } else if fill.contains(&x) && fill.contains(&y) {
+                    argb(255, 229, 57, 53)
+                } else {
+                    [0; 4]
+                };
+                assert_eq!(
+                    *pixel, expected,
+                    "wrong {size}px failure badge pixel ({x}, {y})"
+                );
+            }
+        }
+    }
+
     /// Icon blobs must be baked into the binary at compile time, not read
     /// from the filesystem at runtime.  Cargo sets `OUT_DIR` during build
     /// and test runs but never for an installed binary — an `IconSet::load`

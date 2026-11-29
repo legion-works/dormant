@@ -1671,7 +1671,12 @@ fn validate_display_with_input_source_readers(
                 detail: format!("display '{display_id}' output_panel must not be empty"),
             });
         }
-        if dc.output.is_none() && dc.compositor_output.is_none() {
+        if dc.compositor_output.is_none()
+            && dc
+                .output
+                .as_deref()
+                .is_none_or(|output| output.trim().is_empty())
+        {
             errors.push(ValidationError {
                 what: crate::error::E_CONFIG_INVALID.into(),
                 detail: format!(

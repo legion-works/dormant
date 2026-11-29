@@ -9166,6 +9166,10 @@ mod generation_router_tests {
         let (old_tx, _old_rx) = mpsc::channel(1);
         let router = Arc::new(GenerationRouter::new(old_tx));
         router.pause().await;
+        assert!(
+            router.current().await.is_none(),
+            "reload must detach the old control route before draining it"
+        );
         let cancel = CancellationToken::new();
         let (front_tx, front_rx) = mpsc::channel(1);
         let forwarder = tokio::spawn(forward_ctl(front_rx, router.clone(), cancel.clone()));

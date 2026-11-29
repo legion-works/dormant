@@ -2983,6 +2983,54 @@ mod tests {
             .expect("mock WS server task panicked");
     }
 
+    #[tokio::test]
+    async fn websocket_reader_reports_heartbeat_then_peer_disconnect() {
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (heartbeat, send_heartbeat) = oneshot::channel();
+        let (disconnect, wait_to_disconnect) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+            send_heartbeat.await.unwrap();
+            ws.send(Message::Text("heartbeat".into())).await.unwrap();
+            wait_to_disconnect.await.unwrap();
+            drop(ws);
+        });
+
+        let transport = RealTvTransport::for_test(port);
+        transport
+            .send_key("127.0.0.1", "test-token", KEY_RETURN)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let (alive, ()) = tokio::join!(
+            biased;
+            transport.socket_alive_after_send(deadline),
+            async { heartbeat.send(()).unwrap() },
+        );
+        assert!(alive, "a frame after the key must confirm socket liveness");
+
+        disconnect.send(()).unwrap();
+        server.await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let closed = timeout(
+            Duration::from_secs(2),
+            transport.socket_alive_after_send(deadline),
+        )
+        .await;
+        assert_eq!(
+            closed.ok(),
+            Some(false),
+            "a peer close must end liveness checking before the deadline"
+        );
+    }
+
     // ── Reconnect on send failure ────────────────────────────────────────────
 
     /// The reconnect-on-send-failure path in `ws_send_with_retry`:

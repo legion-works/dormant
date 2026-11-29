@@ -2142,6 +2142,35 @@ mod tests {
         String::from_utf8(bytes).unwrap_or_default()
     }
 
+    #[tokio::test]
+    async fn panel_readback_is_skipped_when_blanked_but_used_during_grace() {
+        let display = DisplayId("mon".into());
+        let sink = dormant_core::fakes::ExerciseSink::new();
+        let readback = PanelState {
+            brightness: Some(34),
+            ..PanelState::default()
+        };
+        sink.push_read_state(Some(readback.clone()));
+        let sink: Arc<dyn CommandSink> = Arc::new(sink);
+        let executors = HashMap::from([(display.clone(), sink)]);
+        let cfg = WearConfig::default();
+
+        let blanked =
+            collect_samples(&snapshot_with(&display, "blanked", None), &executors, &cfg).await;
+        assert_eq!(
+            blanked.get(&display),
+            Some(&None),
+            "a blanked display must not read brightness"
+        );
+        let grace =
+            collect_samples(&snapshot_with(&display, "grace", None), &executors, &cfg).await;
+        assert_eq!(
+            grace.get(&display),
+            Some(&Some(readback)),
+            "a display in grace must use its controller readback"
+        );
+    }
+
     #[test]
     fn active_phase_attributes_with_read_brightness() {
         let display = DisplayId("mon".into());

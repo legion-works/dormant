@@ -428,6 +428,27 @@ pub(crate) async fn sleep_or_cancel(dur: Duration, cancel: &CancellationToken) -
 
 // ── Wayland idle source ────────────────────────────────────────────────────────
 
+#[cfg(target_os = "linux")]
+fn wayland_connector()
+-> impl FnOnce() -> Result<wayland_client::Connection, wayland_client::ConnectError> {
+    #[cfg(test)]
+    let supplied = wayland_tests::WAYLAND_PEER
+        .try_with(|connections| connections.borrow_mut().pop_front())
+        .map(Option::flatten)
+        .ok();
+    move || {
+        #[cfg(test)]
+        if let Some(connection) = supplied {
+            return connection.ok_or(wayland_client::ConnectError::NoCompositor);
+        }
+        wayland_client::Connection::connect_to_env()
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "idle_wayland_tests.rs"]
+mod wayland_tests;
+
 /// Connects to the compositor's `ext_idle_notifier_v1` global and listens for
 /// `idled` / `resumed` events. The Wayland event loop runs in a blocking thread;
 /// idled → inactive (not inhibited), resumed → active (inhibited).
@@ -478,7 +499,7 @@ fn check_wayland_available() -> Result<bool, Box<dyn std::error::Error>> {
         protocol::{wl_registry, wl_seat},
     };
 
-    let conn = Connection::connect_to_env()?;
+    let conn = wayland_connector()()?;
     let mut event_queue = conn.new_event_queue();
     let display = conn.display();
     let _registry = display.get_registry(&event_queue.handle(), ());
@@ -686,14 +707,15 @@ async fn wayland_run(
         let cancel_flag = Arc::new(AtomicBool::new(false));
 
         let cancel_flag_clone = Arc::clone(&cancel_flag);
+        let connect = wayland_connector();
         let wl_handle = tokio::task::spawn_blocking::<_, Result<(), String>>(move || {
             use rustix::event::{PollFd, PollFlags, poll};
             use rustix::time::Timespec;
             use wayland_client::Proxy as _;
-            use wayland_client::{Connection, globals::registry_queue_init, protocol::wl_seat};
+            use wayland_client::{globals::registry_queue_init, protocol::wl_seat};
             use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::ExtIdleNotifierV1;
 
-            let conn = Connection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?;
+            let conn = connect().map_err(|e| format!("wayland connect: {e}"))?;
 
             let (globals, mut event_queue) = registry_queue_init::<WlState>(&conn)
                 .map_err(|e| format!("wayland registry: {e}"))?;

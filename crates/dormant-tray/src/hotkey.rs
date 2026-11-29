@@ -459,6 +459,16 @@ mod tests {
         assert_eq!(tracker.update(None), Some(ResolvedHotkeyStatus::Disabled));
     }
 
+    #[test]
+    fn accelerator_display_preserves_configured_shortcut() {
+        let accelerator = Accelerator::parse("Meta+F12").unwrap();
+        assert_eq!(
+            accelerator.to_string(),
+            "Meta+F12",
+            "registration diagnostics must identify the configured shortcut"
+        );
+    }
+
     fn has_enabled_switch(entries: &[MenuEntry]) -> bool {
         entries.iter().any(|entry| match entry {
             MenuEntry::Action { label, enabled, .. } => label == "Switch to here" && *enabled,

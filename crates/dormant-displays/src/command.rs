@@ -4,20 +4,16 @@
 //! controller is configured; a missing binary or non-zero exit surfaces at use
 //! as a `E_DISPLAY_IO` `CmdFailure`.
 //!
-//! Both blank and wake invocations are wrapped in
-//! [`tokio::time::timeout`] using `DisplayConfig::command_timeout` so that a
-//! hung command cannot wedge the executor's bounded retry burst.
+//! The shell and its stderr drain share `DisplayConfig::command_timeout`.
 //!
 //! ## Why a concurrent stderr drain
 //!
 //! The OS pipe buffer for a child's stderr is finite (~64 KiB on Linux). A
 //! command that writes more than that without anyone reading the read end
 //! blocks on `write(2)`, which means `child.wait()` never observes the exit
-//! and the executor's timeout fires for an otherwise-successful command. We
-//! drain stderr on a separate task while the main task awaits `child.wait()`
-//! — the kernel pipe stays below capacity, the child exits promptly, and the
-//! drain task observes EOF and returns. The drain task bounds its in-memory
-//! buffer to the last 4 KiB so a 1 GiB flood cannot OOM the daemon.
+//! and the executor's timeout fires for an otherwise-successful command.
+//! The drain task reads stderr while the main task waits for the shell to exit.
+//! The drain task keeps only the last 4 KiB to limit memory use.
 //!
 //! On timeout, the child is killed explicitly via `start_kill()` (not just
 //! `kill_on_drop`) so the failure surface is identical whether or not the
@@ -100,10 +96,6 @@ impl CommandController {
                 error: format!("{E_DISPLAY_IO}: spawn failed: {e}"),
             })?;
 
-        // Pull stderr out so the drain task owns it; the main task keeps the
-        // Child for wait/kill. If we couldn't get the pipe (e.g. spawn
-        // configured stderr differently), proceed without a drain — the
-        // existing single-thread drain path would also block on overflow.
         let stderr = child.stderr.take();
 
         let stderr_buf: Arc<StdMutex<Vec<u8>>> = Arc::new(StdMutex::new(Vec::new()));
@@ -111,33 +103,33 @@ impl CommandController {
         let drain_handle = stderr.map(|mut stderr_pipe| {
             let buf = Arc::clone(&stderr_buf);
             tokio::spawn(async move {
-                let mut local: Vec<u8> = Vec::new();
                 let mut chunk = [0u8; 1024];
                 loop {
                     match tokio::io::AsyncReadExt::read(&mut stderr_pipe, &mut chunk).await {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            local.extend_from_slice(&chunk[..n]);
-                            // Bound the buffer to the last STDERR_DRAIN_CAP
-                            // bytes — the tail is what carries the diagnostic.
-                            cap_stderr_tail(&mut local);
+                            // Keep the tail before `EOF` for the error message.
+                            if let Ok(mut tail) = buf.lock() {
+                                tail.extend_from_slice(&chunk[..n]);
+                                cap_stderr_tail(&mut tail);
+                            }
                         }
                     }
-                }
-                if let Ok(mut g) = buf.lock() {
-                    *g = local;
                 }
             })
         });
 
+        let start = tokio::time::Instant::now();
         let wait_outcome = tokio::time::timeout(self.timeout, child.wait()).await;
 
         match wait_outcome {
             Ok(Ok(status)) => {
-                // Drain task will hit EOF on its next read; await it so the
-                // buffer is populated before we slice the tail.
-                if let Some(h) = drain_handle {
-                    let _ = h.await;
+                // A descendant can keep the pipe open after the shell exits.
+                if let Some(mut h) = drain_handle {
+                    let remaining = self.timeout.saturating_sub(start.elapsed());
+                    if tokio::time::timeout(remaining, &mut h).await.is_err() {
+                        h.abort();
+                    }
                 }
                 let stderr_bytes = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
                 let stderr_tail = truncate_utf8(&stderr_bytes, STDERR_TAIL);
@@ -171,10 +163,7 @@ impl CommandController {
                 let _ = child.start_kill();
                 let _ = child.wait().await;
                 if let Some(h) = drain_handle {
-                    // Killing the child closes its stderr fd; the drain task
-                    // will then see EOF and exit. Give it a chance to finish
-                    // so we don't leak the task.
-                    let _ = h.await;
+                    h.abort();
                 }
                 Err(CmdFailure {
                     controller: Self::NAME.to_string(),
@@ -397,6 +386,47 @@ mod tests {
         let err = c.blank(BlankMode::PowerOff).await.unwrap_err();
         assert!(err.error.starts_with(E_DISPLAY_IO));
         assert!(err.error.contains("timeout"));
+    }
+
+    #[cfg(unix)]
+    async fn run_wake_with_inherited_stderr(command: &str) -> Result<(), CmdFailure> {
+        let timeout = Duration::from_millis(250);
+        let controller = CommandController::new(
+            shell::ok(),
+            command.into(),
+            vec![BlankMode::PowerOff],
+            timeout,
+        );
+        tokio::time::timeout(timeout + Duration::from_millis(500), controller.wake())
+            .await
+            .expect("wake must return by its deadline even when a descendant holds stderr open")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wake_timeout_does_not_wait_for_inherited_stderr() {
+        let failure = run_wake_with_inherited_stderr("sleep 4 & wait")
+            .await
+            .unwrap_err();
+        assert!(failure.error.contains("timeout"), "{failure:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wake_success_does_not_wait_for_inherited_stderr() {
+        run_wake_with_inherited_stderr("sleep 4 & exit 0")
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wake_failure_keeps_stderr_without_waiting_for_eof() {
+        let failure = run_wake_with_inherited_stderr("sleep 4 & echo wake-marker >&2; exit 7")
+            .await
+            .unwrap_err();
+        assert!(failure.error.contains("exit code 7"), "{failure:?}");
+        assert!(failure.error.contains("wake-marker"), "{failure:?}");
     }
 
     #[tokio::test]

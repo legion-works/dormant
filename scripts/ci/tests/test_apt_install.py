@@ -42,6 +42,7 @@ def archive_uri(name, content, variant=""):
 
 class AptInstallTests(unittest.TestCase):
     def run_apt_install(self, mode: str, *, cache: str = "", runs: int = 1):
+        step_timeout = "1" if mode in ("update_timeout", "install_timeout") else "60"
         with tempfile.TemporaryDirectory() as directory:
             temp = pathlib.Path(directory)
             fake_sudo = temp / "sudo"
@@ -244,8 +245,11 @@ class AptInstallTests(unittest.TestCase):
                 "APT_LISTS_DIR": str(lists),
                 "APT_ATTEMPTS": "1",
                 "APT_DEB_CACHE_DIR": str(cache_dir) if cache else "",
-                "APT_UPDATE_TIMEOUT": "1",
-                "APT_INSTALL_TIMEOUT": "1",
+                # Timeout modes sleep 2 s against a 1 s budget. Other modes
+                # get a budget a loaded CI runner cannot reach, so they never
+                # time out by accident.
+                "APT_UPDATE_TIMEOUT": step_timeout,
+                "APT_INSTALL_TIMEOUT": step_timeout,
                 "FAKE_SUDO_LOG": str(command_log),
                 "FAKE_APT_ROOT": str(temp),
                 "FAKE_CACHE": cache,

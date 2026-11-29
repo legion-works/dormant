@@ -1649,6 +1649,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn initiator_hooks_select_the_configured_direction_and_phase() {
+        let action = |name: &str| cs::HookAction {
+            command: Some(vec![name.into()]),
+            ..abortable_before_acquire_action()
+        };
+        let hooks = cs::HookSlots {
+            before_acquire: vec![action("before_acquire")],
+            after_acquire: vec![action("after_acquire")],
+            before_release: vec![action("before_release")],
+            after_release: vec![action("after_release")],
+            ..cs::HookSlots::default()
+        };
+        for (direction, phase, expected) in [
+            (Direction::Acquire, Phase::Before, "before_acquire"),
+            (Direction::Acquire, Phase::After, "after_acquire"),
+            (Direction::Release, Phase::Before, "before_release"),
+            (Direction::Release, Phase::After, "after_release"),
+        ] {
+            let selected = slot_for(&hooks, direction, phase);
+            assert_eq!(selected.len(), 1, "expected the {expected} slot");
+            assert_eq!(
+                selected[0].command,
+                Some(vec![expected.into()]),
+                "expected the configured {expected} hook"
+            );
+        }
+    }
+
     /// Build a test handle with the given display config, executor, and
     /// optional front-ctl channel.
     fn build_handle(

@@ -1384,6 +1384,33 @@ mod tests {
     }
 
     #[test]
+    fn sticky_rollback_survives_the_exact_quiet_window_boundary() {
+        let fp = fingerprint_bytes(b"config-a");
+        let now = 1_000_000;
+        let mut state = state_with(vec![
+            entry(now - CRASH_LOOP_WINDOW.as_secs(), fp, 1),
+            entry(now, fp, 2),
+        ]);
+        state.rollback_active = true;
+        state.rolled_back_from = Some(fp);
+
+        let verdict = decide(
+            &state,
+            &HashSet::new(),
+            &lkg(true, true, true),
+            fp,
+            now,
+            true,
+        );
+
+        assert_eq!(
+            verdict.action,
+            Action::ContinueRollback,
+            "sticky rollback must continue until the previous start is older than the window"
+        );
+    }
+
+    #[test]
     fn bytes_changed_clears_and_proceeds() {
         let fp_a = fingerprint_bytes(b"config-a");
         let fp_b = fingerprint_bytes(b"config-b");

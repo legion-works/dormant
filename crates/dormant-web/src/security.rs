@@ -620,6 +620,49 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
+    #[tokio::test]
+    async fn post_and_websocket_apply_browser_origin_policy() {
+        let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080);
+        let (state, _cancel) = test_web_state_with_bind(bind);
+        let router = build_test_router(state);
+        let loopback = Some("http://localhost:8080");
+        let cases = [
+            (Some("cross-site"), loopback, StatusCode::FORBIDDEN),
+            (Some("same-site"), loopback, StatusCode::FORBIDDEN),
+            (Some("same-origin"), loopback, StatusCode::OK),
+            (Some("none"), loopback, StatusCode::OK),
+            (None, loopback, StatusCode::OK),
+            (None, Some("https://example.test"), StatusCode::FORBIDDEN),
+            (None, None, StatusCode::OK),
+        ];
+
+        for (fetch_site, origin, expected) in cases {
+            let post = Request::post("/api/blank").header("Content-Type", "application/json");
+            let upgrade = Request::get("/api/state")
+                .header("Upgrade", "websocket")
+                .header("Connection", "upgrade");
+            for (kind, mut request) in [("POST", post), ("WebSocket upgrade", upgrade)] {
+                request = request.header("Host", "localhost:8080");
+                if let Some(value) = fetch_site {
+                    request = request.header("Sec-Fetch-Site", value);
+                }
+                if let Some(value) = origin {
+                    request = request.header("Origin", value);
+                }
+                let response = router
+                    .clone()
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    expected,
+                    "{kind}: Sec-Fetch-Site={fetch_site:?}, Origin={origin:?}"
+                );
+            }
+        }
+    }
+
     // ── WebSocket upgrade Origin tests ─────────────────────────────────────
 
     #[tokio::test]

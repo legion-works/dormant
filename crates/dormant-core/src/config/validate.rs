@@ -2640,20 +2640,12 @@ fn check_valid<'a>(parent: &mut Vec<&'a str>, remaining: &[&'a str]) -> bool {
         }
     }
 
-    // A segment with only digits after an array-of-tables key is an
-    //    index.  Skip it (parent stays the same) and continue matching child
-    //    keys.  The guard ensures this ONLY fires for source/ladder, not for
-    //    arbitrary numeric segments under non-array tables.
-    if is_array_of_tables_parent(parent)
+    // Array indices do not change the path in the key pattern.
+    is_array_of_tables_parent(parent)
         && segment.chars().all(|c| c.is_ascii_digit())
         && !segment.is_empty()
         && !rest.is_empty()
         && check_valid(parent, rest)
-    {
-        return true;
-    }
-
-    false
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────

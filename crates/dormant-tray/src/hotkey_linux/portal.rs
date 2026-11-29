@@ -428,6 +428,30 @@ mod tests {
     }
 
     #[test]
+    fn portal_response_codes_distinguish_success_cancellation_and_failure() {
+        let response_message = |code: u32| {
+            let values = HashMap::from([("sentinel".to_owned(), OwnedValue::from(42u32))]);
+            zbus::Message::signal(PATH, REQUEST_INTERFACE, "Response")
+                .unwrap()
+                .build(&(code, values))
+                .unwrap()
+        };
+        assert!(
+            decode_response(&response_message(0))
+                .is_ok_and(|values| values.contains_key("sentinel")),
+            "portal response code zero must retain its result values"
+        );
+        assert!(
+            matches!(decode_response(&response_message(1)), Err(HotkeyError::DbusError(error)) if error == "user cancelled"),
+            "portal response code one must report user cancellation"
+        );
+        assert!(
+            matches!(decode_response(&response_message(2)), Err(HotkeyError::DbusError(error)) if error == "portal request failed: response=2"),
+            "portal response code two must report a failure"
+        );
+    }
+
+    #[test]
     fn portal_session_close_targets_xdg_session_interface() {
         assert_eq!(SERVICE, "org.freedesktop.portal.Desktop");
         assert_eq!(SESSION_INTERFACE, "org.freedesktop.portal.Session");

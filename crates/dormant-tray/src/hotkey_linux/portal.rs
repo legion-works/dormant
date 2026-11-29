@@ -377,6 +377,31 @@ mod tests {
     }
 
     #[test]
+    fn named_and_letter_keys_use_portal_accelerator_spelling() {
+        for (configured, expected) in [
+            ("Shift+Enter", "SHIFT+Return"),
+            ("Alt+Backspace", "ALT+BackSpace"),
+            ("Control+PageUp", "CTRL+Page_Up"),
+            ("Super+PageDown", "LOGO+Page_Down"),
+            ("Shift+-", "SHIFT+minus"),
+            ("Meta+A", "LOGO+a"),
+            ("Meta+1", "LOGO+1"),
+        ] {
+            let accelerator = Accelerator::parse(configured).unwrap();
+            assert_eq!(
+                accelerator_string(&accelerator).as_deref().ok(),
+                Some(expected),
+                "the portal must receive {expected} for {configured}"
+            );
+        }
+        let unsupported = Accelerator::parse("Meta+F@").unwrap();
+        assert!(
+            matches!(accelerator_string(&unsupported), Err(HotkeyError::InvalidAccelerator(value)) if value == "Meta+F@"),
+            "portal key names must reject unsupported punctuation"
+        );
+    }
+
+    #[test]
     fn protocol_decodes_string_session_and_uses_preferred_trigger() {
         let mut results = HashMap::new();
         results.insert(

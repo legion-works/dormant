@@ -342,6 +342,32 @@ mod tests {
         assert!(result.detail.contains("present (observed live)"));
     }
 
+    #[tokio::test]
+    async fn mqtt_probe_all_skips_empty_config_and_reports_bad_broker() {
+        use dormant_core::config::schema::{Config, SensorConfig};
+
+        let mut cfg: Config = serde_json::from_str(r#"{"config_version":1}"#).unwrap();
+        let creds = Credentials::default();
+        let results = probe_mqtt_all(&cfg, &creds).await;
+        assert_eq!(
+            results,
+            [ProbeResult::skip("mqtt", "no MQTT sensors configured")],
+            "an empty sensor list must produce one MQTT skip"
+        );
+
+        cfg.sensors
+            .insert("desk".into(), SensorConfig::Mqtt(test_mqtt_cfg("mqtt://")));
+        let results = probe_mqtt_all(&cfg, &creds).await;
+        assert_eq!(
+            results.len(),
+            1,
+            "only the configured sensor must be reported"
+        );
+        assert_eq!(results[0].name, "mqtt desk");
+        assert_eq!(results[0].status, ProbeStatus::Fail);
+        assert!(results[0].detail.contains("invalid broker_url"));
+    }
+
     // ── classify ───────────────────────────────────────────────────────────────
 
     /// Build a `Publish` the way rumqttc hands one to the poll loop.

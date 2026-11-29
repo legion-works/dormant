@@ -2567,6 +2567,7 @@ mod tests {
 
     const HOOK_PROBE_TEST: &str = "hooks::tests::hook_child_probe";
     const DAEMON_PATH_SENTINEL: &str = "/dormant-test-only-sbin:/dormant-test-only-bin";
+    const HOME_SENTINEL: &str = "dormant-test-home";
     const WAYLAND_SENTINEL: &str = "dormant-test-wayland";
     const RUNTIME_SENTINEL: &str = "dormant-test-runtime";
     const LEAK_VAR: &str = "DORMANT_UT_LEAK";
@@ -2633,6 +2634,7 @@ mod tests {
                 let context = ctx_for(Phase::After, Direction::Release).env();
                 let keys = context.iter().map(|(key, _)| key.as_str()).chain([
                     "PATH",
+                    "HOME",
                     "WAYLAND_DISPLAY",
                     "XDG_RUNTIME_DIR",
                     LEAK_VAR,
@@ -2703,6 +2705,7 @@ mod tests {
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..]).env_clear().envs([
             ("PATH", DAEMON_PATH_SENTINEL),
+            ("HOME", HOME_SENTINEL),
             ("WAYLAND_DISPLAY", WAYLAND_SENTINEL),
             ("XDG_RUNTIME_DIR", RUNTIME_SENTINEL),
             (LEAK_VAR, "should-not-appear"),
@@ -3326,6 +3329,16 @@ mod tests {
             env.get("WAYLAND_DISPLAY").map(String::as_str),
             Some(WAYLAND_SENTINEL),
             "WAYLAND_DISPLAY must reach the hook child via the allowlist"
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_child_inherits_daemon_home() {
+        let env = hook_probe_env().await;
+        assert_eq!(
+            env.get("HOME").map(String::as_str),
+            Some(HOME_SENTINEL),
+            "the hook child must inherit the daemon HOME"
         );
     }
 

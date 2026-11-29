@@ -330,6 +330,18 @@ mod tests {
         assert!(result.detail.contains("retained value 'absent'"));
     }
 
+    #[tokio::test]
+    async fn mqtt_live_publish_supersedes_retained_state() {
+        let result = probe_loopback_broker(&[
+            (true, r#"{"occupancy":"OFF"}"#),
+            (false, r#"{"occupancy":"ON"}"#),
+        ])
+        .await;
+
+        assert_eq!(result.status, ProbeStatus::Pass, "live publish must pass");
+        assert!(result.detail.contains("present (observed live)"));
+    }
+
     // ── classify ───────────────────────────────────────────────────────────────
 
     /// Build a `Publish` the way rumqttc hands one to the poll loop.

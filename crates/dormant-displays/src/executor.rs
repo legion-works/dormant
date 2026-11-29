@@ -320,23 +320,23 @@ impl DisplayExecutor {
     /// eligible controllers OR every eligible controller I/O-failed).
     /// Issues `reprobe()` per controller, then re-evaluates
     /// `is_available` + `supported_modes` and retries `blank(mode)`.
-    /// Returns `true` if any controller succeeded (caller short-circuits
-    /// to `Ok(())`), `false` if the chain is still dead (caller
-    /// surfaces the final `Err(CmdFailure)`).
+    /// The caller gets `Ok(true)` if a controller sets the display to `mode`.
+    /// The caller gets `Ok(false)` if no controller sets the display to `mode`.
+    /// The caller gets `Err` if a new request cancels this request.
     ///
     /// Bounded to ONE pass — issue #114's reprobe discipline; the
     /// executor's wake-time retry/backoff is preserved for the
-    /// wake-side recovery. A successful `Ok` updates `health` and
-    /// records the blank owner; an `Err` updates `health` and
-    /// `last_controller` so the final error reflects the chain's
-    /// last-tried controller.
+    /// wake-side recovery. On controller success, the executor updates `health`
+    /// and records the controller as the owner. On a controller error, the
+    /// executor updates `health` and `last_controller`.
     async fn reprobe_blank_pass(
         &self,
         mode: BlankMode,
         health: &mut [ControllerHealth],
         eligible_count: &mut usize,
         last_controller: &mut String,
-    ) -> bool {
+        supersede_token: &CancellationToken,
+    ) -> Result<bool, CmdFailure> {
         tracing::info!(
             event = "executor_reprobe",
             display = %self.display,
@@ -344,7 +344,14 @@ impl DisplayExecutor {
         );
         for (i, controller) in self.chain.iter().enumerate() {
             let _ = controller.reprobe().await;
-            if !controller.is_available().await {
+            let available = controller.is_available().await;
+            if supersede_token.is_cancelled() {
+                return Err(CmdFailure {
+                    controller: "superseded".to_string(),
+                    error: format!("{E_BLANK_FAILED}: superseded by newer request"),
+                });
+            }
+            if !available {
                 continue;
             }
             if !controller.supported_modes().contains(&mode) {
@@ -361,7 +368,7 @@ impl DisplayExecutor {
                         .expect("DisplayExecutor health lock poisoned") = health.to_vec();
                     self.blank_owners
                         .record(&self.display, &self.chain_fingerprint, i);
-                    return true;
+                    return Ok(true);
                 }
                 Err(e) => {
                     health[i].healthy = false;
@@ -377,7 +384,7 @@ impl DisplayExecutor {
                 }
             }
         }
-        false
+        Ok(false)
     }
 }
 
@@ -389,7 +396,7 @@ impl CommandSink for DisplayExecutor {
 
     #[allow(clippy::too_many_lines)]
     async fn blank(&self, mode: BlankMode) -> Result<(), CmdFailure> {
-        let _supersede_token = self.rotate_supersede();
+        let supersede_token = self.rotate_supersede();
 
         let mut last_controller = String::from("none-eligible");
         let mut eligible_count: usize = 0;
@@ -418,7 +425,14 @@ impl CommandSink for DisplayExecutor {
             .collect();
 
         for (i, controller) in self.chain.iter().enumerate() {
-            if !controller.is_available().await {
+            let available = controller.is_available().await;
+            if supersede_token.is_cancelled() {
+                return Err(CmdFailure {
+                    controller: "superseded".to_string(),
+                    error: format!("{E_BLANK_FAILED}: superseded by newer request"),
+                });
+            }
+            if !available {
                 health[i].healthy = false;
                 health[i].detail = Some("controller unavailable".to_string());
                 continue;
@@ -474,8 +488,14 @@ impl CommandSink for DisplayExecutor {
         // path is preserved.
         if (eligible_count == 0 || any_eligible_failed)
             && self
-                .reprobe_blank_pass(mode, &mut health, &mut eligible_count, &mut last_controller)
-                .await
+                .reprobe_blank_pass(
+                    mode,
+                    &mut health,
+                    &mut eligible_count,
+                    &mut last_controller,
+                    &supersede_token,
+                )
+                .await?
         {
             return Ok(());
         }
@@ -527,7 +547,14 @@ impl CommandSink for DisplayExecutor {
             // Ownership is stronger than probe availability: the owner is
             // attempted regardless of `is_available()`. Non-owner
             // candidates are still gated as before.
-            if !is_owner_attempt && !controller.is_available().await {
+            let available = is_owner_attempt || controller.is_available().await;
+            if supersede_token.is_cancelled() {
+                return Err(CmdFailure {
+                    controller: "superseded".to_string(),
+                    error: format!("{E_WAKE_FAILED}: superseded by blank"),
+                });
+            }
+            if !available {
                 continue;
             }
             if controller.wake().await.is_ok() {
@@ -659,7 +686,14 @@ impl CommandSink for DisplayExecutor {
                 // Ownership is stronger than probe availability: the owner
                 // is attempted regardless of `is_available()`. Non-owner
                 // candidates are still gated as before.
-                if !is_owner_attempt && !controller.is_available().await {
+                let available = is_owner_attempt || controller.is_available().await;
+                if supersede_token.is_cancelled() {
+                    return Err(CmdFailure {
+                        controller: "superseded".to_string(),
+                        error: format!("{E_WAKE_FAILED}: superseded by blank"),
+                    });
+                }
+                if !available {
                     health[i].healthy = false;
                     health[i].detail = Some("controller unavailable".to_string());
                     continue;
@@ -982,7 +1016,9 @@ mod tests {
     use dormant_core::config::schema::DisplayConfig;
     use dormant_core::wear::PanelType;
     use std::collections::VecDeque;
+    use std::future::Future;
     use std::sync::Arc;
+    use tokio::sync::Notify;
 
     #[test]
     fn wake_order_discards_an_owner_at_the_chain_length() {
@@ -1005,10 +1041,17 @@ mod tests {
     }
 
     #[derive(Default)]
+    struct AvailabilityGate {
+        entered: Notify,
+        release: Notify,
+    }
+
+    #[derive(Default)]
     struct FakeInner {
         last_power_on: Option<tokio::time::Instant>,
         modes: Vec<BlankMode>,
         available: bool,
+        availability_gates: VecDeque<Option<Arc<AvailabilityGate>>>,
         /// Scripted `probe()` result.  `None` → default `Ok(())`.
         probe_result: Option<Result<(), DormantError>>,
         blank_results: VecDeque<Result<(), CmdFailure>>,
@@ -1055,6 +1098,16 @@ mod tests {
 
         fn set_available(&self, v: bool) {
             self.inner.lock().unwrap().available = v;
+        }
+
+        fn pause_availability_after(&self, skip: usize) -> Arc<AvailabilityGate> {
+            let gate = Arc::new(AvailabilityGate::default());
+            let mut inner = self.inner.lock().unwrap();
+            inner
+                .availability_gates
+                .extend(std::iter::repeat_n(None, skip));
+            inner.availability_gates.push_back(Some(Arc::clone(&gate)));
+            gate
         }
 
         fn set_probe_result(&self, r: Result<(), DormantError>) {
@@ -1208,9 +1261,16 @@ mod tests {
         }
 
         async fn is_available(&self) -> bool {
-            let mut g = self.inner.lock().unwrap();
-            g.log.push((self.name.to_string(), "is_available"));
-            g.available
+            let (available, gate) = {
+                let mut g = self.inner.lock().unwrap();
+                g.log.push((self.name.to_string(), "is_available"));
+                (g.available, g.availability_gates.pop_front().flatten())
+            };
+            if let Some(gate) = gate {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+            }
+            available
         }
 
         async fn blank(&self, _mode: BlankMode) -> Result<(), CmdFailure> {
@@ -2483,6 +2543,82 @@ mod tests {
         assert!(err.error.contains("superseded by blank"));
         assert_eq!(exec.blank_owner_for_test(), Some(1));
         assert_eq!(b.count_op("wake"), 0);
+    }
+
+    async fn supersede_during_availability(
+        gate: &AvailabilityGate,
+        stale: impl Future<Output = Result<(), CmdFailure>>,
+        superseding: impl Future<Output = Result<(), CmdFailure>>,
+    ) -> Result<(), CmdFailure> {
+        let finish_superseding = async {
+            gate.entered.notified().await;
+            superseding.await.unwrap();
+            gate.release.notify_one();
+        };
+        let (stale_result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(stale, finish_superseding)
+        })
+        .await
+        .expect("superseding request must finish before releasing the old availability check");
+        stale_result
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blank_during_wake_availability_prevents_stale_wake() {
+        let a = FakeController::new("A", vec![BlankMode::PowerOff]);
+        let gate = a.pause_availability_after(0);
+        let (exec, _) = executor_with(vec![a.clone()], default_retry());
+
+        let result =
+            supersede_during_availability(&gate, exec.wake(), exec.blank(BlankMode::PowerOff))
+                .await;
+        assert_eq!(a.count_op("wake"), 0, "must not call the stale wake");
+        assert_eq!(result.unwrap_err().controller, "superseded");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blank_during_wake_once_availability_prevents_stale_wake() {
+        let a = FakeController::new("A", vec![BlankMode::PowerOff]);
+        let gate = a.pause_availability_after(0);
+        let (exec, _) = executor_with(vec![a.clone()], default_retry());
+
+        let result =
+            supersede_during_availability(&gate, exec.wake_once(), exec.blank(BlankMode::PowerOff))
+                .await;
+        assert_eq!(a.count_op("wake"), 0, "must not call the stale wake_once");
+        assert_eq!(result.unwrap_err().controller, "superseded");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wake_during_blank_availability_prevents_stale_blank() {
+        let a = FakeController::new("A", vec![BlankMode::PowerOff]);
+        let gate = a.pause_availability_after(0);
+        let (exec, _) = executor_with(vec![a.clone()], default_retry());
+
+        let result =
+            supersede_during_availability(&gate, exec.blank(BlankMode::PowerOff), exec.wake())
+                .await;
+        assert_eq!(a.count_op("blank"), 0, "must not call the stale blank");
+        assert_eq!(result.unwrap_err().controller, "superseded");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wake_during_blank_reprobe_availability_prevents_stale_blank() {
+        let a = FakeController::new("A", vec![BlankMode::PowerOff]);
+        a.set_available(false);
+        a.set_probe_result(Ok(()));
+        let gate = a.pause_availability_after(1);
+        let (exec, _) = executor_with(vec![a.clone()], default_retry());
+
+        let result =
+            supersede_during_availability(&gate, exec.blank(BlankMode::PowerOff), exec.wake())
+                .await;
+        assert_eq!(
+            a.count_op("blank"),
+            0,
+            "must not call the stale reprobe blank"
+        );
+        assert_eq!(result.unwrap_err().controller, "superseded");
     }
 
     // ── Task 3 fix-round Must 1: owner cleared after reprobe-heal wake ───────

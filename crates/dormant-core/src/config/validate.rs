@@ -8650,4 +8650,22 @@ unavailable_policy = "absent"
             crate::zone::UnavailablePolicy::Absent
         );
     }
+
+    #[test]
+    fn coordination_accepts_poll_floor_and_reprobe_ceiling() {
+        let errors = validate_str(
+            "config_version = 1\n[coordination]\npoll_interval = '1s'\nreprobe_interval = '120s'\n",
+        );
+        assert!(
+            errors.is_empty(),
+            "poll_interval at 1s and reprobe_interval at 120s must be accepted: {errors:?}"
+        );
+        let errors = validate_str(
+            "config_version = 1\n[coordination]\npoll_interval = '30s'\nreprobe_interval = '30s'\n",
+        );
+        assert!(
+            errors.is_empty(),
+            "reprobe_interval equal to poll_interval must be accepted: {errors:?}"
+        );
+    }
 }

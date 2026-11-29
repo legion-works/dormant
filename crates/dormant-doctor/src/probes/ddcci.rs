@@ -796,4 +796,28 @@ mod tests {
             "a path that exists but cannot execute must report a spawn error, got {outcome:?}"
         );
     }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn ddcutil_disagrees_on_nonzero_exit_or_invalid_display() {
+        let nonzero = DdcutilOutcome::Completed {
+            success: false,
+            stdout: "Display 1\n".into(),
+            stderr: String::new(),
+        };
+        let invalid = DdcutilOutcome::Completed {
+            success: true,
+            stdout: "Display 1\n".into(),
+            stderr: "Invalid display".into(),
+        };
+
+        assert_eq!(
+            format_second_opinion(&nonzero),
+            "ddcutil disagreement (exit nonzero): 1 display(s) detected"
+        );
+        assert_eq!(
+            format_second_opinion(&invalid),
+            "ddcutil disagreement (exit 0): 1 display(s) detected"
+        );
+    }
 }

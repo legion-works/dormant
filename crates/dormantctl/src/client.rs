@@ -204,23 +204,18 @@ pub fn connect_events(socket_path: &Path) -> Result<(EventStream, EventShutdown)
         let mut reader = BufReader::new(stream);
         let fd = reader.get_ref().as_raw_fd();
         let timeout_ms = i32::try_from(EVENTS_READY_TIMEOUT.as_millis()).unwrap_or(i32::MAX);
-        let readable = loop {
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: pfd is a valid, initialized single pollfd for the duration of the call.
-            let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
-            if rc < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(error).context("poll event stream readiness");
-            }
-            break rc > 0;
-        };
+        let readable = poll_event_stream_ready(
+            || {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: pfd is a valid, initialized single pollfd for the duration of the call.
+                unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) }
+            },
+            std::io::Error::last_os_error,
+        )?;
         // poll(2) guarantees bytes are readable, not that a full line has arrived;
         // acceptable for this trusted, newline-framed local daemon protocol.
         let pending = if readable {
@@ -293,6 +288,24 @@ pub fn connect_events(socket_path: &Path) -> Result<(EventStream, EventShutdown)
             "{}: IPC is only supported on Unix and Windows platforms in this release",
             dormant_core::error::E_IPC
         );
+    }
+}
+
+#[cfg(unix)]
+fn poll_event_stream_ready(
+    mut poll: impl FnMut() -> libc::c_int,
+    last_error: impl Fn() -> std::io::Error,
+) -> Result<bool> {
+    loop {
+        let rc = poll();
+        if rc < 0 {
+            let error = last_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error).context("poll event stream readiness");
+        }
+        return Ok(rc > 0);
     }
 }
 
@@ -585,6 +598,139 @@ mod tests {
         }
     }
 
+    #[test]
+    fn read_response_applies_the_deadline_for_each_request() {
+        use dormant_core::ipc_proto::BlankRequestMode;
+        use std::io::Write;
+
+        let display = || "oled".to_owned();
+        let deadlines = [
+            (IpcRequest::Status, 10),
+            (
+                IpcRequest::Pause {
+                    rule: None,
+                    duration_s: None,
+                },
+                10,
+            ),
+            (IpcRequest::Resume { rule: None }, 10),
+            (
+                IpcRequest::Blank {
+                    display: display(),
+                    mode: BlankRequestMode::Soft,
+                },
+                10,
+            ),
+            (IpcRequest::Wake { display: display() }, 10),
+            (IpcRequest::Events, 10),
+            (IpcRequest::Reload, 10),
+            (IpcRequest::Doctor, 10),
+            (IpcRequest::EmergencyWake, 10),
+            (IpcRequest::Exercise { display: display() }, 25),
+            (
+                IpcRequest::SwitchToLocal {
+                    display: display(),
+                    force: true,
+                },
+                120,
+            ),
+            (
+                IpcRequest::SwitchToPeer {
+                    display: display(),
+                    force: true,
+                },
+                120,
+            ),
+            (IpcRequest::WearSamplingEnable, 310),
+            (
+                IpcRequest::WearSamplingEnableFor { display: display() },
+                310,
+            ),
+            (IpcRequest::WearSamplingStatus, 10),
+            (IpcRequest::WearSamplingStatusFor { display: display() }, 10),
+            (IpcRequest::WearSamplingDisable { forget: false }, 35),
+            (
+                IpcRequest::WearSamplingDisableFor {
+                    display: display(),
+                    forget: false,
+                },
+                35,
+            ),
+        ];
+
+        for (request, seconds) in deadlines {
+            let (client, mut daemon) = UnixStream::pair().expect("local socket pair");
+            daemon.write_all(b"{\"ok\":true}\n").expect("write reply");
+            let response = read_response(&client, &request).expect("read successful reply");
+
+            assert!(response.ok);
+            assert_eq!(
+                client.read_timeout().expect("read socket option"),
+                Some(Duration::from_secs(seconds)),
+                "{request:?} must apply its response deadline"
+            );
+        }
+    }
+
+    #[test]
+    fn read_response_distinguishes_eof_invalid_json_and_invalid_utf8() {
+        use std::io::Write;
+
+        let mut cases = vec![
+            (&b"not JSON\n"[..], "parse daemon response"),
+            (&b"\xff\n"[..], "read response from daemon"),
+        ];
+        // On macOS, `set_read_timeout` fails once the peer has closed, so the
+        // EOF case cannot reach `read_line` there. The EOF classification
+        // itself has no platform code.
+        if cfg!(not(target_os = "macos")) {
+            cases.push((
+                &b""[..],
+                "daemon closed connection before sending a response",
+            ));
+        }
+        for (frame, message) in cases {
+            let (client, mut daemon) = UnixStream::pair().expect("local socket pair");
+            daemon.write_all(frame).expect("write reply fixture");
+            // Only the EOF case needs a closed peer. Each data frame ends in a
+            // newline, so the daemon end stays open for it.
+            let _open_daemon = if frame.is_empty() {
+                drop(daemon);
+                None
+            } else {
+                Some(daemon)
+            };
+
+            let error = read_response(&client, &IpcRequest::Status).expect_err("bad daemon reply");
+            assert_eq!(
+                error.to_string(),
+                message,
+                "bad daemon reply {frame:?} must not be misclassified"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_daemon_has_a_socket_hint_and_is_a_connect_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("absent.sock");
+
+        let error = send_request(&socket, &IpcRequest::Status)
+            .expect_err("the missing socket must fail to connect");
+        let message = error.to_string();
+        assert!(
+            message.contains("daemon not running") && message.contains("--socket"),
+            "the connection error must retain the daemon and socket hints: {message}"
+        );
+        assert!(message.contains(&*socket.to_string_lossy()));
+
+        let outcome = send_request_typed(&socket, &IpcRequest::Doctor);
+        assert!(
+            matches!(outcome, IpcSendOutcome::ConnectFailed(_)),
+            "an absent daemon must not appear to accept the request: {outcome:?}"
+        );
+    }
+
     /// A foreign/unrecognized `"event"` tag must deserialize to
     /// `DaemonEvent::Unknown` instead of erroring the iterator — an older
     /// `dormantctl` talking to a newer daemon must keep streaming past
@@ -666,6 +812,80 @@ mod tests {
             Some(Ok(DaemonEvent::ConfigReloaded))
         ));
         assert!(matches!(stream.next(), Some(Ok(DaemonEvent::Unknown))));
+    }
+
+    #[test]
+    fn event_shutdown_ends_reads_while_daemon_socket_is_still_open() {
+        let (reader, _daemon) = UnixStream::pair().expect("local socket pair");
+        reader.set_nonblocking(true).unwrap();
+        let shutdown = EventShutdown::from_stream(reader.try_clone().unwrap());
+        let mut stream = EventStream::from_reader(BufReader::new(reader));
+
+        shutdown.shutdown().unwrap();
+
+        let event = stream.next();
+        assert!(
+            event.is_none(),
+            "shutdown must end reads without waiting for the peer to close: {event:?}"
+        );
+    }
+
+    #[test]
+    fn event_stream_accepts_a_frame_at_the_limit_and_rejects_one_byte_more() {
+        const MAX_FRAME_BYTES: usize = 1_048_576;
+
+        for frame_bytes in [MAX_FRAME_BYTES, MAX_FRAME_BYTES + 1] {
+            let mut frame = b"{\"event\":\"config_reloaded\"}".to_vec();
+            frame.resize(frame_bytes - 1, b' ');
+            frame.push(b'\n');
+            let mut stream = EventStream::from_reader_for_test(BufReader::new(frame.as_slice()));
+            let item = stream
+                .next()
+                .expect("a frame must produce an event or error");
+
+            if frame_bytes == MAX_FRAME_BYTES {
+                assert!(
+                    matches!(item, Ok(DaemonEvent::ConfigReloaded)),
+                    "an event frame at the byte limit must be accepted: {item:?}"
+                );
+            } else {
+                let error = item.expect_err("an event frame over the byte limit must be rejected");
+                assert!(
+                    error.to_string().contains("exceeds maximum length"),
+                    "oversize must be reported as a length error: {error:#}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn event_stream_readiness_treats_timeout_as_idle_and_retries_only_interrupts() {
+        use std::io::{Error, ErrorKind};
+
+        assert!(
+            !poll_event_stream_ready(|| 0, || ErrorKind::PermissionDenied.into())
+                .expect("a poll timeout is not an I/O error"),
+            "a poll timeout must not start a blocking read"
+        );
+
+        let mut responses = [-1, 1].into_iter();
+        let ready = poll_event_stream_ready(
+            || responses.next().expect("the second poll succeeds"),
+            || ErrorKind::Interrupted.into(),
+        )
+        .expect("an interrupted poll must be retried");
+        assert!(ready, "the poll after interruption must report readiness");
+
+        let mut failed = Some(-1);
+        let error = poll_event_stream_ready(
+            || failed.take().expect("a permanent error must not retry"),
+            || ErrorKind::PermissionDenied.into(),
+        )
+        .expect_err("a permanent error must propagate");
+        assert_eq!(
+            error.downcast_ref::<Error>().map(Error::kind),
+            Some(ErrorKind::PermissionDenied)
+        );
     }
 }
 

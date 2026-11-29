@@ -70,6 +70,60 @@ pub fn run_peer(socket_path: &Path, display: &str, force: bool) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn switch_sends_forced_local_and_peer_requests_and_surfaces_rejection() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        for (peer, expected) in [
+            (
+                false,
+                IpcRequest::SwitchToLocal {
+                    display: "desk".into(),
+                    force: true,
+                },
+            ),
+            (
+                true,
+                IpcRequest::SwitchToPeer {
+                    display: "desk".into(),
+                    force: true,
+                },
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("dormant.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let daemon = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                stream
+                    .get_mut()
+                    .write_all(b"{\"ok\":false,\"error\":\"input write refused\"}\n")
+                    .await
+                    .unwrap();
+                serde_json::from_str::<IpcRequest>(line.trim()).unwrap()
+            });
+
+            let error = tokio::task::spawn_blocking(move || {
+                if peer {
+                    run_peer(&socket, "desk", true)
+                } else {
+                    run(&socket, "desk", true)
+                }
+            })
+            .await
+            .unwrap()
+            .expect_err("switch must not report success without daemon approval");
+
+            assert_eq!(error.to_string(), "input write refused");
+            assert_eq!(daemon.await.unwrap(), expected);
+        }
+    }
+
     #[test]
     fn switch_to_local_maps_to_switch_to_local_request() {
         // We test the request construction directly — the wire shape is

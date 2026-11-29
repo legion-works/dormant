@@ -644,6 +644,7 @@ mod gamma_restore_ordering_tests {
     struct FakeDirectFallback {
         calls: Arc<AtomicUsize>,
         trace: Option<Arc<Mutex<Vec<String>>>>,
+        error: Option<&'static str>,
     }
 
     impl FakeDirectFallback {
@@ -658,6 +659,9 @@ mod gamma_restore_ordering_tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if let Some(trace) = &self.trace {
                 trace.lock().unwrap().push("direct-fallback".to_string());
+            }
+            if let Some(error) = self.error {
+                anyhow::bail!(error);
             }
             Ok(EmergencyWakeReport {
                 operation_id: None,
@@ -811,18 +815,61 @@ mod gamma_restore_ordering_tests {
         );
     }
 
-    /// Test 13 (Task 8 plan): `emergency_wake_times_out_wedged_ipc_then_runs_direct_and_final_restore`
-    /// — a "wedged" daemon that accepts the connection but never replies.
-    /// `tokio::time::pause()` + a background task that advances virtual
-    /// time past `IPC_TIMEOUT` lets `tokio::time::timeout` inside
-    /// `try_ipc_emergency_wake` actually fire deterministically, without a
-    /// real multi-second sleep.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn emergency_wake_restores_gamma_after_failed_fallback_for_a_reply_without_a_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("dormant.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let restore = FakeGammaRestore::default();
+        let fallback = FakeDirectFallback {
+            trace: Some(Arc::clone(&restore.trace)),
+            error: Some("fallback config unreadable"),
+            ..FakeDirectFallback::default()
+        };
+        let daemon_trace = Arc::clone(&restore.trace);
+        let daemon = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut request = String::new();
+            stream.read_line(&mut request).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<IpcRequest>(&request).unwrap(),
+                IpcRequest::EmergencyWake
+            );
+            daemon_trace.lock().unwrap().push("ipc-reply".into());
+            stream
+                .get_mut()
+                .write_all(b"{\"ok\":true}\n")
+                .await
+                .unwrap();
+        });
+
+        let error = run_with_seams(&socket, &no_op_args(), &restore, &fallback, IPC_TIMEOUT)
+            .await
+            .expect_err("a reply without a wake report must run the fallback");
+
+        assert_eq!(error.to_string(), "fallback config unreadable");
+        assert_eq!(
+            *restore.trace.lock().unwrap(),
+            [
+                "gamma-restore",
+                "ipc-reply",
+                "direct-fallback",
+                "gamma-restore"
+            ],
+            "gamma restore must bracket the IPC attempt and the failing fallback"
+        );
+        daemon.await.unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn emergency_wake_times_out_wedged_ipc_then_runs_direct_and_final_restore() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("wedged.sock");
         let listener = UnixListener::bind(&sock).unwrap();
+        let (received_tx, received_rx) = tokio::sync::oneshot::channel();
 
         // Wedged server: accepts, reads the request, then NEVER replies —
         // holds the connection open forever.
@@ -831,7 +878,12 @@ mod gamma_restore_ordering_tests {
             let (reader, _writer) = tokio::io::split(stream);
             let mut reader = BufReader::new(reader);
             let mut line = String::new();
-            let _ = reader.read_line(&mut line).await;
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<IpcRequest>(&line).unwrap(),
+                IpcRequest::EmergencyWake
+            );
+            received_tx.send(()).unwrap();
             // Never write a response — simulate a wedged daemon holding
             // the socket open. Park forever (virtual time paused, so this
             // never actually blocks the test).
@@ -841,18 +893,28 @@ mod gamma_restore_ordering_tests {
         let restore = FakeGammaRestore::default();
         let fallback = FakeDirectFallback::default();
 
-        let timeout = Duration::from_secs(2);
-        let run = tokio::spawn(async move {
-            run_with_seams(&sock, &no_op_args(), &restore, &fallback, timeout)
+        let start = tokio::time::Instant::now();
+        let mut run = tokio::spawn(async move {
+            run_with_seams(&sock, &no_op_args(), &restore, &fallback, IPC_TIMEOUT)
                 .await
                 .map(|outcome| (outcome, restore.calls(), fallback.calls()))
         });
 
-        // Advance virtual time past the IPC timeout so
-        // `tokio::time::timeout` inside `try_ipc_emergency_wake` fires.
-        tokio::time::advance(timeout + Duration::from_millis(10)).await;
-
-        let (outcome, restore_calls, fallback_calls) = run.await.unwrap().unwrap();
+        received_rx
+            .await
+            .expect("the fake daemon received the request");
+        assert!(
+            tokio::time::timeout_at(start + Duration::from_millis(1_900), &mut run)
+                .await
+                .is_err(),
+            "IPC must get two seconds before direct fallback"
+        );
+        let (outcome, restore_calls, fallback_calls) =
+            tokio::time::timeout_at(start + Duration::from_millis(2_100), run)
+                .await
+                .expect("a wedged daemon must not delay direct fallback past two seconds")
+                .unwrap()
+                .unwrap();
         server.abort();
 
         assert!(outcome.ipc_timed_out, "IPC must be classified as timed-out");
@@ -962,6 +1024,33 @@ mod tests {
         assert!(
             matches!(outcome, IpcOutcome::Failed { .. }),
             "expected IpcOutcome::Failed, got {outcome:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_loads_a_valid_credentials_fixture() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth-fixture.toml");
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"[samsung]\n\"tv.invalid\" = \"fixture-only\"\n")
+            .unwrap();
+        drop(file);
+
+        let credentials = load_credentials_resilient(&path);
+
+        assert_eq!(
+            credentials.samsung.get("tv.invalid").map(String::as_str),
+            Some("fixture-only"),
+            "fallback must retain credentials from a valid file"
         );
     }
 
@@ -1382,19 +1471,24 @@ mod tests {
         let responsive = ProbeRequiringController::new();
         responsive.push_wake_result(Ok(()));
 
-        let run = tokio::spawn(probe_and_wake_all(
+        let start = tokio::time::Instant::now();
+        let mut run = tokio::spawn(probe_and_wake_all(
             vec![
                 executor_with_controller(wedged_display.clone(), wedged),
                 executor_with_controller(responsive_display.clone(), responsive),
             ],
             HashMap::new(),
         ));
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(6)).await;
+        assert!(
+            tokio::time::timeout_at(start + Duration::from_millis(4_900), &mut run)
+                .await
+                .is_err(),
+            "a display must get five seconds to wake"
+        );
 
-        let report = tokio::time::timeout(Duration::from_millis(1), run)
+        let report = tokio::time::timeout_at(start + Duration::from_millis(5_100), run)
             .await
-            .expect("a wedged display must not prevent the fallback report")
+            .expect("a wedged display must not delay the fallback report past five seconds")
             .expect("wake aggregation task must not panic");
 
         let wedged_row = report
@@ -1403,12 +1497,10 @@ mod tests {
             .find(|row| row.display == wedged_display)
             .expect("wedged display must be reported");
         assert!(!wedged_row.ok);
-        assert!(
-            wedged_row
-                .error
-                .as_deref()
-                .is_some_and(|detail| detail.contains("timed out")),
-            "wedged display must name the timeout: {wedged_row:?}"
+        assert_eq!(
+            wedged_row.error.as_deref(),
+            Some("direct-hardware wake timed out after 5 seconds"),
+            "wedged display must name the timeout"
         );
         let responsive_row = report
             .displays

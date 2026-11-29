@@ -3,4 +3,4 @@ kind: improvement
 surfaces: [daemon]
 issues: []
 ---
-Detail: Tests verify wear history provenance, invalid grid rejection, and the exact compensation advisory threshold. They also distinguish missing ledger files from files that cannot be read.
+Detail: Tests check wear history provenance and the compensation advisory threshold. They check that the ledger rejects invalid grids and distinguishes missing files from files it cannot read. Tests check how grid changes move wear between cells. They also check exposure times, legacy ledger keys, and when the daemon saves wear data.

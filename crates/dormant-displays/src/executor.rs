@@ -1025,6 +1025,7 @@ mod tests {
         /// Scripted [`DisplayController::read_usage_hours`] response — used
         /// by the T5 chain-walk test (test 2).
         usage_hours: Option<u32>,
+        sampled_state: Option<PanelState>,
         /// Scripted [`DisplayController::panel_identity`] response — used
         /// by the T7 chain-walk test.
         panel_identity: Option<String>,
@@ -1241,6 +1242,10 @@ mod tests {
 
         async fn read_usage_hours(&self) -> Option<u32> {
             self.inner.lock().unwrap().usage_hours
+        }
+
+        async fn read_state_sampled(&self) -> Option<PanelState> {
+            self.inner.lock().unwrap().sampled_state.clone()
         }
 
         async fn read_input_source_sampled(&self) -> Result<Option<u8>, String> {
@@ -2913,6 +2918,24 @@ mod tests {
             elapsed >= Duration::from_millis(20),
             "read_state must have actually waited for the held lock, not \
              raced past it: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sampled_panel_state_reaches_a_controller_that_can_read_it() {
+        let unsupported = FakeController::new("unsupported", vec![]);
+        let reader = FakeController::new("reader", vec![]);
+        let state = PanelState {
+            power: None,
+            brightness: Some(37),
+        };
+        reader.inner.lock().unwrap().sampled_state = Some(state.clone());
+        let (exec, _) = executor_with(vec![unsupported, reader], default_retry());
+
+        assert_eq!(
+            exec.read_state_sampled().await,
+            Some(state),
+            "a successful fallback sample must propagate to the caller"
         );
     }
 

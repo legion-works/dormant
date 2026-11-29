@@ -3437,6 +3437,25 @@ mod async_tests {
     }
 
     #[tokio::test]
+    async fn enabled_publisher_requests_event_subscription() {
+        let (ctl_tx, mut ctl_rx) = mpsc::channel(1);
+        let handle = spawn(StatePublisherDeps {
+            config: Arc::new(enabled_publish_config()),
+            credentials: publish_creds_for("tcp://h:1883"),
+            ctl_tx,
+            cancel: tokio_util::sync::CancellationToken::new(),
+        })
+        .expect("enabled publisher must spawn");
+
+        let subscription = tokio::time::timeout(Duration::from_secs(2), ctl_rx.recv())
+            .await
+            .unwrap();
+        assert!(matches!(subscription, Some(ControlMsg::SubscribeEvents(_))));
+        drop(subscription);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn disabled_publisher_spawn_with_transport_also_short_circuits() {
         let cfg = Arc::new(disabled_publish_config());
         let deps = deps_for(cfg, publish_creds_for("tcp://h:1883"));

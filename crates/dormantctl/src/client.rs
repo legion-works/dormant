@@ -781,6 +781,22 @@ mod tests {
     }
 
     #[test]
+    fn event_shutdown_ends_reads_while_daemon_socket_is_still_open() {
+        let (reader, _daemon) = UnixStream::pair().expect("local socket pair");
+        reader.set_nonblocking(true).unwrap();
+        let shutdown = EventShutdown::from_stream(reader.try_clone().unwrap());
+        let mut stream = EventStream::from_reader(BufReader::new(reader));
+
+        shutdown.shutdown().unwrap();
+
+        let event = stream.next();
+        assert!(
+            event.is_none(),
+            "shutdown must end reads without waiting for the peer to close: {event:?}"
+        );
+    }
+
+    #[test]
     fn event_stream_accepts_a_frame_at_the_limit_and_rejects_one_byte_more() {
         const MAX_FRAME_BYTES: usize = 1_048_576;
 

@@ -2012,6 +2012,15 @@ mod tests {
         assert_eq!(keys, vec!["KEY_RETURN"]);
     }
 
+    #[tokio::test]
+    async fn real_transport_rejects_invalid_wol_mac() {
+        let transport = RealTvTransport::new();
+        assert!(
+            transport.send_wol("invalid").await.is_err(),
+            "malformed wake-on-LAN MAC must fail before sending"
+        );
+    }
+
     /// `BrightnessZero` is supported by samsung-tizen (via port-1516 backlight).
     /// The fake `TvTransport` is irrelevant — blank goes through the backlight
     /// transport, which the test wires below.

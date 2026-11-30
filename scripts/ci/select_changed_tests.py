@@ -464,10 +464,16 @@ def load_source_files(
 
 
 def run_targets(root: pathlib.Path, targets: list[Target], stress_count: int) -> int:
-    """Run every selected target, retaining reports and the first failing status."""
+    """Run every selected target, retaining reports and the first failing status.
+
+    A target that the loop does not reach counts as a failure, and the summary
+    line reports how many targets were stressed, skipped and failed.
+    """
     first_failure = 0
     reports: list[pathlib.Path] = []
+    reached = stressed = skipped = failed = 0
     for target in targets:
+        reached += 1
         list_command, run_command, env = nextest_commands(target, stress_count, root)
         run_env = {**os.environ, **env} if env else None
         listed = subprocess.run(list_command, cwd=root, text=True, capture_output=True, env=run_env)
@@ -475,6 +481,7 @@ def run_targets(root: pathlib.Path, targets: list[Target], stress_count: int) ->
             print(listed.stdout, end="")
             print(listed.stderr, end="", file=sys.stderr)
             first_failure = first_failure or listed.returncode
+            failed += 1
             continue
         if not listed.stdout.strip():
             # The target matched (the selector is not broken), but every test
@@ -482,11 +489,21 @@ def run_targets(root: pathlib.Path, targets: list[Target], stress_count: int) ->
             # --run-ignored all; if that returns tests we can skip.
             ignored_list_cmd = [*list_command, "--run-ignored", "all"]
             ignored_listed = subprocess.run(ignored_list_cmd, cwd=root, text=True, capture_output=True, env=run_env)
-            if ignored_listed.returncode == 0 and ignored_listed.stdout.strip():
+            if ignored_listed.returncode != 0:
+                # A failed listing proves nothing about the target's tests, so
+                # it must not reach the "no tests" skip below.
+                print(ignored_listed.stdout, end="")
+                print(ignored_listed.stderr, end="", file=sys.stderr)
+                print(f"{target.package}/{target.name}: listing with --run-ignored all failed", file=sys.stderr)
+                first_failure = first_failure or ignored_listed.returncode
+                failed += 1
+                continue
+            if ignored_listed.stdout.strip():
                 print(
                     f"{target.package}/{target.name}: all tests ignored (env-gated); skipping",
                     file=sys.stderr,
                 )
+                skipped += 1
                 continue
             # Otherwise the target holds no tests at all, and whether that is a
             # defect depends on the kind. An integration target exists solely to
@@ -499,33 +516,46 @@ def run_targets(root: pathlib.Path, targets: list[Target], stress_count: int) ->
             # A broken selector cannot reach this point: the selectors are
             # `-p <package> --<kind> <name>` built from `cargo metadata`, and
             # cargo exits 101 for a target it does not know (verified), which the
-            # returncode check above already catches. Reaching here with rc 0
-            # therefore means the target compiled and simply has nothing to run.
+            # returncode checks above already catch. Reaching here with both
+            # listings at rc 0 therefore means the target compiled and simply
+            # has nothing to run.
             if target.kind == "test":
                 print(f"{target.package}/{target.name}: selected target contains zero tests", file=sys.stderr)
                 first_failure = first_failure or 1
+                failed += 1
                 continue
             print(
                 f"{target.package}/{target.name}: {target.kind} target has no tests; skipping",
                 file=sys.stderr,
             )
+            skipped += 1
             continue
 
         junit = _manifest_workspace_root(root, target) / "target/nextest/ci/junit.xml"
         junit.unlink(missing_ok=True)
         completed = subprocess.run(run_command, cwd=root, env=run_env)
+        stressed += 1
         report = _copy_junit(root, target)
         if report is None:
             first_failure = first_failure or 1
         else:
             reports.append(report)
         first_failure = first_failure or completed.returncode
+        if report is None or completed.returncode != 0:
+            failed += 1
 
     classifier = root / "scripts/ci/classify_nextest_junit.py"
     for report in reports:
         classified = subprocess.run([sys.executable, str(classifier), str(report)], cwd=root)
         first_failure = first_failure or classified.returncode
+    if reached != len(targets):
+        first_failure = first_failure or 1
+    print(
+        f"TARGETS reached {reached}/{len(targets)}; stressed {stressed}; skipped {skipped}; failed {failed}",
+        file=sys.stderr,
+    )
     return first_failure
+
 
 
 def main() -> int:

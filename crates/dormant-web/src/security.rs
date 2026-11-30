@@ -133,7 +133,9 @@ pub(crate) async fn security_guard(
             .iter()
             .any(|pattern| route_pattern_matches(pattern, request.uri().path()))
         {
-            let origin_ok = check_apply_origin(&headers, state.inner.web_bind);
+            let origin_ok = state
+                .bound_addr
+                .is_some_and(|addr| check_apply_origin(&headers, addr));
             if !origin_ok {
                 tracing::warn!(event = "web_reject_origin", reason = "apply_origin");
                 let body = serde_json::json!({ "error": "web_reject_origin" });
@@ -141,7 +143,9 @@ pub(crate) async fn security_guard(
             }
         } else {
             // Origin / Sec-Fetch-Site check: reject unless same-origin.
-            let origin_ok = is_same_origin(&headers, state.inner.web_bind.port());
+            let origin_ok = state
+                .bound_addr
+                .is_some_and(|addr| is_same_origin(&headers, addr.port()));
             if !origin_ok {
                 tracing::warn!(event = "web_reject_origin", reason = "cross_site");
                 let body = serde_json::json!({ "error": "web_reject_origin" });
@@ -152,7 +156,9 @@ pub(crate) async fn security_guard(
 
     // ── WebSocket upgrade security: Origin check (CSWSH) ──────────────────
     if is_websocket_upgrade(&headers) {
-        let origin_ok = is_same_origin(&headers, state.inner.web_bind.port());
+        let origin_ok = state
+            .bound_addr
+            .is_some_and(|addr| is_same_origin(&headers, addr.port()));
         if !origin_ok {
             tracing::warn!(event = "web_reject_origin", reason = "cswsh_ws_upgrade");
             let body = serde_json::json!({ "error": "web_reject_origin" });
@@ -238,14 +244,14 @@ fn is_loopback_origin(origin: &str) -> bool {
 /// port.  Absent Origin or wrong-port loopback is rejected — this closes
 /// the CSRF gap the generic `is_same_origin` leaves when the Origin is
 /// absent.
-fn check_apply_origin(headers: &HeaderMap, web_bind: std::net::SocketAddr) -> bool {
+fn check_apply_origin(headers: &HeaderMap, bound_addr: std::net::SocketAddr) -> bool {
     let Some(origin) = headers
         .get(axum::http::header::ORIGIN)
         .and_then(|v| v.to_str().ok())
     else {
         return false; // absent Origin → reject
     };
-    is_bound_loopback_origin(origin, web_bind.port())
+    is_bound_loopback_origin(origin, bound_addr.port())
 }
 
 fn is_bound_loopback_origin(origin: &str, bound_port: u16) -> bool {
@@ -396,6 +402,24 @@ mod tests {
                 security_guard,
             ))
             .with_state(state)
+    }
+
+    #[tokio::test]
+    async fn rejects_post_before_listener_address_is_known() {
+        let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080);
+        let (mut state, _cancel) = test_web_state_with_bind(bind);
+        state.bound_addr = None;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/blank")
+            .header("Host", "127.0.0.1:8080")
+            .header("Content-Type", "application/json")
+            .header("Origin", "http://127.0.0.1:8080")
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = build_test_router(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 
     // ── Host-header tests ──────────────────────────────────────────────────

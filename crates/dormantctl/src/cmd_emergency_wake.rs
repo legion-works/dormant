@@ -334,7 +334,7 @@ fn classify_response(resp: IpcResponse) -> IpcOutcome {
 #[cfg(not(any(unix, windows)))]
 fn send_request_async(_: &Path, _: &IpcRequest) -> std::future::Ready<Result<IpcResponse>> {
     std::future::ready(Err(anyhow::anyhow!(
-        "{}: IPC is only supported on Unix platforms in this release",
+        "{}: IPC is only supported on Unix and Windows in this release",
         dormant_core::error::E_IPC
     )))
 }

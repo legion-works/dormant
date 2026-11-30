@@ -177,11 +177,12 @@ pub(crate) fn build_router(state: WebState) -> Router {
 /// [`CancellationToken`] fires.  Called from the spawned server task.
 pub(crate) async fn serve_and_report(
     bind: SocketAddr,
-    state: WebState,
+    mut state: WebState,
     addr_tx: oneshot::Sender<SocketAddr>,
 ) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let local_addr = listener.local_addr()?;
+    state.bound_addr = Some(local_addr);
     // The receiver may have already been dropped (e.g. if spawn returned
     // early due to a timeout) — ignore the send error.
     let _ = addr_tx.send(local_addr);

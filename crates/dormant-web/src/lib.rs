@@ -204,7 +204,10 @@ mod tests {
     /// Build a minimal [`WebState`] with fake channels for the test.
     /// Only `ctl_tx` and `cancel` carry real data; the other receivers
     /// hold dummy senders that are kept alive for the test's duration.
-    fn test_web_state(ctl_tx: mpsc::Sender<ControlMsg>) -> (WebState, CancellationToken) {
+    fn test_web_state(
+        ctl_tx: mpsc::Sender<ControlMsg>,
+        bind: SocketAddr,
+    ) -> (WebState, CancellationToken) {
         let cancel = CancellationToken::new();
 
         let (reload_trigger_tx, reload_trigger_rx) =
@@ -250,10 +253,7 @@ mod tests {
             creds_path: PathBuf::from("/dev/null"),
             doctor,
             wear: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
-            web_bind: std::net::SocketAddr::new(
-                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                8080,
-            ),
+            web_bind: bind,
             cancel: cancel.clone(),
             reload_timeout: Duration::from_secs(10),
             wear_sampling_rx: tokio::sync::watch::channel(None).1,
@@ -280,9 +280,8 @@ mod tests {
         };
 
         let ctl_tx = spawn_fake_engine(snapshot.clone());
-        let (state, cancel) = test_web_state(ctl_tx);
-
         let bind: SocketAddr = ([127, 0, 0, 1], 0).into();
+        let (state, cancel) = test_web_state(ctl_tx, bind);
         let (handle, addr) = spawn(bind, state)
             .await
             .expect("spawn should bind loopback:0");
@@ -309,6 +308,39 @@ mod tests {
             .expect("server task should not panic");
     }
 
+    #[tokio::test]
+    async fn spawn_accepts_post_origin_on_ephemeral_port() {
+        let bind: SocketAddr = ([127, 0, 0, 1], 0).into();
+        let (ctl_tx, mut ctl_rx) = mpsc::channel(1);
+        let (state, cancel) = test_web_state(ctl_tx, bind);
+        let (handle, addr) = spawn(bind, state).await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/api/pause");
+        let post = |origin| {
+            client
+                .post(&url)
+                .header("Origin", origin)
+                .header("Content-Type", "application/json")
+                .body("{}")
+        };
+
+        let other_port = if addr.port() == 8080 { 8081 } else { 8080 };
+        let wrong_origin = format!("http://127.0.0.1:{other_port}");
+        let response = post(wrong_origin).send().await.unwrap();
+        assert_eq!(response.status(), 403, "a different port must be rejected");
+        assert!(ctl_rx.try_recv().is_err());
+
+        let response = post(format!("http://{addr}")).send().await.unwrap();
+        assert_eq!(response.status(), 200, "the bound port must be accepted");
+        assert!(ctl_rx.try_recv().is_ok());
+
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     /// After cancellation, the server shuts down and the join handle
     /// resolves.
     #[tokio::test]
@@ -324,9 +356,8 @@ mod tests {
         };
 
         let ctl_tx = spawn_fake_engine(snapshot);
-        let (state, cancel) = test_web_state(ctl_tx);
-
         let bind: SocketAddr = ([127, 0, 0, 1], 0).into();
+        let (state, cancel) = test_web_state(ctl_tx, bind);
         let (handle, _addr) = spawn(bind, state)
             .await
             .expect("spawn should bind loopback:0");

@@ -58,6 +58,8 @@ pub(crate) trait DaemonIpc: Send + Sync {
 #[derive(Clone)]
 pub struct WebState {
     pub(crate) inner: Arc<WebStateInner>,
+    /// The listener address, set before the server builds the router.
+    pub(crate) bound_addr: Option<SocketAddr>,
 }
 
 /// The live data a web server route needs.  Every field is a
@@ -124,7 +126,7 @@ pub struct WebStateInner {
     pub per_display_statuses_rx:
         watch::Receiver<BTreeMap<String, dormant_core::wear::WearSamplingStatus>>,
 
-    /// The socket address the web server is bound to.  Used by the
+    /// The configured socket address. Used by the
     /// security middleware to validate the Host header against the
     /// configured bind address.
     pub web_bind: SocketAddr,
@@ -468,6 +470,11 @@ impl WebState {
     #[must_use]
     pub fn new(inner: WebStateInner) -> Self {
         Self {
+            #[cfg(not(test))]
+            bound_addr: None,
+            // Router tests supply a fixed address without binding a socket.
+            #[cfg(test)]
+            bound_addr: (inner.web_bind.port() != 0).then_some(inner.web_bind),
             inner: Arc::new(inner),
         }
     }

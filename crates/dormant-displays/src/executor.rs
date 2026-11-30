@@ -581,6 +581,12 @@ impl CommandSink for DisplayExecutor {
             "all wake_once attempts failed; attempting on-demand reprobe",
         );
         for (i, controller) in self.chain.iter().enumerate() {
+            if supersede_token.is_cancelled() {
+                return Err(CmdFailure {
+                    controller: "superseded".to_string(),
+                    error: format!("{E_WAKE_FAILED}: superseded by blank"),
+                });
+            }
             let _ = controller.reprobe().await;
             let is_owner_attempt = owner == Some(i);
             if !is_owner_attempt && !controller.is_available().await {
@@ -612,6 +618,12 @@ impl CommandSink for DisplayExecutor {
             }
         }
 
+        if supersede_token.is_cancelled() {
+            return Err(CmdFailure {
+                controller: "superseded".to_string(),
+                error: format!("{E_WAKE_FAILED}: superseded by blank"),
+            });
+        }
         Err(CmdFailure {
             controller: "exhausted".into(),
             error: format!("{E_WAKE_FAILED}: no controller succeeded in single attempt"),
@@ -780,6 +792,12 @@ impl CommandSink for DisplayExecutor {
             "all wake rounds exhausted; attempting on-demand reprobe",
         );
         for (i, controller) in self.chain.iter().enumerate() {
+            if supersede_token.is_cancelled() {
+                return Err(CmdFailure {
+                    controller: "superseded".to_string(),
+                    error: format!("{E_WAKE_FAILED}: superseded by blank"),
+                });
+            }
             let _ = controller.reprobe().await;
             let is_owner_attempt = owner == Some(i);
             if !is_owner_attempt && !controller.is_available().await {
@@ -809,6 +827,12 @@ impl CommandSink for DisplayExecutor {
             }
         }
 
+        if supersede_token.is_cancelled() {
+            return Err(CmdFailure {
+                controller: "superseded".to_string(),
+                error: format!("{E_WAKE_FAILED}: superseded by blank"),
+            });
+        }
         Err(CmdFailure {
             controller: "exhausted".to_string(),
             error: format!("{E_WAKE_FAILED}: burst exhausted after {total_rounds} rounds"),
@@ -2610,6 +2634,63 @@ mod tests {
                 .await;
         assert_eq!(a.count_op("wake"), 0, "must not call the stale wake_once");
         assert_eq!(result.unwrap_err().controller, "superseded");
+    }
+
+    async fn check_wake_reprobe_supersession(single_attempt: bool, cancel_on_last: bool) {
+        let a = FakeController::new("A", vec![BlankMode::PowerOff]);
+        let b = FakeController::new("B", vec![BlankMode::PowerOff]);
+        a.set_available(false);
+        b.set_available(false);
+        let gate = if cancel_on_last { &b } else { &a }.pause_availability_after(1);
+        let retry = RetrySettings {
+            wake_retries: 0,
+            ..default_retry()
+        };
+        let (exec, _) = executor_with(vec![a.clone(), b.clone()], retry);
+
+        let wake = async {
+            if single_attempt {
+                exec.wake_once().await
+            } else {
+                exec.wake().await
+            }
+        };
+        let supersede = async {
+            exec.rotate_supersede();
+            Ok(())
+        };
+        let result = supersede_during_availability(&gate, wake, supersede).await;
+        assert_eq!(a.count_op("reprobe"), 1);
+        assert_eq!(
+            b.count_op("reprobe"),
+            usize::from(cancel_on_last),
+            "a superseded wake must not reprobe the next controller"
+        );
+        assert_eq!(
+            result.unwrap_err().controller,
+            "superseded",
+            "a superseded wake must not report exhaustion"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn superseded_wake_skips_next_reprobe() {
+        check_wake_reprobe_supersession(false, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn superseded_wake_once_skips_next_reprobe() {
+        check_wake_reprobe_supersession(true, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn superseded_wake_after_last_reprobe_does_not_report_exhaustion() {
+        check_wake_reprobe_supersession(false, true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn superseded_wake_once_after_last_reprobe_does_not_report_exhaustion() {
+        check_wake_reprobe_supersession(true, true).await;
     }
 
     #[tokio::test(start_paused = true)]

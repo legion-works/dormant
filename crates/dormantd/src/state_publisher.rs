@@ -898,7 +898,7 @@ pub mod mqtt_transport {
                             // PubAck lands so publishes are ordered
                             // (the publisher sends records one at a
                             // time through a bounded mpsc).
-                            if tokio::time::timeout(
+                            let ack = tokio::time::timeout(
                                 Duration::from_secs(5),
                                 wait_for_publish_id(
                                     &mut eventloop,
@@ -906,10 +906,13 @@ pub mod mqtt_transport {
                                     &mut pending_birth,
                                 ),
                             )
-                            .await
-                            .is_err()
-                            {
-                                tracing::debug!(event = "publish_ack_timeout");
+                            .await;
+                            if !matches!(ack, Ok(Ok(()))) {
+                                if let Ok(Err(error)) = ack {
+                                    report_transport_error(host, &error);
+                                } else {
+                                    tracing::debug!(event = "publish_ack_timeout");
+                                }
                                 let _ = lifecycle_tx
                                     .send(TransportLifecycle::Disconnected)
                                     .await;
@@ -937,8 +940,10 @@ pub mod mqtt_transport {
                         }
                         event = eventloop.poll() => {
                             match event {
-                                Ok(Event::Incoming(Packet::Disconnect))
-                                | Err(_) => {
+                                failure @ (Ok(Event::Incoming(Packet::Disconnect)) | Err(_)) => {
+                                    if let Err(error) = failure {
+                                        report_transport_error(host, &error);
+                                    }
                                     let _ = lifecycle_tx
                                         .send(TransportLifecycle::Disconnected)
                                         .await;
@@ -994,6 +999,115 @@ pub mod mqtt_transport {
 
     fn next_backoff(current: Duration, max: Duration) -> Duration {
         (current * 2).min(max)
+    }
+
+    fn report_transport_error(host: &str, error: &impl std::fmt::Display) {
+        let broker_host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+        tracing::warn!(
+            event = "publish_transport_error",
+            broker_host = %broker_host,
+            error = %error,
+            "MQTT publisher transport failed"
+        );
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn publisher_warns_when_broker_sends_invalid_birth_suback() {
+        assert_invalid_birth_suback_warns(false).await;
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn publisher_warns_when_invalid_birth_suback_arrives_during_publish() {
+        assert_invalid_birth_suback_warns(true).await;
+    }
+
+    #[cfg(test)]
+    async fn assert_invalid_birth_suback_warns(during_publish: bool) {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use tracing::instrument::WithSubscriber;
+
+        async fn read_packet(stream: &mut TcpStream, kind: u8) -> Vec<u8> {
+            assert_eq!(stream.read_u8().await.unwrap(), kind);
+            let length = stream.read_u8().await.unwrap();
+            assert!(length < 128, "test MQTT packet must fit in one length byte");
+            let mut payload = vec![0; usize::from(length)];
+            stream.read_exact(&mut payload).await.unwrap();
+            payload
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config: Config = serde_json::from_str(r#"{"config_version":1}"#).unwrap();
+        config.publish.broker_url = Some(format!("mqtt://{}", listener.local_addr().unwrap()));
+        config.publish.discovery_prefix = "homeassistant".to_owned();
+        let transport = MqttTransport::for_config(&config, &Credentials::default(), "test");
+        let (record_tx, record_rx) = mpsc::channel(1);
+        let (lifecycle_tx, mut lifecycle_rx) = mpsc::channel(2);
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(super::tests::TraceCapture(buffer.clone()))
+            .finish();
+
+        let broker = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            drop(listener);
+            read_packet(&mut stream, 0x10).await;
+            stream.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+            let subscribe = read_packet(&mut stream, 0x82).await;
+            assert_eq!(&subscribe[4..subscribe.len() - 1], b"homeassistant/status");
+            assert!(matches!(
+                lifecycle_rx.recv().await,
+                Some(TransportLifecycle::Connected)
+            ));
+            if during_publish {
+                record_tx
+                    .send(PublishRecord {
+                        topic: "test/state".to_owned(),
+                        payload: "online".to_owned(),
+                        qos: 1,
+                        retain: false,
+                    })
+                    .await
+                    .unwrap();
+                read_packet(&mut stream, 0x32).await;
+            }
+            stream
+                .write_all(&[0x90, 3, subscribe[0], subscribe[1], 0x03])
+                .await
+                .unwrap();
+            assert!(matches!(
+                lifecycle_rx.recv().await,
+                Some(TransportLifecycle::Disconnected)
+            ));
+        };
+        tokio::select! {
+            result = transport.run(record_rx, lifecycle_tx, CancellationToken::new()).with_subscriber(subscriber) => {
+                panic!("MQTT transport exited before disconnect: {result:?}");
+            }
+            result = tokio::time::timeout(Duration::from_secs(5), broker) => {
+                result.expect("broker must complete the invalid SUBACK exchange");
+            }
+        }
+
+        let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        let event = "publish_transport_error";
+        assert_eq!(
+            logs.matches(event).count(),
+            1,
+            "an invalid birth SUBACK must log one transport warning: {logs}"
+        );
+        let warning = logs.lines().find(|line| line.contains(event)).unwrap();
+        assert!(warning.contains("WARN"), "wrong level: {warning}");
+        assert!(
+            warning
+                .to_ascii_lowercase()
+                .contains("invalid subscribe reason code"),
+            "missing SUBACK decode error: {warning}"
+        );
     }
 
     #[cfg(test)]

@@ -589,7 +589,7 @@ enum ConnectOutcome {
 
 enum CaptureOutcome {
     Cancelled,
-    Ok(Tick),
+    Ok(SampledGrid),
     Failed(CaptureError, u32),
 }
 
@@ -620,17 +620,11 @@ async fn connect(
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the capture boundary keeps the sampler key beside its independently owned source, cadence, and cancellation state"
-)]
 async fn capture_one(
     source: &mut dyn CaptureSource,
     capture_timeout: Duration,
     stream_mode: StreamMode,
     phase: Phase,
-    latest: &LatestGrids,
-    display: &DisplayId,
     cancel: &CancellationToken,
     cadence: &mut tokio::time::Interval,
     reset_stream: bool,
@@ -649,15 +643,11 @@ async fn capture_one(
                     Ok(Ok(frame)) => match dormant_core::spatial_grid::reduce_rgba8_to_luma_grid(
                         &frame.rgba, frame.width, frame.height, frame.stride, 9, 16,
                     ) {
-                        Ok(grid) => {
-                            let captured_at = Tick::now();
-                            replace_latest(latest, display, SampledGrid {
-                                grid,
-                                captured_at,
-                                phase_at_capture: phase,
-                            });
-                            break CaptureOutcome::Ok(captured_at);
-                        }
+                        Ok(grid) => break CaptureOutcome::Ok(SampledGrid {
+                            grid,
+                            captured_at: Tick::now(),
+                            phase_at_capture: phase,
+                        }),
                         Err(_) => break CaptureOutcome::Failed(
                             CaptureError::Protocol("grid reduction failed".to_owned()),
                             overlapping,
@@ -1427,9 +1417,8 @@ async fn panel_allows_capture(
 
 /// Drain any pending gate change events from `runtime.gate_rx` into
 /// `runtime.gate_state`, applying the most recent observation. Used on every
-/// state-boundary entry/exit so the run loop can read a fresh value without
-/// racing the poller. Returns `true` when the gate state changed (the
-/// caller should recheck the gate before any pending capture).
+/// state-boundary entry/exit so the run loop can read a fresh value.
+/// Returns `true` also when changes cancel out before the read.
 fn drain_gate_changes(
     runtime: &mut Runtime,
     status_tx: &watch::Sender<SamplerStatus>,
@@ -1439,11 +1428,13 @@ fn drain_gate_changes(
     let Some(rx) = runtime.gate_rx.as_mut() else {
         return false;
     };
-    let latest = rx.borrow_and_update().clone();
-    let mut changed = false;
+    let (latest, changed) = {
+        let observation = rx.borrow_and_update();
+        (observation.clone(), observation.has_changed())
+    };
     if runtime.gate_state.as_ref() != Some(&latest) {
         apply_gate_observation(runtime, &latest, status_tx, latest_grids, display_id);
-        changed = true;
+        return true;
     }
     changed
 }
@@ -1671,13 +1662,11 @@ async fn run(
                 // cadence fired, so the wear tracker does not see a stale grid
                 // as a new sample.
                 let gate_skip = !panel_allows
-                    || matches!(
-                        runtime.gate_state.as_ref(),
-                        Some(
-                            source_gate::SourceGate::Mismatched { .. }
-                                | source_gate::SourceGate::Unknown { .. },
-                        )
-                    );
+                    || runtime
+                        .gate_state
+                        .as_ref()
+                        .and_then(sampling_uniform_reason)
+                        .is_some();
                 if gate_skip {
                     clear_latest_for(&deps.latest_grids, &deps.display_id);
                     continue;
@@ -1700,8 +1689,6 @@ async fn run(
                         .stream_mode
                         .unwrap_or(runtime.active.stream_mode),
                     runtime.display.phase.clone(),
-                    &deps.latest_grids,
-                    &deps.display_id,
                     &deps.cancel,
                     &mut cadence,
                     std::mem::take(&mut runtime.pending_stream_reset),
@@ -1723,7 +1710,7 @@ async fn run(
                 );
                 match attempt {
                     CaptureOutcome::Cancelled => break,
-                    CaptureOutcome::Ok(captured_at) => {
+                    CaptureOutcome::Ok(sample) => {
                         let reduction_elapsed_ms = u64::try_from(
                             std::time::Instant::now()
                                 .saturating_duration_since(started_at)
@@ -1738,6 +1725,24 @@ async fn run(
                             elapsed_ms = reduction_elapsed_ms,
                         );
                         runtime.failures = 0;
+                        let gate_changed = drain_gate_changes(
+                            &mut runtime,
+                            &status_tx,
+                            &deps.latest_grids,
+                            &deps.display_id,
+                        );
+                        if gate_changed
+                            || runtime
+                                .gate_state
+                                .as_ref()
+                                .and_then(sampling_uniform_reason)
+                                .is_some()
+                        {
+                            clear_latest_for(&deps.latest_grids, &deps.display_id);
+                            continue;
+                        }
+                        let captured_at = sample.captured_at;
+                        replace_latest(&deps.latest_grids, &deps.display_id, sample);
                         runtime.episode_warned.clear();
                         apply_trigger(&mut runtime, Trigger::CaptureOk, &status_tx);
                         publish_status(&status_tx, &runtime, None, Some(captured_at));
@@ -1758,10 +1763,17 @@ async fn run(
                         if !panel_allows_capture(&mut runtime, deps.panel_reader.as_ref(), deps.source.as_mut(), &status_tx).await {
                             continue;
                         }
-                        let attempt = capture_one(&mut *deps.source, runtime.active.capture_timeout, runtime.display.stream_mode.unwrap_or(runtime.active.stream_mode), runtime.display.phase.clone(), &deps.latest_grids, &deps.display_id, &deps.cancel, &mut cadence, std::mem::take(&mut runtime.pending_stream_reset)).await;
+                        let attempt = capture_one(&mut *deps.source, runtime.active.capture_timeout, runtime.display.stream_mode.unwrap_or(runtime.active.stream_mode), runtime.display.phase.clone(), &deps.cancel, &mut cadence, std::mem::take(&mut runtime.pending_stream_reset)).await;
                         match attempt {
                             CaptureOutcome::Cancelled => break,
-                            CaptureOutcome::Ok(captured_at) => { runtime.failures = 0; runtime.episode_warned.clear(); apply_trigger(&mut runtime, Trigger::CaptureOk, &status_tx); publish_status(&status_tx, &runtime, None, Some(captured_at)); }
+                            CaptureOutcome::Ok(sample) => {
+                                let captured_at = sample.captured_at;
+                                replace_latest(&deps.latest_grids, &deps.display_id, sample);
+                                runtime.failures = 0;
+                                runtime.episode_warned.clear();
+                                apply_trigger(&mut runtime, Trigger::CaptureOk, &status_tx);
+                                publish_status(&status_tx, &runtime, None, Some(captured_at));
+                            }
                             CaptureOutcome::Failed(error, _) => {
                                 apply_capture_failure(
                                     &mut runtime,
@@ -2807,6 +2819,10 @@ mod tests {
         FrameValue(u8),
         Failure(CaptureError),
         Pending,
+        Blocked {
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        },
     }
 
     struct ServiceSource {
@@ -2861,6 +2877,11 @@ mod tests {
                 }),
                 TestCapture::Failure(error) => Err(error),
                 TestCapture::Pending => std::future::pending().await,
+                TestCapture::Blocked { started, release } => {
+                    started.notify_one();
+                    release.notified().await;
+                    Ok(test_frame())
+                }
             }
         }
 
@@ -2954,6 +2975,7 @@ mod tests {
                 }),
                 TestCapture::Failure(error) => Err(error),
                 TestCapture::Pending => std::future::pending().await,
+                TestCapture::Blocked { .. } => panic!("use ServiceSource for a blocked capture"),
             }
         }
 
@@ -3227,6 +3249,78 @@ mod tests {
         assert_eq!(
             count, 1,
             "a source match during the panel check must allow capture"
+        );
+    }
+
+    struct CaptureGateProbe {
+        source: Mutex<&'static str>,
+        polled: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl source_gate::InputSourceReader for CaptureGateProbe {
+        async fn input_source(&self, _host: &str) -> Result<String, String> {
+            let source = self.source.lock().unwrap().to_string();
+            self.polled.notify_one();
+            Ok(source)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_source_mismatch_during_capture_discards_grid() {
+        let dir = tempdir().unwrap();
+        let consent_path = dir.path().join("capture-consent.json");
+        test_tv_consent(&consent_path, "HDMI-A-1");
+        let mut config = gated_tv_config(Duration::from_secs(10));
+        Arc::get_mut(&mut config)
+            .unwrap()
+            .wear
+            .active_sampling
+            .capture_timeout = Duration::from_secs(8);
+        let probe = Arc::new(CaptureGateProbe {
+            source: Mutex::new("HDMI4"),
+            polled: tokio::sync::Notify::new(),
+        });
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (source, _, _, _) = service_source([TestCapture::Blocked {
+            started: started.clone(),
+            release: release.clone(),
+        }]);
+        let cancel = CancellationToken::new();
+        let (mut deps, _updates, latest) =
+            service_deps_for("tv", config, source, consent_path, cancel.clone());
+        deps.source_reader = Some(probe.clone());
+        let display = deps.display_id.clone();
+        let (handle, join) = spawn_with_handle(deps);
+        tokio::time::timeout(Duration::from_secs(12), started.notified())
+            .await
+            .expect("capture must start on a matched source");
+        assert_eq!(
+            handle.status().borrow().source_gate,
+            Some(source_gate::SourceGate::Matched)
+        );
+        probe.polled.notified().await;
+
+        for source in ["HDMI2", "HDMI4"] {
+            *probe.source.lock().unwrap() = source;
+            tokio::time::timeout(Duration::from_secs(3), probe.polled.notified())
+                .await
+                .expect("source must be polled while the capture is pending");
+        }
+        release.notify_one();
+
+        let (reply, replied) = oneshot::channel();
+        handle.send(SamplerCommand::Enable { reply }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), replied)
+            .await
+            .expect("the sampler must finish the capture before the next tick")
+            .unwrap();
+        cancel.cancel();
+        join.await.unwrap();
+        assert!(
+            !latest.read().unwrap().contains_key(&display),
+            "a source mismatch during capture must discard the grid even if the source matches again"
         );
     }
 

@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import pathlib
 import subprocess
@@ -532,6 +534,59 @@ rename to crates/example/tests/renamed.rs
             with unittest.mock.patch.object(subprocess, "run", side_effect=fake_run):
                 result = select_changed_tests.run_targets(root, [target], 1)
             self.assertEqual(result, 0)
+
+    def _run_with_failed_ignored_listing(self, target):
+        """First listing succeeds and is empty; the --run-ignored listing fails."""
+
+        def fake_run(cmd, **kwargs):
+            if "--run-ignored" in cmd:
+                return subprocess.CompletedProcess(cmd, 101, stdout="", stderr="error: interrupted")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            with unittest.mock.patch.object(subprocess, "run", side_effect=fake_run), contextlib.redirect_stderr(stderr):
+                result = select_changed_tests.run_targets(root, [target], 1)
+        return result, stderr.getvalue()
+
+    def test_run_targets_fails_bin_target_when_ignored_listing_fails(self):
+        """A failed --run-ignored listing is not proof that a bin target has no tests."""
+        result, stderr = self._run_with_failed_ignored_listing(
+            select_changed_tests.Target("dormant-tray", "bin", "dormant-tray")
+        )
+        self.assertEqual(result, 101)
+        self.assertNotIn("has no tests; skipping", stderr)
+
+    def test_run_targets_fails_lib_target_when_ignored_listing_fails(self):
+        """Same for a lib target."""
+        result, stderr = self._run_with_failed_ignored_listing(
+            select_changed_tests.Target("example", "lib", "example")
+        )
+        self.assertEqual(result, 101)
+        self.assertNotIn("has no tests; skipping", stderr)
+
+    def test_run_targets_prints_target_summary(self):
+        """The summary line counts every target, so a skipped one stays visible."""
+        targets = [
+            select_changed_tests.Target("example", "test", "alpha"),
+            select_changed_tests.Target("dormant-tray", "bin", "dormant-tray"),
+        ]
+
+        def fake_run(cmd, **kwargs):
+            if "list" in cmd and "alpha" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="alpha::test_one", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            with unittest.mock.patch.object(subprocess, "run", side_effect=fake_run), unittest.mock.patch.object(
+                select_changed_tests, "_copy_junit", side_effect=lambda root, target: root / "report.xml"
+            ), contextlib.redirect_stderr(stderr):
+                result = select_changed_tests.run_targets(root, targets, 1)
+        self.assertEqual(result, 0)
+        self.assertIn("TARGETS reached 2/2; stressed 1; skipped 1; failed 0", stderr.getvalue())
 
     def test_run_targets_normal_target_unaffected(self):
         """A normal target with runnable tests is not affected by the ignored check."""

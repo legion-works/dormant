@@ -1621,6 +1621,29 @@ mod tests {
             fn exit(&self, _: &Id) {}
         }
 
+        // Other tests can disable the event in the shared `tracing` cache.
+        const CHILD: &str = "DORMANT_TEST_EXECUTOR_REPROBE_EVENT";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "executor::tests::blank_failure_reports_attempts_before_and_after_reprobe",
+                    "--color",
+                    "never",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "isolated reprobe event test failed ({}): {stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
         let controller = FakeController::new("ddcci", vec![BlankMode::PowerOff]);
         controller.push_blank_result(Err(err("ddcci")));
         controller.push_blank_result(Err(err("ddcci")));

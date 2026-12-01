@@ -269,7 +269,7 @@ async fn poll_once(
             // debounce, but do not re-probe a controller that did respond.
             let classification = aliases.classify(observed);
             if !panel_mismatch && matches!(classification, InputSourceObservation::Unknown(_)) {
-                deps.state.record_failure(&display_id);
+                deps.state.record_unknown_input(&display_id);
                 // A panel without a signal scans its inputs, so unknown codes
                 // can alternate on every tick. Log at most once per interval
                 // and name every unknown code seen since the previous line.
@@ -331,7 +331,7 @@ async fn poll_once(
             let previous = before.get(&display_id);
             if !panel_mismatch
                 && previous.is_some_and(|record| {
-                    !record.has_successful_input_read || record.consecutive_failures > 0
+                    !record.has_successful_input_read || record.has_unusable_input_since_success()
                 })
             {
                 tracing::info!(event = "coord_poll_ok", display = %display_id);
@@ -471,15 +471,17 @@ async fn poll_once(
                 }
             }
         } else {
-            deps.state.record_failure(&display_id);
-            let failure_detail = match &input {
+            let (kind, error) = match input {
                 Err(error) if error == dormant_displays::vcp_ops::INPUT_SOURCE_SKIPPED => {
-                    ("skipped", Some(error.clone()))
+                    deps.state.record_skipped_input(&display_id);
+                    tracing::debug!(event = "coord_poll_skipped", display = %display_id, error = %error);
+                    continue;
                 }
-                Err(error) => ("error", Some(error.clone())),
-                Ok(None) => ("no_readback", None),
+                Err(error) => ("error", error),
+                Ok(None) => ("no_readback", String::new()),
                 Ok(Some(_)) => unreachable!("successful readback handled above"),
             };
+            deps.state.record_failure(&display_id);
             let failures = deps
                 .state
                 .snapshot()
@@ -499,7 +501,7 @@ async fn poll_once(
                     .get(&display_id)
                     .is_none_or(|last| now.duration_since(*last) >= COORD_POLL_FAILING_LOG_INTERVAL)
             {
-                tracing::warn!(event = "coord_poll_failing", display = %display_id, consecutive_failures = failures, kind = failure_detail.0, error = failure_detail.1.as_deref().unwrap_or(""));
+                tracing::warn!(event = "coord_poll_failing", display = %display_id, consecutive_failures = failures, kind, error = error.as_str());
                 last_failing_log.insert(display_id, now);
             }
         }
@@ -698,6 +700,7 @@ mod tests {
     #[derive(Default)]
     struct ScriptedSink {
         inputs: Mutex<VecDeque<Result<Option<u8>, String>>>,
+        command_input: Option<u8>,
         states: Mutex<VecDeque<Option<PanelState>>>,
         reads: Mutex<u32>,
         state_reads: Mutex<u32>,
@@ -769,6 +772,10 @@ mod tests {
                 .unwrap()
                 .pop_front()
                 .unwrap_or(Ok(Some(0x11)))
+        }
+
+        async fn read_input_source(&self) -> Result<Option<u8>, String> {
+            Ok(self.command_input)
         }
 
         async fn reprobe(&self) -> Result<(), String> {
@@ -1473,6 +1480,116 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn unknown_reads_do_not_prime_reprobe_for_first_read_error() {
+        let sink = Arc::new(ScriptedSink::with_inputs([
+            Ok(Some(0x13)),
+            Ok(Some(0x13)),
+            Err("i2c: Input/output error".to_string()),
+        ]));
+        let (_config_tx, _executors_tx, _ctl_rx, state, cancel) =
+            setup_with_config(config_with_peer_read(0x12), sink.clone());
+        for _ in 0..3 {
+            tick().await;
+        }
+
+        assert_eq!(sink.reads(), 3);
+        assert_eq!(sink.reprobes(), 0, "unknown reads must not prime a reprobe");
+        assert_eq!(
+            state.snapshot()[&DisplayId("shared".to_string())].consecutive_failures,
+            1
+        );
+        cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn skipped_read_leaves_failure_streak_unchanged() {
+        let sink = Arc::new(ScriptedSink::with_inputs([
+            Err("i2c: Input/output error".to_string()),
+            Err(dormant_displays::vcp_ops::INPUT_SOURCE_SKIPPED.to_string()),
+        ]));
+        let (_config_tx, _executors_tx, _ctl_rx, state, cancel) = setup(sink.clone());
+        tick().await;
+        tick().await;
+
+        assert_eq!(sink.reads(), 2);
+        assert_eq!(
+            state.snapshot()[&DisplayId("shared".to_string())].consecutive_failures,
+            1,
+            "a skipped read must not change the existing failure streak"
+        );
+        cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn skipped_read_does_not_trigger_reprobe_at_threshold() {
+        let sink = Arc::new(ScriptedSink::with_inputs([
+            Err("i2c: Input/output error".to_string()),
+            Err("i2c: Input/output error".to_string()),
+            Err(dormant_displays::vcp_ops::INPUT_SOURCE_SKIPPED.to_string()),
+        ]));
+        let (_config_tx, _executors_tx, _ctl_rx, _state, cancel) = setup(sink.clone());
+        for _ in 0..3 {
+            tick().await;
+        }
+
+        assert_eq!(sink.reads(), 3);
+        assert_eq!(
+            sink.reprobes(),
+            0,
+            "a skipped read must not trigger reprobe"
+        );
+        cancel.cancel();
+    }
+
+    async fn poll_stale_switch_cache(input: u8) -> (Arc<DirectSwitchHandle>, HookedTestHarness) {
+        let sink = Arc::new(ScriptedSink {
+            command_input: Some(input),
+            ..ScriptedSink::with_inputs([
+                Ok(Some(input)),
+                Ok(Some(0x13)),
+                Err(dormant_displays::vcp_ops::INPUT_SOURCE_SKIPPED.to_string()),
+            ])
+        });
+        let mut cfg = config();
+        cfg.coordination.loss_confirmations = 1;
+        cfg.displays["shared"].shared_peer_input_write_code = Some(0x12);
+        let (harness, handle, _) = hooked_poller(cfg, sink.clone());
+        for _ in 0..3 {
+            tick().await;
+        }
+        assert_eq!(sink.reads(), 3);
+        (handle, harness)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pull_rejects_cached_local_after_unknown_then_skip() {
+        let (handle, (_config_tx, _executors_tx, state, cancel)) =
+            poll_stale_switch_cache(0x11).await;
+        let display = DisplayId("shared".to_string());
+        assert!(state.snapshot()[&display].owned);
+        assert_eq!(
+            handle.pull(display, SwitchReason::Cli, false).await,
+            SwitchOutcome::Switched,
+            "stale cache must not enter the already-local fast path"
+        );
+        cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn push_rejects_cached_peer_after_unknown_then_skip() {
+        let (handle, (_config_tx, _executors_tx, state, cancel)) =
+            poll_stale_switch_cache(0x12).await;
+        let display = DisplayId("shared".to_string());
+        assert!(!state.snapshot()[&display].owned);
+        assert_eq!(
+            handle.push(display, SwitchReason::Cli, false).await,
+            SwitchOutcome::Switched,
+            "stale cache must not enter the already-peer fast path"
+        );
+        cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn reprobe_waits_for_configured_failure_threshold() {
         let mut cfg = config();
         cfg.coordination.reprobe_failure_threshold = 5;
@@ -1866,6 +1983,24 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn skipped_read_does_not_emit_coord_poll_failing() {
+        let events = captured_events(
+            [
+                Err("i2c: Input/output error".to_string()),
+                Err(dormant_displays::vcp_ops::INPUT_SOURCE_SKIPPED.to_string()),
+            ],
+            2,
+        )
+        .await;
+        assert_eq!(
+            count_event(&events, "coord_poll_failing"),
+            0,
+            "a skipped read must not emit coord_poll_failing: {events:?}"
+        );
+        assert_eq!(count_event(&events, "coord_poll_skipped"), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn unknown_input_codes_log_at_most_once_per_interval_with_every_code_seen() {
         // Ticks are 6 s apart (t = 6, 12, ... 84 s) and the interval is 30 s.
         // Local is 0x11 and peer is 0x12, so 15, 16 and 20 are unknown.
@@ -1906,10 +2041,6 @@ mod tests {
     async fn poll_failures_log_kind_and_error_detail() {
         for (input, expected) in [
             (Err("i2c: Input/output error".to_string()), "kind=error"),
-            (
-                Err(dormant_displays::vcp_ops::INPUT_SOURCE_SKIPPED.to_string()),
-                "kind=skipped",
-            ),
             (Ok(None), "kind=no_readback"),
         ] {
             let events = captured_events(std::iter::repeat_n(input, 2), 2).await;
@@ -1920,11 +2051,6 @@ mod tests {
             assert!(failing.contains(expected), "{failing}");
             if expected == "kind=error" {
                 assert!(failing.contains("i2c: Input/output error"), "{failing}");
-            } else if expected == "kind=skipped" {
-                assert!(
-                    failing.contains(dormant_displays::vcp_ops::INPUT_SOURCE_SKIPPED),
-                    "{failing}"
-                );
             } else {
                 assert!(failing.contains("error="), "{failing}");
             }
@@ -2213,16 +2339,15 @@ mod tests {
         cancel.cancel();
     }
 
-    /// Fix B (#138): an unknown code that is neither local nor peer is treated
-    /// as a transport failure — verdict held, debounce untouched.
+    /// An unknown code supplies no ownership evidence.
     #[tokio::test(start_paused = true)]
     async fn unknown_code_treated_as_failure_verdict_held() {
         // peer_read = 0x12 configured; 0x13 is unknown.
         let cfg = config_with_peer_read(0x12);
         let sink = Arc::new(ScriptedSink::with_inputs([
             Ok(Some(0x11)), // tick 1: owned, mine
-            Ok(Some(0x13)), // tick 2: Unknown → failure, verdict held
-            Ok(Some(0x11)), // tick 3: mine again, consecutive_failures reset
+            Ok(Some(0x13)), // tick 2: unknown, verdict held
+            Ok(Some(0x11)), // tick 3: mine again
         ]));
         let (_config_tx, _executors_tx, mut ctl_rx, state, cancel) = setup_with_config(cfg, sink);
         let events_layer = EventCapture::default();
@@ -2236,8 +2361,7 @@ mod tests {
         assert!(state.snapshot()[&DisplayId("shared".to_string())].owned);
         assert!(ctl_rx.try_recv().is_err(), "no OwnershipPoll expected");
         let captured = events.lock().unwrap().clone();
-        // No ownership-change, no loss_deferred, no disagreement — the unknown
-        // code was a transport failure, not an observation.
+        assert_eq!(count_event(&captured, "coord_poll_ok"), 2);
         assert!(
             !captured
                 .iter()
@@ -2269,7 +2393,8 @@ mod tests {
         assert_eq!(sink.reads(), 12);
         assert_eq!(sink.reprobes(), 0);
         assert!(record.owned);
-        assert_eq!(record.consecutive_failures, 12);
+        assert_eq!(record.consecutive_failures, 0);
+        assert!(record.has_unusable_input_since_success());
         cancel.cancel();
     }
 

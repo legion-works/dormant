@@ -136,6 +136,13 @@ pub enum PeerSighting {
     Seen,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputReadInterruption {
+    None,
+    Skipped,
+    Unknown,
+}
+
 /// Last known ownership and readback state for one shared display.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CoordRecord {
@@ -147,8 +154,10 @@ pub struct CoordRecord {
     pub input_code: Option<u8>,
     /// Panel state observed alongside the last successful input-source read.
     pub panel_state: Option<PanelState>,
-    /// Number of consecutive failed input-source reads since the last success.
+    /// Number of input-source read failures since the last valid observation.
+    /// Unrecognized input codes and skipped reads do not add to this count.
     pub consecutive_failures: u32,
+    input_read_interruption: InputReadInterruption,
     /// Consecutive agreeing observations toward a pending verdict change.
     /// Tracks both gain and loss. Reset to 0 on any raw-code disagreement
     /// or on return-to-current-verdict readings.
@@ -180,6 +189,7 @@ impl CoordRecord {
             input_code: None,
             panel_state: None,
             consecutive_failures: 0,
+            input_read_interruption: InputReadInterruption::None,
             pending_transition_count: 0,
             pending_transition_code: None,
             peer_seen_while_owned: PeerSighting::NotSeen,
@@ -189,6 +199,19 @@ impl CoordRecord {
             last_raw_change: None,
             transition_times: VecDeque::new(),
         }
+    }
+
+    /// Whether a read failed or returned an unknown code since the last valid observation.
+    #[must_use]
+    pub fn has_unusable_input_since_success(&self) -> bool {
+        self.consecutive_failures > 0
+            || self.input_read_interruption == InputReadInterruption::Unknown
+    }
+
+    /// Whether a failed, unknown, or skipped read prevents reuse of the last observation.
+    #[must_use]
+    pub fn is_input_observation_stale(&self) -> bool {
+        self.consecutive_failures > 0 || self.input_read_interruption != InputReadInterruption::None
     }
 }
 
@@ -229,6 +252,7 @@ fn record_success_state(record: &mut CoordRecord, observed: u8, panel_state: Opt
     record.input_code = Some(observed);
     record.panel_state = panel_state;
     record.consecutive_failures = 0;
+    record.input_read_interruption = InputReadInterruption::None;
     record.last_observed_code = Some(observed);
 }
 
@@ -553,6 +577,30 @@ impl CoordinationHandle {
         }
     }
 
+    /// Mark the last input observation stale without changing the verdict or failure count.
+    pub fn record_unknown_input(&self, display: &DisplayId) {
+        self.record_input_interruption(display, InputReadInterruption::Unknown);
+    }
+
+    /// Keep switch guards from using cached evidence after a skipped read.
+    pub fn record_skipped_input(&self, display: &DisplayId) {
+        self.record_input_interruption(display, InputReadInterruption::Skipped);
+    }
+
+    fn record_input_interruption(&self, display: &DisplayId, kind: InputReadInterruption) {
+        if let Some(record) = self
+            .records
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(display)
+        {
+            // A skip does not clear a pending recovery log for an unknown code.
+            if record.input_read_interruption != InputReadInterruption::Unknown {
+                record.input_read_interruption = kind;
+            }
+        }
+    }
+
     /// Immediately mark a display as owned — called after a verified-successful
     /// local write (issue #139).  The machine has first-hand proof that it owns
     /// the panel; waiting for the debounced poll to independently rediscover
@@ -584,6 +632,7 @@ impl CoordinationHandle {
             record.peer_seen_while_owned = PeerSighting::NotSeen;
             record.return_confirm_count = 0;
             record.consecutive_failures = 0;
+            record.input_read_interruption = InputReadInterruption::None;
             // Set to the verified local code so the next observation of the
             // same code correctly sees "no change" rather than a disagreement.
             record.last_observed_code = Some(verified_code);

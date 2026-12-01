@@ -701,7 +701,7 @@ impl DirectSwitchHandle {
     ///
     /// Freshness is derived entirely from what [`CoordRecord`] already
     /// tracks — `owned`, `has_successful_input_read`,
-    /// `consecutive_failures`, and `last_observed_code`.  No new clock is
+    /// `is_input_observation_stale`, and `last_observed_code`. No new clock is
     /// introduced: the cache's pending-transition state already enforces that
     /// `last_observed_code` only stays equal to the verdict's input while
     /// the cached verdict remains stable, so the two together suffice.
@@ -716,13 +716,13 @@ impl DirectSwitchHandle {
         let Some(record) = snapshot.get(display) else {
             return false;
         };
-        // Any failed read since the last good one disqualifies the cache: a
+        // A stale observation disqualifies the cache: a
         // shared panel's DDC goes unresponsive for seconds while it changes
         // input, so a failure streak usually means the peer just switched it.
         // This is only a pre-filter; the caller confirms with a fresh read.
         record.owned
             && record.has_successful_input_read
-            && record.consecutive_failures == 0
+            && !record.is_input_observation_stale()
             && record.last_observed_code == Some(local_code)
     }
 
@@ -789,7 +789,7 @@ impl DirectSwitchHandle {
         };
         !record.owned
             && record.has_successful_input_read
-            && record.consecutive_failures == 0
+            && !record.is_input_observation_stale()
             && record.last_observed_code == Some(peer_code)
     }
 

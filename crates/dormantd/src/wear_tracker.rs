@@ -634,10 +634,7 @@ fn split_exposure_slices(
     start: Instant,
     boundary: Instant,
 ) -> Option<Vec<ScreensaverExposureSlice>> {
-    let mut current = reports
-        .iter()
-        .rfind(|report| report.observed_at <= start)?
-        .clone();
+    let mut current = reports.iter().rfind(|report| report.observed_at <= start)?;
     let mut cursor = start;
     let mut slices = Vec::new();
     for report in reports.iter().filter(|report| report.observed_at > start) {
@@ -645,19 +642,28 @@ fn split_exposure_slices(
         if at > cursor {
             slices.push(ScreensaverExposureSlice {
                 span: at.duration_since(cursor),
-                luma: current.luma.clone(),
+                luma: exposure_luma(current),
             });
         }
-        current = report.clone();
+        current = report;
         cursor = at;
     }
     if cursor < boundary {
         slices.push(ScreensaverExposureSlice {
             span: boundary.duration_since(cursor),
-            luma: current.luma,
+            luma: exposure_luma(current),
         });
     }
     Some(slices)
+}
+
+#[cfg(feature = "render")]
+fn exposure_luma(report: &ScreensaverItemReport) -> ScreensaverExposureLuma {
+    if report.uri.is_none() {
+        ScreensaverExposureLuma::NoItem
+    } else {
+        ScreensaverExposureLuma::Item(report.luma.clone())
+    }
 }
 
 #[cfg(feature = "render")]
@@ -695,7 +701,10 @@ fn collect_exposure_slices(
             tracing::warn!(event = "screensaver_item_journal_unavailable");
             output.insert(
                 display_id.clone(),
-                vec![ScreensaverExposureSlice { span, luma: None }],
+                vec![ScreensaverExposureSlice {
+                    span,
+                    luma: ScreensaverExposureLuma::MissingHistory,
+                }],
             );
             continue;
         };
@@ -718,8 +727,12 @@ fn collect_exposure_slices(
                 .screensaver_items
                 .insert(display_id.clone(), report.clone());
         }
-        let slices = split_exposure_slices(&reports, start, boundary)
-            .unwrap_or_else(|| vec![ScreensaverExposureSlice { span, luma: None }]);
+        let slices = split_exposure_slices(&reports, start, boundary).unwrap_or_else(|| {
+            vec![ScreensaverExposureSlice {
+                span,
+                luma: ScreensaverExposureLuma::MissingHistory,
+            }]
+        });
         output.insert(display_id.clone(), slices);
     }
 
@@ -791,7 +804,16 @@ struct TrackerState {
 #[derive(Debug, Clone, PartialEq)]
 struct ScreensaverExposureSlice {
     span: Duration,
-    luma: Option<LumaGrid>,
+    luma: ScreensaverExposureLuma,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum ScreensaverExposureLuma {
+    #[cfg(feature = "render")]
+    NoItem,
+    MissingHistory,
+    #[cfg(any(feature = "render", test))]
+    Item(Option<LumaGrid>),
 }
 
 /// One action the pure [`tick`] wants the async shell to perform.
@@ -977,6 +999,16 @@ fn screensaver_uniform_fallback(
         );
     }
     latches.insert(display_id.clone(), true);
+    attribute_screensaver_uniform_span(display_id, span, norm, actions, ledger);
+}
+
+fn attribute_screensaver_uniform_span(
+    display_id: &DisplayId,
+    span: Duration,
+    norm: f64,
+    actions: &mut Vec<TrackerAction>,
+    ledger: &mut WearLedger,
+) {
     ledger.attribute_uniform(span, norm);
     actions.push(TrackerAction::Attribute {
         display: display_id.clone(),
@@ -1161,82 +1193,98 @@ fn tick_with_grids(
         };
 
         if stage_kind == "render_screensaver" {
-            if let Some(slices) = exposures.get(&display_id) {
-                if slices.is_empty()
-                    || slices.iter().map(|slice| slice.span).sum::<Duration>() != span
-                {
-                    screensaver_uniform_fallback(
-                        fallback_latches,
-                        &display_id,
-                        span,
-                        norm,
-                        "invalid_exposure_slices",
-                        &mut actions,
-                        ledger,
-                    );
-                } else {
-                    for slice in slices {
-                        let Some(luma) = slice.luma.as_ref() else {
-                            screensaver_uniform_fallback(
-                                fallback_latches,
-                                &display_id,
-                                slice.span,
-                                norm,
-                                "luma_unavailable",
-                                &mut actions,
-                                ledger,
-                            );
-                            continue;
-                        };
-                        let Some(cells) = resample_area(
-                            &luma.cells,
-                            LUMA_GRID_ROWS,
-                            LUMA_GRID_COLS,
-                            ledger.grid_rows,
-                            ledger.grid_cols,
-                        ) else {
-                            screensaver_uniform_fallback(
-                                fallback_latches,
-                                &display_id,
-                                slice.span,
-                                norm,
-                                "luma_invalid",
-                                &mut actions,
-                                ledger,
-                            );
-                            continue;
-                        };
-                        if ledger.attribute_spatial(slice.span, norm, &cells).is_err() {
-                            screensaver_uniform_fallback(
-                                fallback_latches,
-                                &display_id,
-                                slice.span,
-                                norm,
-                                "ledger_grid_mismatch",
-                                &mut actions,
-                                ledger,
-                            );
-                            continue;
-                        }
-                        fallback_latches.insert(display_id.clone(), false);
-                        actions.push(TrackerAction::Attribute {
-                            display: display_id.clone(),
-                            span: slice.span,
-                            norm,
-                            mode: WearAttributionMode::Uniform,
-                        });
-                    }
-                }
-            } else {
+            let missing_history = [ScreensaverExposureSlice {
+                span,
+                luma: ScreensaverExposureLuma::MissingHistory,
+            }];
+            let slices = exposures
+                .get(&display_id)
+                .map_or(&missing_history[..], Vec::as_slice);
+            if slices.is_empty() || slices.iter().map(|slice| slice.span).sum::<Duration>() != span
+            {
                 screensaver_uniform_fallback(
                     fallback_latches,
                     &display_id,
                     span,
                     norm,
-                    "item_journal_incomplete",
+                    "invalid_exposure_slices",
                     &mut actions,
                     ledger,
                 );
+            } else {
+                for slice in slices {
+                    let luma = match &slice.luma {
+                        #[cfg(feature = "render")]
+                        ScreensaverExposureLuma::NoItem => {
+                            fallback_latches.insert(display_id.clone(), false);
+                            attribute_screensaver_uniform_span(
+                                &display_id,
+                                slice.span,
+                                norm,
+                                &mut actions,
+                                ledger,
+                            );
+                            continue;
+                        }
+                        #[cfg(any(feature = "render", test))]
+                        ScreensaverExposureLuma::Item(Some(luma)) => Ok(luma),
+                        #[cfg(any(feature = "render", test))]
+                        ScreensaverExposureLuma::Item(None) => Err("luma_unavailable"),
+                        ScreensaverExposureLuma::MissingHistory => Err("item_journal_incomplete"),
+                    };
+                    let luma: &LumaGrid = match luma {
+                        Ok(luma) => luma,
+                        Err(reason) => {
+                            screensaver_uniform_fallback(
+                                fallback_latches,
+                                &display_id,
+                                slice.span,
+                                norm,
+                                reason,
+                                &mut actions,
+                                ledger,
+                            );
+                            continue;
+                        }
+                    };
+                    let Some(cells) = resample_area(
+                        &luma.cells,
+                        LUMA_GRID_ROWS,
+                        LUMA_GRID_COLS,
+                        ledger.grid_rows,
+                        ledger.grid_cols,
+                    ) else {
+                        screensaver_uniform_fallback(
+                            fallback_latches,
+                            &display_id,
+                            slice.span,
+                            norm,
+                            "luma_invalid",
+                            &mut actions,
+                            ledger,
+                        );
+                        continue;
+                    };
+                    if ledger.attribute_spatial(slice.span, norm, &cells).is_err() {
+                        screensaver_uniform_fallback(
+                            fallback_latches,
+                            &display_id,
+                            slice.span,
+                            norm,
+                            "ledger_grid_mismatch",
+                            &mut actions,
+                            ledger,
+                        );
+                        continue;
+                    }
+                    fallback_latches.insert(display_id.clone(), false);
+                    actions.push(TrackerAction::Attribute {
+                        display: display_id.clone(),
+                        span: slice.span,
+                        norm,
+                        mode: WearAttributionMode::Uniform,
+                    });
+                }
             }
         } else {
             fallback_latches.insert(display_id.clone(), false);
@@ -4104,7 +4152,7 @@ mod tests {
             display.clone(),
             vec![ScreensaverExposureSlice {
                 span: Duration::from_secs(60),
-                luma: Some(luma),
+                luma: ScreensaverExposureLuma::Item(Some(luma)),
             }],
         )]);
         let actions = tick(
@@ -4141,7 +4189,7 @@ mod tests {
             display.clone(),
             vec![ScreensaverExposureSlice {
                 span: Duration::from_secs(60),
-                luma: None,
+                luma: ScreensaverExposureLuma::Item(None),
             }],
         )]);
         let screensaver = Some(StageInfo {
@@ -4190,7 +4238,7 @@ mod tests {
             display.clone(),
             vec![ScreensaverExposureSlice {
                 span: Duration::from_secs(60),
-                luma: Some(dormant_core::spatial_grid::LumaGrid::new(vec![1.0; 9 * 16]).unwrap()),
+                luma: ScreensaverExposureLuma::Item(LumaGrid::new(vec![1.0; 9 * 16])),
             }],
         )]);
 
@@ -4234,21 +4282,15 @@ mod tests {
             vec![
                 ScreensaverExposureSlice {
                     span: Duration::from_secs(10),
-                    luma: Some(
-                        dormant_core::spatial_grid::LumaGrid::new(vec![1.0; 9 * 16]).unwrap(),
-                    ),
+                    luma: ScreensaverExposureLuma::Item(LumaGrid::new(vec![1.0; 9 * 16])),
                 },
                 ScreensaverExposureSlice {
                     span: Duration::from_secs(20),
-                    luma: Some(
-                        dormant_core::spatial_grid::LumaGrid::new(vec![0.5; 9 * 16]).unwrap(),
-                    ),
+                    luma: ScreensaverExposureLuma::Item(LumaGrid::new(vec![0.5; 9 * 16])),
                 },
                 ScreensaverExposureSlice {
                     span: Duration::from_secs(30),
-                    luma: Some(
-                        dormant_core::spatial_grid::LumaGrid::new(vec![0.25; 9 * 16]).unwrap(),
-                    ),
+                    luma: ScreensaverExposureLuma::Item(LumaGrid::new(vec![0.25; 9 * 16])),
                 },
             ],
         )]);
@@ -4299,7 +4341,7 @@ mod tests {
             display.clone(),
             vec![ScreensaverExposureSlice {
                 span: Duration::from_secs(60),
-                luma: Some(luma),
+                luma: ScreensaverExposureLuma::Item(Some(luma)),
             }],
         )]);
         let _ = tick(
@@ -4378,7 +4420,7 @@ mod tests {
             display.clone(),
             vec![ScreensaverExposureSlice {
                 span: Duration::from_secs(60),
-                luma: None,
+                luma: ScreensaverExposureLuma::Item(None),
             }],
         )]);
         let log = capture_tracing(|| {
@@ -4434,14 +4476,14 @@ mod tests {
             display.clone(),
             vec![ScreensaverExposureSlice {
                 span: Duration::from_secs(60),
-                luma: None,
+                luma: ScreensaverExposureLuma::Item(None),
             }],
         )]);
         let ready = HashMap::from([(
             display.clone(),
             vec![ScreensaverExposureSlice {
                 span: Duration::from_secs(60),
-                luma: Some(dormant_core::spatial_grid::LumaGrid::new(vec![1.0; 9 * 16]).unwrap()),
+                luma: ScreensaverExposureLuma::Item(LumaGrid::new(vec![1.0; 9 * 16])),
             }],
         )]);
         let log = capture_tracing(|| {
@@ -4484,6 +4526,92 @@ mod tests {
 
     #[cfg(feature = "render")]
     #[test]
+    fn screensaver_clear_reports_add_uniform_wear_without_warnings() {
+        let display = DisplayId("mon".into());
+        let mut state = TrackerState::default();
+        state
+            .ledgers
+            .insert(display.clone(), fresh_ledger(&display, 0));
+        let snapshot = snapshot_with(
+            &display,
+            "staged",
+            Some(StageInfo {
+                idx: 0,
+                kind: StageKind::RenderScreensaver,
+            }),
+        );
+        let cfg = WearConfig::default();
+        let span = Duration::from_secs(60);
+        let start = Instant::now();
+        let grid = LumaGrid::new(
+            (0..9 * 16)
+                .map(|cell| if cell % 16 < 8 { 0.25 } else { 0.75 })
+                .collect(),
+        );
+        let reports = [(0, None), (15, Some("image.png")), (45, None)].map(|(offset, uri)| {
+            ScreensaverItemReport {
+                display_id: display.clone(),
+                uri: uri.map(str::to_owned),
+                luma: uri.and(grid.clone()),
+                observed_at: start + Duration::from_secs(offset),
+            }
+        });
+        let journal = Arc::new(std::sync::Mutex::new(HashMap::from([(
+            display.clone(),
+            VecDeque::from(reports),
+        )])));
+        let exposures = collect_exposure_slices(&journal, &mut state, start + span, &cfg);
+        let mut actions = Vec::new();
+        let logs = capture_tracing(|| {
+            actions = tick(
+                &mut state,
+                &snapshot,
+                &HashMap::new(),
+                &cfg,
+                60,
+                span,
+                None,
+                None,
+                &exposures,
+            );
+        });
+        assert!(
+            !logs.contains("wear_screensaver_luma_fallback"),
+            "clear reports must not warn about missing image luma: {logs}"
+        );
+        let ledger = &state.ledgers[&display];
+        let uniform_hours = 30.0 / 3600.0 * cfg.screensaver_factor;
+        let image_mean_hours = 30.0 / 3600.0 * cfg.screensaver_factor * 0.5;
+        assert!(
+            (ledger.total_on_hours - (uniform_hours + image_mean_hours)).abs() < 1e-12,
+            "the ledger must count both clear spans and the image span: got {} hours",
+            ledger.total_on_hours
+        );
+        let attributed_spans = actions
+            .iter()
+            .filter_map(|action| match action {
+                TrackerAction::Attribute { span, .. } => Some(span.as_secs()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            attributed_spans,
+            [15, 30, 15],
+            "the full minute must be attributed"
+        );
+        for (index, cell) in ledger.cells.iter().enumerate() {
+            let cols = usize::from(ledger.grid_cols);
+            let image_luma = if index % cols < cols / 2 { 0.25 } else { 0.75 };
+            let expected = uniform_hours + 30.0 / 3600.0 * cfg.screensaver_factor * image_luma;
+            assert!(
+                (cell.wear_hours - expected).abs() < 1e-12,
+                "clear spans must add equal wear to every cell; only the image may vary by cell"
+            );
+        }
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
     fn staged_screensaver_uses_pre_window_item_for_leading_dwell() {
         let display = DisplayId("mon".into());
         let mut state = TrackerState::default();
@@ -4516,8 +4644,14 @@ mod tests {
             slices.iter().map(|slice| slice.span).collect::<Vec<_>>(),
             [Duration::from_secs(30), Duration::from_secs(30),]
         );
-        assert_eq!(slices[0].luma.as_ref().unwrap().cells[0], 1.0);
-        assert_eq!(slices[1].luma.as_ref().unwrap().cells[0], 0.5);
+        assert_eq!(
+            slices[0].luma,
+            ScreensaverExposureLuma::Item(LumaGrid::new(vec![1.0; 9 * 16]))
+        );
+        assert_eq!(
+            slices[1].luma,
+            ScreensaverExposureLuma::Item(LumaGrid::new(vec![0.5; 9 * 16]))
+        );
     }
 
     #[cfg(feature = "render")]
@@ -4594,7 +4728,7 @@ mod tests {
         let fallback = exposures.get(&display).expect("incomplete window marker");
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].span, Duration::from_secs(60));
-        assert!(fallback[0].luma.is_none());
+        assert_eq!(fallback[0].luma, ScreensaverExposureLuma::MissingHistory);
 
         let snapshot = snapshot_with(
             &display,
@@ -4646,7 +4780,7 @@ mod tests {
             display.clone(),
             vec![ScreensaverExposureSlice {
                 span: Duration::from_secs(60),
-                luma: Some(luma),
+                luma: ScreensaverExposureLuma::Item(Some(luma)),
             }],
         )]);
         let actions = tick(
@@ -4703,7 +4837,7 @@ mod tests {
             display.clone(),
             vec![ScreensaverExposureSlice {
                 span: Duration::from_secs(60),
-                luma: Some(dormant_core::spatial_grid::LumaGrid::new(vec![0.5; 9 * 16]).unwrap()),
+                luma: ScreensaverExposureLuma::Item(LumaGrid::new(vec![0.5; 9 * 16])),
             }],
         )]);
         let _ = tick(

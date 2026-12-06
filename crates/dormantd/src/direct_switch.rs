@@ -2220,14 +2220,6 @@ mod tests {
             Some(coord.clone()),
         );
 
-        // Before pull, the coordination handle says we don't own (seeded as owned=true).
-        // Let's first set it to false to simulate the acquiring side.
-        {
-            let mut records = coord.records.write().unwrap();
-            if let Some(record) = records.get_mut(&display_id()) {
-                record.owned = false;
-            }
-        }
         assert!(!coord.snapshot()[&display_id()].owned);
 
         let outcome = handle
@@ -2280,6 +2272,7 @@ mod tests {
         let display = display_id();
         let aliases = idempotency_aliases();
         let coordination = dormant_core::coordination::CoordinationHandle::new([display.clone()]);
+        coordination.mark_owned_immediate(&display, LOCAL_READ);
         let peer = coordination.record_input_observation(&display, PEER_READ, &aliases, 2, None);
         assert_eq!(peer.deferred_loss_count, Some(1));
         assert!(coordination.snapshot()[&display].owned);
@@ -2781,7 +2774,9 @@ mod tests {
             sink.set_input_read_result(Ok(Some(PEER_READ)));
             let coordination = (case != "no cache").then(|| {
                 let coord = dormant_core::coordination::CoordinationHandle::new([id.clone()]);
-                if case != "loss pending" {
+                if case == "loss pending" {
+                    coord.mark_owned_immediate(&id, LOCAL_READ);
+                } else {
                     record_observation(&coord, PEER_READ);
                 }
                 if case == "failed read" {
@@ -3263,8 +3258,7 @@ mod tests {
         let handle_a = build_convergence_handle(dc_a, sink_a.clone(), hook_engine_a, tx_a);
         let handle_b = build_convergence_handle(dc_b, sink_b.clone(), hook_engine_b, tx_b);
 
-        // Coordination handles for poll simulation (same display, same
-        // initial owned=true from the seeded CoordRecord).
+        // Coordination handles for poll simulation.
         let coord_a =
             dormant_core::coordination::CoordinationHandle::new([display_id()].into_iter());
         let coord_b =
@@ -3294,6 +3288,8 @@ mod tests {
         assert_eq!(res_b, SwitchOutcome::Switched, "host B first pull");
         assert_eq!(sink_a.write_calls(), 1, "host A: one write per edge");
         assert_eq!(sink_b.write_calls(), 1, "host B: one write per edge");
+        coord_a.mark_owned_immediate(&display_id(), aliases_a.local_read);
+        coord_b.mark_owned_immediate(&display_id(), aliases_b.local_read);
 
         // Yield to let the spawned after_acquire hooks complete in
         // paused time.

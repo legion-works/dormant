@@ -55,8 +55,9 @@ describe("OwnershipPair", () => {
   });
 
   it("shows unreadable when observed_input_code is null", () => {
-    render(<OwnershipPair displayId="test" snap={snap({ observed_input_code: null })} config={dc()} size="full" />);
+    render(<OwnershipPair displayId="test" snap={snap({ owned: false, observed_input_code: null })} config={dc()} size="full" />);
     expect(screen.getAllByText("unreadable").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("UNKNOWN")).toBeInTheDocument();
   });
 
   it("renders both machines' four code values at full size", () => {

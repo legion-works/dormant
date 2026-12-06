@@ -2394,8 +2394,20 @@ impl RulesEngine {
         let Some(machine) = self.machines.get_mut(display) else {
             return;
         };
+        let unobserved_shared = matches!(
+            input,
+            Input::ZonePresent(true)
+                | Input::ForceWake
+                | Input::InputWake
+                | Input::ForceBlank
+                | Input::SoftBlank
+        ) && self
+            .coordination
+            .as_ref()
+            .is_some_and(|coordination| coordination.is_unobserved_shared(display));
         let was_paused = machine.overlays().paused.is_some();
-        let (effects, transition) = machine.step_with_transition(input, now);
+        let (effects, transition) =
+            machine.step_with_observation(input, now, unobserved_shared.then_some(display));
         let is_paused = machine.overlays().paused.is_some();
         if let Some((old_phase, new_phase)) = transition {
             self.emit_phase_transition(display, old_phase, new_phase);
@@ -5585,6 +5597,135 @@ mod tests {
             events.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
+    }
+
+    #[tokio::test]
+    async fn unobserved_shared_display_skips_blank_ladder_and_manual_blanks() {
+        struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for LogWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                std::io::Write::write(&mut *self.0.lock().unwrap(), bytes)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let display = DisplayId("shared".into());
+        let coordination = CoordinationHandle::new([display.clone()]);
+        coordination.record_failure(&display);
+        coordination.record_unknown_input(&display);
+        let executors: HashMap<DisplayId, Arc<dyn CommandSink>> = HashMap::from([(
+            display.clone(),
+            Arc::new(RecordingSink::new()) as Arc<dyn CommandSink>,
+        )]);
+        let mut engine = manual_display_engine(
+            display.clone(),
+            executors,
+            Arc::new(crate::coordination::CoordinationGate::new(
+                coordination.clone(),
+            )),
+        )
+        .with_coordination_handle(coordination.clone());
+        let now = Tick::now();
+        let grace_end = Tick(now.0 + crate::config::defaults::GRACE_PERIOD);
+        engine.step_machine(&display, Input::ZonePresent(false), now);
+        engine.step_machine(&display, Input::Tick, grace_end);
+
+        assert_eq!(
+            engine.machines[&display].cmd_gen(),
+            0,
+            "unobserved shared display must not enter the blank ladder"
+        );
+        let snapshot = snapshot_of(&mut engine);
+        assert!(!snapshot.displays[0].1.owned);
+        assert_eq!(snapshot.displays[0].1.observed_input_code, None);
+
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = Arc::clone(&log);
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || LogWriter(Arc::clone(&captured)))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            engine.handle_control(ControlMsg::SoftBlank(display.clone()));
+            engine.handle_control(ControlMsg::ForceBlank(display.clone()));
+        });
+        let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        let refused: Vec<_> = log
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|event| event["fields"]["event"] == "manual_blank_refused_unobserved")
+            .collect();
+        assert_eq!(
+            refused.len(),
+            2,
+            "each manual blank refusal must log a WARN"
+        );
+        for (event, mode) in refused.iter().zip(["soft", "hard"]) {
+            assert_eq!(event["level"], "WARN");
+            assert_eq!(event["fields"]["display"], "shared");
+            assert_eq!(event["fields"]["mode"], mode);
+        }
+        assert_eq!(
+            engine.machines[&display].cmd_gen(),
+            0,
+            "manual blanks must not power off an unobserved shared display"
+        );
+
+        assert_eq!(
+            coordination.record_success(&display, 0x11, 0x11, None),
+            Some(false)
+        );
+        engine.handle_control(ControlMsg::OwnershipPoll {
+            display: display.clone(),
+        });
+        assert!(snapshot_of(&mut engine).displays[0].1.owned);
+        engine.step_machine(&display, Input::Tick, grace_end);
+        assert_eq!(
+            engine.machines[&display].cmd_gen(),
+            1,
+            "confirmed ownership must rearm the blank ladder"
+        );
+    }
+
+    #[tokio::test]
+    async fn unobserved_shared_display_wakes_on_presence_and_operator_request() {
+        for wake in [Input::ZonePresent(true), Input::ForceWake] {
+            let display = DisplayId("shared".into());
+            let coordination = CoordinationHandle::new([display.clone()]);
+            let sink = Arc::new(RecordingSink::new());
+            let executors: HashMap<DisplayId, Arc<dyn CommandSink>> =
+                HashMap::from([(display.clone(), sink.clone() as Arc<dyn CommandSink>)]);
+            let mut engine = manual_display_engine(
+                display.clone(),
+                executors,
+                Arc::new(crate::coordination::CoordinationGate::new(
+                    coordination.clone(),
+                )),
+            )
+            .with_coordination_handle(coordination);
+            let now = Tick::now();
+            if matches!(wake, Input::ZonePresent(_)) {
+                engine.step_machine(&display, Input::ZonePresent(false), now);
+                engine.step_machine(&display, Input::Tick, now);
+            }
+            engine.step_one(&display, wake);
+
+            assert_eq!(
+                engine.machines[&display].phase_name(),
+                "waking",
+                "unobserved shared display must still wake"
+            );
+            let result = engine
+                .results_rx
+                .recv()
+                .await
+                .expect("wake reports a result");
+            assert!(matches!(result, InternalResult::Wake { .. }));
+            assert!(matches!(sink.log().as_slice(), [(_, SinkCmd::Wake)]));
+        }
     }
 
     #[tokio::test]

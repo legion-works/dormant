@@ -122,7 +122,11 @@ fn render_table_with_sampling(
             table.add_row(vec![
                 id.as_str(),
                 phase.as_str(),
-                if d.owned { "local" } else { "peer" },
+                match (d.owned, d.observed_input_code) {
+                    (true, _) => "local",
+                    (false, None) => "unknown",
+                    (false, Some(_)) => "peer",
+                },
                 if snapshot.kvm.as_ref().is_some_and(|kvm| {
                     kvm.switch_capable_displays
                         .iter()
@@ -530,6 +534,8 @@ mod tests {
         let mut snap = canned_snapshot();
         snap.displays[0].1.scope = dormant_core::config::DisplayScope::Shared;
         snap.displays[0].1.owned = false;
+        assert!(render_table(&snap).contains("unknown"));
+        snap.displays[0].1.observed_input_code = Some(0x12);
         snap.kvm = Some(dormant_core::rules::KvmStatus {
             keymap: dormant_core::config::KeymapConfig {
                 claim_hotkey: Some("Ctrl+F12".into()),

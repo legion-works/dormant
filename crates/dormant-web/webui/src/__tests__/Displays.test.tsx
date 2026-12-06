@@ -317,12 +317,17 @@ describe("Displays", () => {
   });
 
   it("shared display shows peer-holds-panel in held-by when not owned", () => {
-    renderDisplayCard("shared-tv", sharedDisplay({ owned: false }), { scope: "shared" });
+    renderDisplayCard("shared-tv", sharedDisplay({ owned: false, observed_input_code: 0x12 }), { scope: "shared" });
 
     // Phase dot shows for active
     expect(screen.getByText("shared-tv")).toBeInTheDocument();
     // Held-by column: shared + not owned → "peer holds panel"
     expect(screen.getByText("peer holds panel")).toBeInTheDocument();
+  });
+
+  it("shows an unknown owner without an input observation", () => {
+    renderDisplayCard("shared-tv", sharedDisplay({ owned: false, observed_input_code: null }), { scope: "shared" });
+    expect(screen.getByText("owner unknown")).toBeInTheDocument();
   });
 
   it("shared display shows rule · zone in held-by when owned", () => {

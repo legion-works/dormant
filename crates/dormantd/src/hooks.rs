@@ -628,7 +628,7 @@ fn log_spawned_outcome(
             kind = %kind,
             elapsed_ms,
         ),
-        Err(reason) if is_timeout_error(reason) => warn!(
+        Err(reason) if is_action_timeout_for_logging(kind, reason) => warn!(
             event = "hook_timeout",
             slot = %label,
             index,
@@ -706,7 +706,7 @@ fn log_decision_outcome(
             kind = %kind,
             elapsed_ms,
         ),
-        Err(reason) if is_timeout_error(reason) => warn!(
+        Err(reason) if is_action_timeout_for_logging(kind, reason) => warn!(
             event = "hook_timeout",
             slot = %label,
             index = decision.index,
@@ -736,12 +736,18 @@ fn action_kind(action: &HookAction) -> &'static str {
     }
 }
 
-/// True when `reason` looks like an `E_HOOK_TIMEOUT`-prefixed message —
-/// used to discriminate timeout from ordinary failure when selecting the
-/// log anchor (`hook_timeout` vs `hook_failed`).
+/// Only coded timeouts can take the slot deadline path.
 fn is_timeout_error(reason: &str) -> bool {
     reason.starts_with(E_HOOK_TIMEOUT)
 }
+
+/// Select the `hook_timeout` log event for a timed-out action. An MQTT
+/// publish timeout has no `E_HOOK_TIMEOUT` prefix. It stays an action
+/// failure for `abort_on_failure` and does not go to the slot-deadline path.
+fn is_action_timeout_for_logging(kind: &str, reason: &str) -> bool {
+    is_timeout_error(reason) || (kind == "mqtt" && reason == MQTT_TIMEOUT_REASON)
+}
+
 // ── RealHookRunner (production I/O) ───────────────────────────────────────────
 // ── RealHookRunner (production I/O) ───────────────────────────────────────────
 
@@ -1526,13 +1532,15 @@ pub enum MqttPublishError {
     Io(String),
 }
 
+const MQTT_TIMEOUT_REASON: &str = "timeout";
+
 impl std::fmt::Display for MqttPublishError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BrokerUrl(s) => write!(f, "bad broker url: {s}"),
             Self::Unavailable => write!(f, "publisher state inconsistent"),
             Self::Publish(s) => write!(f, "publish failed: {s}"),
-            Self::Timeout => write!(f, "timeout"),
+            Self::Timeout => f.write_str(MQTT_TIMEOUT_REASON),
             Self::Io(s) => write!(f, "io: {s}"),
         }
     }
@@ -1813,6 +1821,41 @@ mod tests {
         fn connect_count(&self) -> usize {
             *self.connect_count.lock().unwrap()
         }
+    }
+
+    struct NoPubAck;
+
+    #[async_trait]
+    impl MqttHookTransport for NoPubAck {
+        async fn connect(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&MqttCredential>,
+        ) -> Result<Box<dyn MqttHookConnection>, MqttPublishError> {
+            Ok(Box::new(Self))
+        }
+    }
+
+    #[async_trait]
+    impl MqttHookConnection for NoPubAck {
+        async fn publish(
+            self: Box<Self>,
+            topic: &str,
+            _: &str,
+        ) -> Result<Box<dyn MqttHookConnection>, MqttPublishError> {
+            if topic == "room/no-ack" {
+                std::future::pending().await
+            } else {
+                Ok(self)
+            }
+        }
+    }
+
+    fn no_puback_runner() -> Arc<dyn HookRunner> {
+        Arc::new(RealHookRunner::new(Arc::new(
+            MqttPublisher::with_transport("mqtt://localhost:1883".into(), None, Arc::new(NoPubAck)),
+        )))
     }
 
     fn make_command_action(
@@ -2177,6 +2220,121 @@ mod tests {
                     .any(|line| expected.iter().all(|field| line.contains(field))),
                 "hook log must report {expected:?}; found {logs:?}"
             );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mqtt_missing_puback_logs_action_timeout() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let writer = CaptureWriter(captured.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        for blocking in [true, false] {
+            let actions = [make_mqtt_action(
+                "room/no-ack",
+                "ready",
+                Duration::from_millis(200),
+                Some(blocking),
+                false,
+            )];
+            run_slot(
+                HookSlot {
+                    context: ctx_for(Phase::Before, Direction::Acquire),
+                    actions: &actions,
+                    deadline: tokio::time::Instant::now() + Duration::from_millis(100),
+                },
+                no_puback_runner(),
+            )
+            .await;
+
+            let terminal = timeout(Duration::from_secs(1), async {
+                let mut poll = tokio::time::interval(Duration::from_millis(20));
+                loop {
+                    poll.tick().await;
+                    if let Some(line) = captured.lock().unwrap().iter().find(|line| {
+                        ["hook_timeout", "hook_failed", "hook_slot_timeout"]
+                            .iter()
+                            .any(|event| line.contains(event))
+                    }) {
+                        break line.clone();
+                    }
+                }
+            })
+            .await
+            .expect("MQTT hook must report its terminal event");
+            assert!(
+                ["hook_timeout", "kind=mqtt", "elapsed_ms="]
+                    .iter()
+                    .all(|field| terminal.contains(field)),
+                "MQTT hook must log hook_timeout with elapsed_ms (blocking={blocking}); got {terminal}"
+            );
+            captured.lock().unwrap().clear();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mqtt_missing_puback_preserves_slot_outcomes() {
+        let action_timeout = Duration::from_millis(200);
+        for (budget_ms, abort_on_failure, expected) in [
+            (
+                100,
+                true,
+                HookOutcome::Aborted {
+                    at_index: 0,
+                    reason: "timeout".into(),
+                },
+            ),
+            (
+                100,
+                false,
+                HookOutcome::Completed {
+                    started: 1,
+                    failed: 2,
+                    spawned: 0,
+                },
+            ),
+            (
+                1000,
+                true,
+                HookOutcome::Aborted {
+                    at_index: 0,
+                    reason: "timeout".into(),
+                },
+            ),
+            (
+                1000,
+                false,
+                HookOutcome::Completed {
+                    started: 2,
+                    failed: 1,
+                    spawned: 0,
+                },
+            ),
+        ] {
+            let actions = [
+                make_mqtt_action(
+                    "room/no-ack",
+                    "ready",
+                    action_timeout,
+                    None,
+                    abort_on_failure,
+                ),
+                make_mqtt_action("room/ack", "ready", action_timeout, None, false),
+            ];
+            let outcome = run_slot(
+                HookSlot {
+                    context: ctx_for(Phase::Before, Direction::Acquire),
+                    actions: &actions,
+                    deadline: tokio::time::Instant::now() + Duration::from_millis(budget_ms),
+                },
+                no_puback_runner(),
+            )
+            .await;
+            assert_eq!(outcome, expected, "{budget_ms}ms; abort={abort_on_failure}");
         }
     }
 

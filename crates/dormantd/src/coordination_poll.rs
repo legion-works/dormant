@@ -810,10 +810,11 @@ mod tests {
 
         async fn publish_mqtt(
             &self,
-            _topic: &str,
-            _payload: &str,
+            topic: &str,
+            payload: &str,
             _timeout: Duration,
         ) -> HookIoResult {
+            self.0.lock().unwrap().push(format!("{topic}={payload}"));
             Ok(())
         }
     }
@@ -2558,6 +2559,61 @@ mod tests {
         assert!(
             deferred[0].contains("pending_count=1") && deferred[1].contains("pending_count=2"),
             "each deferred gain event must report its confirmation count: {deferred:?}"
+        );
+        cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn observed_gain_publishes_usb_target_without_input_wake() {
+        let mut cfg = config();
+        let hooks = &mut cfg.displays.get_mut("shared").unwrap().hooks;
+        hooks.observed_gain_requires_presence = false;
+        hooks.on_observed_gain = vec![dormant_core::config::HookAction {
+            command: None,
+            mqtt: Some(dormant_core::config::schema::HookMqtt {
+                topic: "dormant/kvm/usb-target".into(),
+                payload: "mac".into(),
+            }),
+            ..hook_action("unused")
+        }];
+        let sink = Arc::new(ScriptedSink {
+            command_input: Some(0x11),
+            ..ScriptedSink::with_inputs([
+                Ok(Some(0x12)),
+                Ok(Some(0x12)),
+                Ok(Some(0x12)),
+                Ok(Some(0x11)),
+                Ok(Some(0x11)),
+                Ok(Some(0x11)),
+            ])
+        });
+        let ((_config_tx, _executors_tx, mut ctl_rx, state, cancel), handle, calls) =
+            hooked_poller_with_ctl_rx(cfg, Arc::clone(&sink));
+        let display = DisplayId("shared".into());
+        for _ in 0..3 {
+            tick().await;
+        }
+        assert!(!state.snapshot()[&display].owned);
+        for _ in 0..3 {
+            tick().await;
+        }
+        assert!(state.snapshot()[&display].owned);
+        assert_eq!(*calls.lock().unwrap(), ["dormant/kvm/usb-target=mac"]);
+        assert_eq!(*sink.writes.lock().unwrap(), 0);
+        while let Ok(msg) = ctl_rx.try_recv() {
+            assert!(
+                !matches!(msg, ControlMsg::InputWake(_)),
+                "observed gain must not send InputWake"
+            );
+        }
+
+        assert_eq!(
+            handle.pull(display.clone(), SwitchReason::Cli, false).await,
+            SwitchOutcome::AlreadyLocal
+        );
+        assert!(
+            matches!(ctl_rx.try_recv(), Ok(ControlMsg::InputWake(id)) if id == display),
+            "operator pull after an observed gain must send InputWake"
         );
         cancel.cancel();
     }

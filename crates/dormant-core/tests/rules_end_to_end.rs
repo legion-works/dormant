@@ -409,6 +409,7 @@ async fn exercise_handler_resumes_rule_even_when_reply_receiver_dropped() {
         .ctl_tx
         .send(ControlMsg::Exercise {
             display: display.clone(),
+            force_unobserved: false,
             reply: reply_tx,
         })
         .await
@@ -519,6 +520,7 @@ async fn exercise_sequence_unconfirmable_when_read_state_hangs() {
         .ctl_tx
         .send(ControlMsg::Exercise {
             display: display.clone(),
+            force_unobserved: false,
             reply: reply_tx,
         })
         .await
@@ -3260,6 +3262,7 @@ async fn exercise_handler_pauses_target_rule_and_unpauses_after() {
         .ctl_tx
         .send(ControlMsg::Exercise {
             display: display.clone(),
+            force_unobserved: false,
             reply: tx,
         })
         .await
@@ -3366,6 +3369,7 @@ async fn exercise_handler_runs_for_manual_only_display_with_empty_paused_rules()
         .ctl_tx
         .send(ControlMsg::Exercise {
             display: display.clone(),
+            force_unobserved: false,
             reply: tx,
         })
         .await

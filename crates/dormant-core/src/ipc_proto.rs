@@ -125,6 +125,9 @@ pub enum IpcRequest {
     Exercise {
         /// Display id to exercise.
         display: String,
+        /// Let the test run before the first input observation on a shared display.
+        #[serde(default, skip_serializing_if = "is_false")]
+        force_unobserved: bool,
     },
     /// Write the local input code to pull the display to this
     /// machine.  Replied via ordinary [`IpcResponse::ok`] /
@@ -635,15 +638,23 @@ mod tests {
 
     #[test]
     fn request_exercise_serde() {
-        let req = IpcRequest::Exercise {
-            display: "mon".into(),
-        };
-        let json = serde_json::to_string(&req).unwrap();
-        assert_eq!(json, r#"{"req":"exercise","display":"mon"}"#);
-        let back: IpcRequest = serde_json::from_str(&json).unwrap();
-        match back {
-            IpcRequest::Exercise { display } => assert_eq!(display, "mon"),
-            _ => panic!("expected Exercise"),
+        for (force_unobserved, expected_json) in [
+            (false, r#"{"req":"exercise","display":"mon"}"#),
+            (
+                true,
+                r#"{"req":"exercise","display":"mon","force_unobserved":true}"#,
+            ),
+        ] {
+            let req = IpcRequest::Exercise {
+                display: "mon".into(),
+                force_unobserved,
+            };
+            assert_eq!(serde_json::to_string(&req).unwrap(), expected_json);
+            let back: IpcRequest = serde_json::from_str(expected_json).unwrap();
+            assert!(
+                matches!(back, IpcRequest::Exercise { display, force_unobserved: force }
+                if display == "mon" && force == force_unobserved)
+            );
         }
     }
 

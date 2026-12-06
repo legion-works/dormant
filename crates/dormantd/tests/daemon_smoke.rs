@@ -950,6 +950,7 @@ async fn exercise_during_reload_finishes_or_cancels_before_teardown() {
         .control_sender()
         .send(ControlMsg::Exercise {
             display: DisplayId("mon".into()),
+            force_unobserved: false,
             reply: reply_tx,
         })
         .await
@@ -1043,6 +1044,7 @@ async fn operation_accepted_by_n_never_mutates_n_plus_1() {
         .control_sender()
         .send(ControlMsg::Exercise {
             display: DisplayId("mon".into()),
+            force_unobserved: false,
             reply: first_tx,
         })
         .await
@@ -1067,6 +1069,7 @@ async fn operation_accepted_by_n_never_mutates_n_plus_1() {
         .control_sender()
         .send(ControlMsg::Exercise {
             display: DisplayId("mon".into()),
+            force_unobserved: false,
             reply: post_tx,
         })
         .await
@@ -1114,6 +1117,7 @@ async fn busy_exercise_timeout_rejects_reload_and_keeps_n_live() {
         .control_sender()
         .send(ControlMsg::Exercise {
             display: DisplayId("mon".into()),
+            force_unobserved: false,
             reply: reply_tx,
         })
         .await
@@ -1138,6 +1142,7 @@ async fn busy_exercise_timeout_rejects_reload_and_keeps_n_live() {
         .control_sender()
         .send(ControlMsg::Exercise {
             display: DisplayId("mon".into()),
+            force_unobserved: false,
             reply: post_tx,
         })
         .await

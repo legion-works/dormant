@@ -158,6 +158,9 @@ pub enum DoctorSubcommand {
         /// Display id to exercise (must match a `[displays.<id>]` key in
         /// the daemon's loaded config).
         display: String,
+        /// Let the test run before the first input observation on a shared display.
+        #[arg(long)]
+        force_unobserved: bool,
     },
 }
 
@@ -285,7 +288,7 @@ async fn run_async(args: &DoctorArgs) -> Result<DoctorOutcome> {
             print_table(&results);
             Ok(outcome(&results))
         }
-        Some(DoctorSubcommand::Exercise { display: _ }) => {
+        Some(DoctorSubcommand::Exercise { .. }) => {
             // The doctor's CLI shape doesn't surface `--socket` (that's a
             // global on the parent `dormantctl` parser), so the exercise
             // subcommand is handled in `main.rs` after the socket path is
@@ -901,11 +904,13 @@ fn outcome(results: &[ProbeResult]) -> DoctorOutcome {
 pub fn run_exercise_with_socket(
     socket_path: &std::path::Path,
     display: &str,
+    force_unobserved: bool,
 ) -> Result<DoctorOutcome> {
     let resp = client::send_request(
         socket_path,
         &IpcRequest::Exercise {
             display: display.to_string(),
+            force_unobserved,
         },
     )?;
     if !resp.ok {
@@ -1313,10 +1318,16 @@ mod tests {
             #[command(subcommand)]
             sub: DoctorSubcommand,
         }
-        let cli = Wrapper::try_parse_from(["dormantctl", "exercise", "mon"]).expect("parse");
-        match cli.sub {
-            DoctorSubcommand::Exercise { display } => assert_eq!(display, "mon"),
-            other => panic!("expected Exercise, got {other:?}"),
+        for force in [false, true] {
+            let mut args = vec!["dormantctl", "exercise", "mon"];
+            if force {
+                args.push("--force-unobserved");
+            }
+            let cli = Wrapper::try_parse_from(args).expect("parse");
+            assert!(
+                matches!(cli.sub, DoctorSubcommand::Exercise { display, force_unobserved }
+                if display == "mon" && force_unobserved == force)
+            );
         }
     }
 

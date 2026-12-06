@@ -584,8 +584,11 @@ async fn handle_connection<S>(
                 let resp = handle_emergency_wake(&ctl_tx).await;
                 let _ = write_json(&mut writer, &resp).await;
             }
-            IpcRequest::Exercise { display } => {
-                let resp = handle_exercise(&ctl_tx, &display).await;
+            IpcRequest::Exercise {
+                display,
+                force_unobserved,
+            } => {
+                let resp = handle_exercise(&ctl_tx, &display, force_unobserved).await;
                 let _ = write_json(&mut writer, &resp).await;
             }
             IpcRequest::SwitchToLocal { display, force } => {
@@ -1034,7 +1037,11 @@ const EXERCISE_IPC_TIMEOUT: Duration = Duration::from_secs(20);
 /// forward a `Resume` (that would strand the pause if this caller
 /// timed out or disconnected); the resume fires from the engine's
 /// internal results channel as soon as the spawned sequence completes.
-async fn handle_exercise(ctl_tx: &mpsc::Sender<ControlMsg>, display: &str) -> IpcResponse {
+async fn handle_exercise(
+    ctl_tx: &mpsc::Sender<ControlMsg>,
+    display: &str,
+    force_unobserved: bool,
+) -> IpcResponse {
     match validate_display_name(ctl_tx, display).await {
         DisplayCheck::Known => {}
         DisplayCheck::Unknown(error) | DisplayCheck::Unavailable(error) => return error,
@@ -1043,6 +1050,7 @@ async fn handle_exercise(ctl_tx: &mpsc::Sender<ControlMsg>, display: &str) -> Ip
     let (tx, rx) = oneshot::channel();
     let msg = ControlMsg::Exercise {
         display: dormant_core::types::DisplayId(display.to_string()),
+        force_unobserved,
         reply: tx,
     };
     if ctl_tx.send(msg).await.is_err() {
@@ -2557,7 +2565,8 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn handle_exercise_rejects_when_snapshot_does_not_arrive() {
             let (ctl_tx, ctl_rx) = mpsc::channel(8);
-            let handler = tokio::spawn(async move { handle_exercise(&ctl_tx, "missing").await });
+            let handler =
+                tokio::spawn(async move { handle_exercise(&ctl_tx, "missing", false).await });
             assert_missing_snapshot_rejects(ctl_rx, handler).await;
         }
 
@@ -2603,16 +2612,24 @@ mod tests {
                 Some("exercise: timed out"),
             ] {
                 let (ctl_tx, mut ctl_rx) = mpsc::channel(2);
-                let handler = tokio::spawn(async move { handle_exercise(&ctl_tx, "main").await });
+                let force = expected_error.is_none();
+                let handler =
+                    tokio::spawn(async move { handle_exercise(&ctl_tx, "main", force).await });
                 let Some(ControlMsg::Snapshot(reply)) = ctl_rx.recv().await else {
                     panic!("exercise must request a snapshot before dispatch");
                 };
                 reply.send(single_display_snapshot("main")).unwrap();
                 let start = Instant::now();
-                let Some(ControlMsg::Exercise { display, reply }) = ctl_rx.recv().await else {
+                let Some(ControlMsg::Exercise {
+                    display,
+                    force_unobserved,
+                    reply,
+                }) = ctl_rx.recv().await
+                else {
                     panic!("exercise must dispatch its control request");
                 };
                 assert_eq!(display, expected.display);
+                assert_eq!(force_unobserved, force);
 
                 let pending_reply = match expected_error {
                     None => {

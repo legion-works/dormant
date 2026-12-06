@@ -80,6 +80,7 @@ pub(crate) async fn post_exercise(
         .ctl_tx
         .send(ControlMsg::Exercise {
             display: display.clone(),
+            force_unobserved: false,
             reply: reply_tx,
         })
         .await
@@ -259,7 +260,11 @@ mod tests {
                     ControlMsg::Snapshot(reply) => {
                         let _ = reply.send(snapshot_with_display(Some("main")));
                     }
-                    ControlMsg::Exercise { display, reply } => {
+                    ControlMsg::Exercise {
+                        display,
+                        force_unobserved: false,
+                        reply,
+                    } => {
                         assert_eq!(display, DisplayId("main".to_string()));
                         let _ = reply.send(ExerciseReport {
                             operation_id: None,

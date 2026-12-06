@@ -2406,7 +2406,8 @@ impl RulesEngine {
             .as_ref()
             .is_some_and(|coordination| coordination.is_unobserved_shared(display));
         let was_paused = machine.overlays().paused.is_some();
-        let (effects, transition) = machine.step_with_observation(input, now, unobserved_shared);
+        let (effects, transition) =
+            machine.step_with_observation(input, now, unobserved_shared.then_some(display));
         let is_paused = machine.overlays().paused.is_some();
         if let Some((old_phase, new_phase)) = transition {
             self.emit_phase_transition(display, old_phase, new_phase);
@@ -5600,6 +5601,17 @@ mod tests {
 
     #[tokio::test]
     async fn unobserved_shared_display_skips_blank_ladder_and_manual_blanks() {
+        struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for LogWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                std::io::Write::write(&mut *self.0.lock().unwrap(), bytes)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
         let display = DisplayId("shared".into());
         let coordination = CoordinationHandle::new([display.clone()]);
         coordination.record_failure(&display);
@@ -5630,8 +5642,32 @@ mod tests {
         assert!(!snapshot.displays[0].1.owned);
         assert_eq!(snapshot.displays[0].1.observed_input_code, None);
 
-        engine.handle_control(ControlMsg::SoftBlank(display.clone()));
-        engine.handle_control(ControlMsg::ForceBlank(display.clone()));
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = Arc::clone(&log);
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || LogWriter(Arc::clone(&captured)))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            engine.handle_control(ControlMsg::SoftBlank(display.clone()));
+            engine.handle_control(ControlMsg::ForceBlank(display.clone()));
+        });
+        let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        let refused: Vec<_> = log
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|event| event["fields"]["event"] == "manual_blank_refused_unobserved")
+            .collect();
+        assert_eq!(
+            refused.len(),
+            2,
+            "each manual blank refusal must log a WARN"
+        );
+        for (event, mode) in refused.iter().zip(["soft", "hard"]) {
+            assert_eq!(event["level"], "WARN");
+            assert_eq!(event["fields"]["display"], "shared");
+            assert_eq!(event["fields"]["mode"], mode);
+        }
         assert_eq!(
             engine.machines[&display].cmd_gen(),
             0,

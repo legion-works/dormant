@@ -192,9 +192,10 @@ function heldByCandidates(
     candidates.push({ reason: "\u25b8 paused", color: "var(--accent-warm)" });
   }
 
-  // 4) Peer holds the panel
-  if (snap.scope === "shared" && !snap.owned) {
-    candidates.push({ reason: "\u25b8 peer holds the panel", color: "var(--text-muted)" });
+  // 4) Shared panel is not owned locally
+  if (snap.scope === "shared" && snap.owned === false) {
+    const owner = snap.observed_input_code == null ? "owner unknown" : "peer holds the panel";
+    candidates.push({ reason: `\u25b8 ${owner}`, color: "var(--text-muted)" });
   }
 
   // 5) Manual-only — no rule

@@ -61,6 +61,7 @@ export default function OwnershipPair({
   const observed = snap.observed_input_code;
   const verdict = agreementVerdict(observed, config);
   const isOurs = snap.owned === true;
+  const ownerUnknown = !isOurs && observed == null;
   const localRead = config?.shared_input_code;
   const localWrite = config?.shared_input_write_code ?? localRead;
   const peerRead = config?.shared_peer_input_code;
@@ -86,7 +87,7 @@ export default function OwnershipPair({
       <div className="ownership-pair ownership-pair--compact">
         <div className="op-header">
           <span className={`op-owned ${isOurs ? "op-owned--ours" : ""}`}>
-            {isOurs ? "● holds the panel" : "○ deferred"}
+            {isOurs ? "● holds the panel" : ownerUnknown ? "○ unknown" : "○ deferred"}
           </span>
           <span className={`op-verdict ${verdict.class}`}>{verdict.label}</span>
           <span className="op-observed">observed {hexCode(observed)}</span>
@@ -115,7 +116,7 @@ export default function OwnershipPair({
       <div className="op-header">
         <span className="op-display-id">{displayId}</span>
         <span className={`op-owned op-owned--pill${isOurs ? " op-owned--pill-ours" : ""}`}>
-          {isOurs ? "OURS" : "PEER"}
+          {isOurs ? "OURS" : ownerUnknown ? "UNKNOWN" : "PEER"}
         </span>
         <span className="op-observed">observed {hexCode(observed)}</span>
       </div>

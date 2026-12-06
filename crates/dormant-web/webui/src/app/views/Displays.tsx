@@ -44,7 +44,7 @@ interface DisplayRowProps {
 
 /** Derive the "held by" one-liner for a display row.
  *
- *  · shared + peer-owned → "peer holds panel"
+ *  · shared and not owned → peer or unknown
  *  · a rule is configured → "rule · zone"
  *  · otherwise → "manual-only"
  */
@@ -54,7 +54,7 @@ function heldByLabel(
   rule: string | undefined,
 ): string {
   if (snap.scope === "shared" && snap.owned === false) {
-    return "peer holds panel";
+    return snap.observed_input_code == null ? "owner unknown" : "peer holds panel";
   }
   if (rule) {
     return `${rule}${zone ? ` · ${zone}` : ""}`;

@@ -152,7 +152,7 @@ describe("Overview", () => {
     });
   });
 
-  it("renders peer holds panel for shared unowned display", async () => {
+  it("renders an unknown owner for an unobserved shared display", async () => {
     render(
       <LiveStateProvider>
         <EventLogContext.Provider value={eventLogFixture()}>
@@ -162,7 +162,7 @@ describe("Overview", () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByText(/peer holds the panel/)).toBeInTheDocument();
+      expect(screen.getByText(/owner unknown/)).toBeInTheDocument();
     });
   });
 

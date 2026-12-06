@@ -141,7 +141,11 @@ fn submenu_label(display_id: &str, d: &dormant_core::rules::DisplaySnapshot) -> 
         (_, phase) => phase.to_string(),
     };
     if d.scope == DisplayScope::Shared {
-        let ownership = if d.owned { "owner" } else { "deferred" };
+        let ownership = match (d.owned, d.observed_input_code) {
+            (true, _) => "owner",
+            (false, None) => "unknown",
+            (false, Some(_)) => "deferred",
+        };
         let panel = match d.panel_state.as_ref().and_then(|state| state.power) {
             Some(PowerState::On) => "ON",
             Some(PowerState::Standby) => "OFF",
@@ -826,7 +830,7 @@ mod tests {
         let MenuEntry::Submenu { label, entries, .. } = submenu else {
             unreachable!("expected shared display submenu");
         };
-        assert_eq!(label, "● tv — active — deferred — panel OFF");
+        assert_eq!(label, "● tv — active — unknown — panel OFF");
         assert!(matches!(
             entries.get(1),
             Some(MenuEntry::Action {

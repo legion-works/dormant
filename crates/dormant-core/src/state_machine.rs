@@ -18,7 +18,7 @@
 
 use std::time::Duration;
 
-use crate::types::{BlankMode, LadderStage, StageKind, Tick};
+use crate::types::{BlankMode, DisplayId, LadderStage, StageKind, Tick};
 
 // ── Phase ──────────────────────────────────────────────────────────────────────
 
@@ -1217,18 +1217,18 @@ impl DisplayStateMachine {
         input: Input,
         now: Tick,
     ) -> (Vec<Effect>, Option<(Phase, Phase)>) {
-        self.step_with_observation(input, now, false)
+        self.step_with_observation(input, now, None)
     }
 
     pub(crate) fn step_with_observation(
         &mut self,
         input: Input,
         now: Tick,
-        unobserved_shared: bool,
+        unobserved_shared: Option<&DisplayId>,
     ) -> (Vec<Effect>, Option<(Phase, Phase)>) {
         let old_phase = self.phase.clone();
-        let effects = if unobserved_shared {
-            self.step_unobserved_shared(input, now)
+        let effects = if let Some(display) = unobserved_shared {
+            self.step_unobserved_shared(input, now, display)
         } else {
             self.step(input, now)
         };
@@ -1237,10 +1237,23 @@ impl DisplayStateMachine {
         (effects, transition)
     }
 
-    fn step_unobserved_shared(&mut self, input: Input, now: Tick) -> Vec<Effect> {
+    fn step_unobserved_shared(
+        &mut self,
+        input: Input,
+        now: Tick,
+        display_id: &DisplayId,
+    ) -> Vec<Effect> {
         // The phase does not tell whether an unreadable panel is awake.
         let cause = match (&self.phase, input) {
-            (_, Input::ForceBlank | Input::SoftBlank) => return vec![],
+            (_, blank @ (Input::ForceBlank | Input::SoftBlank)) => {
+                let mode = if matches!(blank, Input::SoftBlank) {
+                    "soft"
+                } else {
+                    "hard"
+                };
+                tracing::warn!(event = "manual_blank_refused_unobserved", display = %display_id, mode);
+                return vec![];
+            }
             (Phase::Active | Phase::Grace { .. }, Input::ZonePresent(true))
                 if self.zone_present != Some(true) =>
             {

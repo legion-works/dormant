@@ -185,6 +185,7 @@ static KNOWN_KEYS: &[(&str, &[&str])] = &[
             "pair_timeout",
             "hook_edit_enabled",
             "doctor_wake_settle",
+            "ddc_wake_settle",
             "macos_idle_frozen_polls",
             "macos_idle_sanity_cap",
             "macos_idle_startup_grace",
@@ -965,6 +966,15 @@ fn validate_sensors(cfg: &Config, errors: &mut Vec<ValidationError>) {
 /// time; validating always catches it at `config-validate` time instead.
 fn validate_daemon(cfg: &Config, errors: &mut Vec<ValidationError>) {
     let daemon = &cfg.daemon;
+    if !(Duration::from_millis(100)..=Duration::from_secs(30)).contains(&daemon.ddc_wake_settle) {
+        errors.push(ValidationError {
+            what: "E_CONFIG_INVALID".into(),
+            detail: format!(
+                "daemon.ddc_wake_settle {:?} is out of range — allowed: 100ms..=30s",
+                daemon.ddc_wake_settle
+            ),
+        });
+    }
 
     if daemon.pair_timeout < Duration::from_secs(30)
         || daemon.pair_timeout > Duration::from_secs(300)

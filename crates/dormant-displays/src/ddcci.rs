@@ -32,7 +32,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use dormant_core::error::{DormantError, E_DISPLAY_IO};
-use dormant_core::traits::{DisplayController, InputSourceReadback, InputSourceTarget};
+use dormant_core::traits::{
+    DisplayController, InputSourceReadback, InputSourceTarget, WakeVerification,
+};
 use dormant_core::types::{BlankMode, CmdFailure};
 
 use crate::ddc_lock::{PanelLock, PanelLocks};
@@ -540,8 +542,14 @@ impl DisplayController for DdcciController {
     }
 
     async fn wake(&self) -> Result<(), CmdFailure> {
+        self.wake_with_verification(false).await.map(|_| ())
+    }
+
+    async fn wake_with_verification(
+        &self,
+        request_verification: bool,
+    ) -> Result<Option<WakeVerification>, CmdFailure> {
         let (ident, lock) = self.ensure_probed().await?;
-        let ident = ident.to_string();
         let (d6_supported, effective_mode) = {
             let state = self.state.lock().unwrap();
             // Reverse whatever the LAST successful blank actually did.
@@ -574,8 +582,11 @@ impl DisplayController for DdcciController {
                             error: format!("{E_DISPLAY_IO}: failed to set power on: {e}"),
                         })?;
                     self.state.lock().unwrap().last_power_on = Some(tokio::time::Instant::now());
+                    if request_verification {
+                        return Ok(Some(self.wake_verification(ident, lock)));
+                    }
                 }
-                Ok(())
+                Ok(None)
             }
             BlankMode::BrightnessZero => {
                 // Brightness restore + the restart-safety-net fallback to
@@ -637,7 +648,7 @@ impl DisplayController for DdcciController {
                 let mut state = self.state.lock().unwrap();
                 state.saved_brightness = None;
 
-                Ok(())
+                Ok(None)
             }
             BlankMode::ScreenOffAudioOn => Err(CmdFailure {
                 controller: Self::NAME.to_string(),
@@ -901,6 +912,26 @@ impl DisplayController for DdcciController {
 }
 
 impl DdcciController {
+    fn wake_verification(&self, ident: Arc<str>, lock: Arc<PanelLock>) -> WakeVerification {
+        let ops = Arc::clone(&self.ops);
+        Box::pin(async move {
+            match ops
+                .get_vcp(&ident, VCP_POWER, &lock, VcpPriority::Sampler)
+                .await
+            {
+                Ok(D6_ON) => false,
+                Ok(value) => {
+                    tracing::warn!(event = "ddc_wake_unverified", display = %ident, observed_d6 = value);
+                    true
+                }
+                Err(error) => {
+                    tracing::debug!(event = "ddc_wake_verify_read_failed", display = %ident, %error);
+                    false
+                }
+            }
+        })
+    }
+
     /// Verify a `PowerOff` write without treating a panel that stops answering
     /// during its sleep transition as a failed blank. Any MCCS off state
     /// ([`D6_OFF_STATES`]) confirms the write. A readback that still reports
@@ -1095,8 +1126,11 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::executor::{DisplayExecutor, RetrySettings};
     use crate::vcp_ops::FakeVcp;
     use crate::vcp_ops::VcpDisplayInfo;
+    use dormant_core::traits::CommandSink;
+    use dormant_core::types::DisplayId;
 
     /// Helper: build a `FakeVcp` with one display.
     fn single_display_vcp() -> FakeVcp {
@@ -1106,6 +1140,144 @@ mod tests {
             model: None,
             serial: None,
         }])
+    }
+
+    const VERIFY_PANEL: &str = "i2c-dev:56 DEL DELL U2723QE";
+
+    async fn wait_for_verification(executor: &DisplayExecutor) {
+        tokio::time::timeout(Duration::from_secs(10), executor.take_verification_task())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    async fn wake_verification_fixture() -> (Arc<FakeVcp>, DisplayExecutor) {
+        let fake = Arc::new(single_display_vcp());
+        fake.expect_get(VERIFY_PANEL, VCP_POWER, Ok(D6_ON));
+        let controller = DdcciController::with_ops(
+            None,
+            80,
+            BlankMode::PowerOff,
+            Arc::clone(&fake) as Arc<dyn VcpOps>,
+            &PanelLocks::new(),
+        );
+        let mut executor = DisplayExecutor::new(
+            DisplayId("panel".into()),
+            vec![Box::new(controller)],
+            BlankMode::PowerOff,
+            RetrySettings {
+                wake_retries: 0,
+                wake_retry_backoff: Duration::ZERO,
+            },
+        );
+        for (_, result) in executor.probe_all().await {
+            result.unwrap();
+        }
+        let _ = fake.take_call_log();
+        (fake, executor)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wake_verification_retries_unapplied_ack_exactly_once_off_path() {
+        let (fake, executor) = wake_verification_fixture().await;
+        fake.expect_set(VERIFY_PANEL, VCP_POWER, D6_ON, Ok(()));
+        fake.expect_get(VERIFY_PANEL, VCP_POWER, Ok(D6_OFF));
+        fake.expect_set(VERIFY_PANEL, VCP_POWER, D6_ON, Ok(()));
+        fake.expect_get(VERIFY_PANEL, VCP_POWER, Ok(D6_OFF));
+
+        executor.wake().await.unwrap();
+        assert_eq!(
+            fake.take_call_log(),
+            [format!("set_vcp({VERIFY_PANEL}, 0xD6, 1)")],
+            "the wake call must return after one D6 write",
+        );
+        wait_for_verification(&executor).await;
+        assert_eq!(
+            fake.take_call_log(),
+            [
+                format!("get_vcp({VERIFY_PANEL}, 0xD6)"),
+                format!("set_vcp({VERIFY_PANEL}, 0xD6, 1)")
+            ],
+            "an unapplied ACK must produce one delayed D6 read and one executor re-wake",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wake_verification_reads_applied_wake_without_retry() {
+        let (fake, executor) = wake_verification_fixture().await;
+        fake.expect_set(VERIFY_PANEL, VCP_POWER, D6_ON, Ok(()));
+        fake.expect_get(VERIFY_PANEL, VCP_POWER, Ok(D6_ON));
+        executor.wake().await.unwrap();
+        let _ = fake.take_call_log();
+
+        wait_for_verification(&executor).await;
+        assert_eq!(
+            fake.take_call_log(),
+            [format!("get_vcp({VERIFY_PANEL}, 0xD6)")],
+            "an applied wake must be read once without a re-wake",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wake_verification_does_not_retry_a_read_error() {
+        let (fake, executor) = wake_verification_fixture().await;
+        fake.expect_set(VERIFY_PANEL, VCP_POWER, D6_ON, Ok(()));
+        fake.expect_get(VERIFY_PANEL, VCP_POWER, Err("read failed".into()));
+        executor.wake().await.unwrap();
+        let _ = fake.take_call_log();
+
+        wait_for_verification(&executor).await;
+        assert_eq!(
+            fake.take_call_log(),
+            [format!("get_vcp({VERIFY_PANEL}, 0xD6)")],
+            "an unreadable wake must be read once without a re-wake",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wake_verification_blank_cancels_only_the_pending_wake() {
+        let (fake, executor) = wake_verification_fixture().await;
+        fake.expect_set(VERIFY_PANEL, VCP_POWER, D6_ON, Ok(()));
+        fake.expect_set(VERIFY_PANEL, VCP_POWER, D6_OFF, Ok(()));
+        fake.expect_get(VERIFY_PANEL, VCP_POWER, Ok(D6_OFF));
+        executor.wake().await.unwrap();
+        executor.blank(BlankMode::PowerOff).await.unwrap();
+        let _ = fake.take_call_log();
+
+        wait_for_verification(&executor).await;
+        assert!(
+            fake.take_call_log().is_empty(),
+            "the blank must cancel the pending D6 check"
+        );
+
+        fake.expect_set(VERIFY_PANEL, VCP_POWER, D6_ON, Ok(()));
+        fake.expect_get(VERIFY_PANEL, VCP_POWER, Ok(D6_ON));
+        executor.wake().await.unwrap();
+        let _ = fake.take_call_log();
+        wait_for_verification(&executor).await;
+        assert_eq!(
+            fake.take_call_log(),
+            [format!("get_vcp({VERIFY_PANEL}, 0xD6)")],
+            "a request after the blank must still get its own D6 check",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wake_verification_shutdown_cancels_pending_check() {
+        let (fake, executor) = wake_verification_fixture().await;
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let executor = executor.with_wake_verification(Duration::from_secs(2), &shutdown);
+        fake.expect_set(VERIFY_PANEL, VCP_POWER, D6_ON, Ok(()));
+        fake.expect_get(VERIFY_PANEL, VCP_POWER, Ok(D6_OFF));
+        executor.wake().await.unwrap();
+        let _ = fake.take_call_log();
+        shutdown.cancel();
+
+        wait_for_verification(&executor).await;
+        assert!(
+            fake.take_call_log().is_empty(),
+            "shutdown must cancel the pending D6 check"
+        );
     }
 
     /// Helper: build a `FakeVcp` with two displays.

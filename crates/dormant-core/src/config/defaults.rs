@@ -56,6 +56,10 @@ pub const WAKE_RETRY_BACKOFF: Duration = Duration::from_secs(2);
 /// Interval between successive wake retries after the initial backoff.
 pub const WAKE_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Give the panel two seconds to settle after DDC power-on. This delay is
+/// outside the wake call, so it does not delay a successful wake.
+pub const DDC_WAKE_SETTLE: Duration = Duration::from_secs(2);
+
 /// Timeout for a single blank/wake command before the controller considers it
 /// failed and moves to the next retry or escalation step.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);

@@ -26,6 +26,7 @@ Required. Must be `1`. This gates backward compatibility — bump when making br
 | `macos_idle_sanity_cap` | duration | `"24h"` | macOS only: idle readings above this are treated as bogus, not real idle time (must be `> 0`) |
 | `macos_idle_startup_grace` | duration | `"15s"` | macOS only: idle readings are untrusted for this long after daemon startup (must be `> 0`) |
 | `reload_debounce` | duration | `"500ms"` | Coalesces rapid config-file changes into a single reload |
+| `ddc_wake_settle` | `duration` | `"2s"` | The interval from wake to the background DDC check (`100ms` to `30s`). The wake call does not wait for this check. |
 | `web_port` | integer | unset | Web UI port; unset disables the server even in a `web-ui` build |
 | `web_bind` | IP address | `"127.0.0.1"` | Web UI bind address |
 | `web_allow_nonloopback` | boolean | `false` | Required before `web_bind` may use a non-loopback address |

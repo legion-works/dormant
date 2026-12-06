@@ -2828,7 +2828,8 @@ impl App {
         // process — a physical panel's lock is the same `Arc<PanelLock>`,
         // and a gamma selector's hold/breadcrumb the same shared instance,
         // across every generation swap.
-        let ctrl_ctx = ControllerBuildContext::new(PanelLocks::new(), self.state_dir.clone());
+        let ctrl_ctx = ControllerBuildContext::new(PanelLocks::new(), self.state_dir.clone())
+            .with_shutdown(root.clone());
 
         // Daemon-lifetime notifier state + sink (spec §4.4): constructed
         // once here and threaded into every `spawn_generation` call (this
@@ -6088,7 +6089,8 @@ async fn assemble_static_with_context(
             retry,
             Arc::clone(ctx.blank_owners()),
             controller_chain_fingerprint(dc),
-        );
+        )
+        .with_wake_verification(cfg.daemon.ddc_wake_settle, ctx.shutdown());
 
         let probe_results = executor.probe_all().await;
         for (controller, result) in &probe_results {

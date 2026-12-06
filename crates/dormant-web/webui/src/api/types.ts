@@ -928,6 +928,7 @@ export interface RuleConfig {
   min_wake_time?: unknown;
   inhibitors?: string[];
   activity_idle_threshold?: unknown;
+  blank_when_idle?: boolean;
   activity_poll_interval?: unknown;
   wake_retries?: number;
   wake_retry_backoff?: unknown;

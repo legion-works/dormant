@@ -124,6 +124,17 @@ describe("RulesSection — cross-ref fields unlock under entity_crud_enabled (sp
     expect(patches).toContainEqual({ op: "set", path: ["rules", "office-rule", "zone"], value: "hallway" });
   });
 
+  it("enables idle blanking with a boolean patch and explains the required inhibitor", () => {
+    const { store } = renderSection();
+    const field = screen.getByRole("checkbox", { name: "blank_when_idle" });
+    expect(field).not.toBeChecked();
+    expect(screen.getByText(/requires user-activity/i)).toBeInTheDocument();
+    fireEvent.click(field);
+    expect(store.buildPatches()).toEqual([
+      { op: "set", path: ["rules", "office-rule", "blank_when_idle"], value: true },
+    ]);
+  });
+
   it("stays locked/read-only when entity_crud_enabled is false (regression)", () => {
     renderSection({ entityCrudEnabled: false });
     expect(screen.queryByLabelText("zone")).not.toBeInTheDocument();

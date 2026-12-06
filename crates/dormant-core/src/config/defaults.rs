@@ -44,6 +44,9 @@ pub const INPUT_WAKE_HOLD: Duration = Duration::from_secs(120);
 /// this long means the user is considered inactive.
 pub const ACTIVITY_IDLE_THRESHOLD: Duration = Duration::from_secs(120);
 
+/// By default, local input idle does not blank a display in an occupied zone.
+pub const BLANK_WHEN_IDLE: bool = false;
+
 /// How often to poll user-activity state while an activity inhibitor is active.
 pub const ACTIVITY_POLL_INTERVAL: Duration = Duration::from_secs(5);
 

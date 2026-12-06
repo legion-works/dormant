@@ -338,6 +338,8 @@ pub enum ControlMsg {
         /// Whether the inhibitor is now engaged.
         inhibited: bool,
     },
+    /// Clear local input idle evidence without engaging the legacy inhibitor.
+    UserActivityUnavailable(RuleId),
     /// Set or clear the pending-reload indicator at runtime (operator feedback
     /// in [`StateSnapshot`]s). Lets the daemon flag a rejected reload without
     /// tearing down the running engine.
@@ -1025,6 +1027,8 @@ pub struct RuleRuntimeCfg {
     /// How long to hold a display awake after a render-surface input wake
     /// when every driving zone is vacant (`0s` disables).
     pub input_wake_hold: Duration,
+    /// Treat confirmed local input idle as vacancy for this rule.
+    pub blank_when_idle: bool,
 }
 
 /// Per-sensor runtime configuration for the engine.
@@ -1159,6 +1163,8 @@ impl Drop for ExercisePauseGuard {
 struct InhibitorSet {
     /// Last-known engaged/released bool per inhibitor kind.
     kinds: HashMap<InhibitorKind, bool>,
+    /// `None` means the source has not supplied a usable reading.
+    user_active: Option<bool>,
     /// OR of every value in `kinds` — the bit actually fed to
     /// [`Input::InhibitorChanged`].
     effective: bool,
@@ -1745,34 +1751,60 @@ impl RulesEngine {
                 None => continue,
             };
             for display_id in displays {
-                let present = self.effective_zone_presence(&display_id);
-                // Issue #125: when presence returns, clear any active
-                // input-wake hold — the room is occupied, so there is
-                // nothing to hold back.
-                if present {
-                    self.input_wake_holds.remove(&display_id);
-                    if let Some(machine) = self.machines.get_mut(&display_id) {
-                        machine.set_input_wake_hold_active(false);
-                    }
-                }
-                // Feed ownership so the gate verdict is current before
-                // processing the presence edge.
-                self.feed_ownership(&display_id, now);
-                self.step_machine(&display_id, Input::ZonePresent(present), now);
+                self.feed_display_presence(&display_id, now);
             }
         }
     }
 
-    /// Reduce every zone driving a display with fail-safe presence semantics.
-    ///
-    /// A display remains awake when any driving zone is occupied or unknown;
-    /// only a display whose every driving zone is known vacant may enter Grace.
+    fn feed_display_presence(&mut self, display: &DisplayId, now: Tick) {
+        let present = self.effective_zone_presence(display);
+        let user_idle = !present
+            && self.cfg.rules.iter().any(|rule| {
+                rule.displays.contains(display)
+                    && self.zone_engine.is_present(&rule.zone) == Some(true)
+            });
+        if present {
+            self.input_wake_holds.remove(display);
+        }
+        if let Some(machine) = self.machines.get_mut(display) {
+            machine.set_user_idle(user_idle);
+            if present {
+                machine.set_input_wake_hold_active(false);
+            }
+        }
+        if user_idle {
+            // Set vacancy before an ownership gain can wake on an old presence reading.
+            self.step_machine(display, Input::ZonePresent(false), now);
+            self.feed_ownership(display, now);
+        } else {
+            self.feed_ownership(display, now);
+            self.step_machine(display, Input::ZonePresent(present), now);
+        }
+    }
+
+    /// A display stays awake when any driving rule reports effective presence.
+    /// An unresolved zone still holds the display awake.
     fn effective_zone_presence(&self, display: &DisplayId) -> bool {
         self.cfg
             .rules
             .iter()
             .filter(|rule| rule.displays.contains(display))
-            .any(|rule| self.zone_engine.is_present(&rule.zone).unwrap_or(true))
+            .any(|rule| self.effective_rule_presence(rule))
+    }
+
+    fn effective_rule_presence(&self, rule: &RuleRuntimeCfg) -> bool {
+        self.zone_engine
+            .is_present(&rule.zone)
+            .is_none_or(|present| present && !self.rule_is_idle(rule))
+    }
+
+    fn rule_is_idle(&self, rule: &RuleRuntimeCfg) -> bool {
+        rule.blank_when_idle
+            && self
+                .inhibitor_state
+                .get(&rule.rule)
+                .and_then(|set| set.user_active)
+                == Some(false)
     }
 
     /// Confirm-presence verdict across every rule that drives `display`.
@@ -1864,6 +1896,10 @@ impl RulesEngine {
                 inhibited,
             } => {
                 self.handle_set_inhibited(rule.as_ref(), kind, inhibited);
+            }
+            ControlMsg::UserActivityUnavailable(rule) => {
+                self.record_user_activity(&rule, None);
+                self.update_inhibitor(&rule, InhibitorKind::UserActivity, false);
             }
             ControlMsg::SetPendingReload(detail) => self.set_pending_reload(detail),
             ControlMsg::SetRollback(status) => self.set_rollback(status),
@@ -1986,6 +2022,40 @@ impl RulesEngine {
     /// kind that doesn't flip the effective bit is a pure no-op past the
     /// bookkeeping update — no display step, no [`Effect`], no `SinkCmd`.
     fn apply_inhibitor(&mut self, rule: &RuleId, kind: InhibitorKind, inhibited: bool) {
+        if kind == InhibitorKind::UserActivity {
+            self.record_user_activity(rule, Some(inhibited));
+        }
+        self.update_inhibitor(rule, kind, inhibited);
+    }
+
+    fn record_user_activity(&mut self, rule: &RuleId, active: Option<bool>) {
+        let previous = self
+            .inhibitor_state
+            .get(rule)
+            .and_then(|set| set.user_active);
+        if previous == active {
+            return;
+        }
+        let before: Vec<_> = self
+            .rule_displays
+            .get(rule)
+            .into_iter()
+            .flatten()
+            .map(|d| (d.clone(), self.effective_zone_presence(d)))
+            .collect();
+        self.inhibitor_state
+            .entry(rule.clone())
+            .or_default()
+            .user_active = active;
+        let now = Tick::now();
+        for (display, present) in before {
+            if present != self.effective_zone_presence(&display) {
+                self.feed_display_presence(&display, now);
+            }
+        }
+    }
+
+    fn update_inhibitor(&mut self, rule: &RuleId, kind: InhibitorKind, inhibited: bool) {
         let set = self.inhibitor_state.entry(rule.clone()).or_default();
         set.kinds.insert(kind, inhibited);
         let new_effective = set.kinds.values().any(|&engaged| engaged);
@@ -2754,7 +2824,7 @@ impl RulesEngine {
         let mut effective: Option<Duration> = None;
         for rule in &self.cfg.rules {
             if rule.displays.contains(display) {
-                let present = self.zone_engine.is_present(&rule.zone).unwrap_or(true); // unknown = present (fail-safe)
+                let present = self.effective_rule_presence(rule);
                 if present {
                     // At least one driving zone is present — no hold.
                     return None;
@@ -2865,12 +2935,13 @@ impl RulesEngine {
         if let Some(machine) = self.machines.get_mut(display) {
             machine.set_input_wake_hold_active(false);
         }
-        self.feed_ownership(display, now);
         // Presence may have changed while the hold was active without an edge
         // reaching this engine.  Never re-enter Grace from a display that is
         // currently driven by an occupied or unknown zone.
         if self.effective_input_wake_hold(display).is_some() {
-            self.step_machine(display, Input::ZonePresent(false), now);
+            self.feed_display_presence(display, now);
+        } else {
+            self.feed_ownership(display, now);
         }
     }
 
@@ -4904,6 +4975,7 @@ mod tests {
                     zone: zone.clone(),
                     displays: vec![DisplayId("mon".into())],
                     input_wake_hold: Duration::ZERO,
+                    blank_when_idle: false,
                 }],
                 displays: vec![
                     DisplayRuntimeCfg {
@@ -7034,6 +7106,7 @@ fn input_wake_hold_engine(hold: Duration) -> (RulesEngine, DisplayId, Arc<Record
                 zone: zone.clone(),
                 displays: vec![display.clone()],
                 input_wake_hold: hold,
+                blank_when_idle: false,
             }],
             displays: vec![DisplayRuntimeCfg {
                 display: display.clone(),
@@ -7075,12 +7148,14 @@ fn multi_zone_presence_engine() -> (RulesEngine, DisplayId) {
         RulesEngineConfig {
             rules: vec![
                 RuleRuntimeCfg {
+                    blank_when_idle: false,
                     rule: RuleId("r1".into()),
                     zone: first_zone.clone(),
                     displays: vec![display.clone()],
                     input_wake_hold: Duration::ZERO,
                 },
                 RuleRuntimeCfg {
+                    blank_when_idle: false,
                     rule: RuleId("r2".into()),
                     zone: second_zone.clone(),
                     displays: vec![display.clone()],
@@ -7149,6 +7224,152 @@ fn vacant_multi_zone_engine() -> (RulesEngine, DisplayId) {
         ));
     }
     (engine, display)
+}
+
+#[cfg(test)]
+fn idle_blank_engine(enabled: bool) -> (RulesEngine, DisplayId) {
+    let (mut engine, display, _) = input_wake_hold_engine(Duration::ZERO);
+    engine.cfg.rules[0].blank_when_idle = enabled;
+    engine.handle_presence_event(PresenceEvent::new(
+        SensorId("s1".into()),
+        SensorState::Present,
+        Timestamp::now(),
+    ));
+    engine.fan_zone_change_to_displays(&ZoneId("z1".into()));
+    (engine, display)
+}
+
+#[cfg(test)]
+fn report_user_activity(engine: &mut RulesEngine, active: bool) {
+    engine.handle_control(ControlMsg::SetInhibited {
+        rule: Some(RuleId("r1".into())),
+        kind: InhibitorKind::UserActivity,
+        inhibited: active,
+    });
+}
+
+#[cfg(test)]
+async fn finish_idle_blank(engine: &mut RulesEngine, display: &DisplayId) {
+    let crate::state_machine::Phase::Grace { until } = *engine.machines[display].phase() else {
+        panic!("expected grace before the vacancy ladder");
+    };
+    engine.fire_due_timers(until);
+    let result = tokio::time::timeout(Duration::from_secs(1), engine.results_rx.recv())
+        .await
+        .expect("the vacancy ladder must issue a blank")
+        .expect("command result channel must stay open");
+    assert!(matches!(result, InternalResult::Blank { .. }));
+    engine.handle_internal_result(result, until);
+    assert_eq!(engine.machines[display].phase_name(), "blanked");
+}
+
+#[tokio::test]
+async fn idle_blank_enters_grace_with_cause_then_blanks() {
+    let (mut engine, display) = idle_blank_engine(true);
+    let mut events = engine.event_tx.subscribe();
+    report_user_activity(&mut engine, false);
+
+    assert_eq!(
+        engine.machines[&display].phase_name(),
+        "grace",
+        "a present but idle user must start grace"
+    );
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|ev| matches!(ev,
+        DaemonEvent::DisplayPhase { phase, cause, .. } if phase == "grace" && cause == "user_idle"
+    )), "idle grace must report the user_idle cause");
+    finish_idle_blank(&mut engine, &display).await;
+}
+
+#[tokio::test]
+async fn idle_blank_wakes_on_user_input() {
+    let (mut engine, display) = idle_blank_engine(true);
+    report_user_activity(&mut engine, false);
+    assert_eq!(
+        engine.machines[&display].phase_name(),
+        "grace",
+        "the idle display must start blanking before input can wake it"
+    );
+    finish_idle_blank(&mut engine, &display).await;
+
+    report_user_activity(&mut engine, true);
+    assert_eq!(
+        engine.machines[&display].phase_name(),
+        "waking",
+        "input must take the normal wake path"
+    );
+}
+
+#[tokio::test]
+async fn idle_blank_applies_when_ownership_is_acquired() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct IdleTestGate(Arc<AtomicBool>);
+    impl OwnershipGate for IdleTestGate {
+        fn owns(&self, _: &DisplayId) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    let (mut engine, display) = idle_blank_engine(true);
+    let owned = Arc::new(AtomicBool::new(false));
+    engine.ownership = Arc::new(IdleTestGate(Arc::clone(&owned)));
+    engine.feed_ownership(&display, Tick::now());
+    report_user_activity(&mut engine, false);
+
+    let command_generation = engine.machines[&display].cmd_gen();
+    let expired = Tick(Tick::now().0 + Duration::from_secs(3600));
+    engine.fire_due_timers(expired);
+    assert_eq!(
+        engine.machines[&display].cmd_gen(),
+        command_generation,
+        "a foreign owner must not be blanked"
+    );
+    owned.store(true, Ordering::Relaxed);
+    engine.handle_control(ControlMsg::OwnershipPoll {
+        display: display.clone(),
+    });
+    assert_eq!(
+        engine.machines[&display].phase_name(),
+        "grace",
+        "gaining ownership while already idle must preserve or start grace"
+    );
+    finish_idle_blank(&mut engine, &display).await;
+}
+
+#[test]
+fn idle_blank_keeps_display_active_without_data() {
+    let (mut engine, display) = idle_blank_engine(true);
+    assert_eq!(
+        engine.machines[&display].phase_name(),
+        "active",
+        "missing user-activity data must not start grace"
+    );
+    report_user_activity(&mut engine, true);
+    engine.handle_control(ControlMsg::UserActivityUnavailable(RuleId("r1".into())));
+    assert_eq!(
+        engine.machines[&display].phase_name(),
+        "active",
+        "losing the activity source after input must not start grace"
+    );
+    report_user_activity(&mut engine, false);
+    assert_eq!(engine.machines[&display].phase_name(), "grace");
+    engine.handle_control(ControlMsg::UserActivityUnavailable(RuleId("r1".into())));
+    assert_eq!(
+        engine.machines[&display].phase_name(),
+        "active",
+        "losing the source must clear the last idle reading"
+    );
+}
+
+#[test]
+fn idle_blank_disabled_keeps_display_active() {
+    let (mut engine, display) = idle_blank_engine(false);
+    report_user_activity(&mut engine, false);
+    assert_eq!(
+        engine.machines[&display].phase_name(),
+        "active",
+        "idle must not start grace when blank_when_idle is false"
+    );
 }
 
 #[tokio::test]
@@ -7434,12 +7655,14 @@ fn input_wake_hold_requires_all_driving_zones_vacant() {
                 zone: first_zone.clone(),
                 displays: vec![display.clone()],
                 input_wake_hold: Duration::from_secs(120),
+                blank_when_idle: false,
             },
             RuleRuntimeCfg {
                 rule: RuleId("r2".into()),
                 zone: second_zone.clone(),
                 displays: vec![display.clone()],
                 input_wake_hold: Duration::from_secs(30),
+                blank_when_idle: false,
             },
         ],
         displays: vec![DisplayRuntimeCfg {

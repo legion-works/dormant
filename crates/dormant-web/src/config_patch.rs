@@ -541,6 +541,7 @@ static CREATABLE_FIELDS: &[(&str, &[&str])] = &[
             "min_blank_time",
             "min_wake_time",
             "activity_idle_threshold",
+            "blank_when_idle",
             "activity_poll_interval",
             "wake_retries",
             "wake_retry_backoff",

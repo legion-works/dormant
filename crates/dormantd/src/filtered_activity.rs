@@ -280,7 +280,7 @@ impl InputAuthoritySupervisor {
         self.set_authority(InputAuthority::Filtered);
         tracing::info!(event = "input_filter_active");
 
-        let mut last_sent = HashMap::<RuleId, bool>::new();
+        let mut last_sent = HashMap::new();
         let mut source_edge_seq = 0;
         let stale_after = self.poll_interval.saturating_mul(2);
         let stale_sleep = tokio::time::sleep_until(tokio::time::Instant::now() + stale_after);
@@ -415,7 +415,7 @@ impl InputAuthoritySupervisor {
     fn publish_filtered(
         &self,
         observation: &FilteredActivity,
-        last_sent: &mut HashMap<RuleId, bool>,
+        last_sent: &mut HashMap<RuleId, Option<bool>>,
     ) {
         self.filtered_tx.send_replace(observation.clone());
         if let Some(idle_tx) = &self.idle_tx {
@@ -434,8 +434,8 @@ impl InputAuthoritySupervisor {
             idle_source::publish(
                 &self.ctl,
                 last_sent,
-                &rule.rule,
-                idle.is_none_or(|idle| idle < rule.idle_threshold),
+                rule,
+                Some(idle.is_none_or(|idle| idle < rule.idle_threshold)),
             );
         }
     }
@@ -459,7 +459,7 @@ impl InputAuthoritySupervisor {
     fn hold_awake(&self) {
         let mut last_sent = HashMap::new();
         for rule in &self.rules {
-            idle_source::publish(&self.ctl, &mut last_sent, &rule.rule, true);
+            idle_source::publish(&self.ctl, &mut last_sent, rule, Some(true));
         }
     }
 }
@@ -1068,6 +1068,7 @@ mod tests {
                 filtered,
                 stock_factory,
                 vec![ActivityRule {
+                    blank_when_idle: false,
                     rule: RuleId("activity".to_owned()),
                     idle_threshold: Duration::from_secs(30),
                 }],

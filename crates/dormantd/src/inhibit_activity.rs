@@ -136,6 +136,7 @@ mod tests {
         let (filtered_tx, _filtered_rx) = crate::filtered_activity::filtered_activity_channel();
         let task = spawn(
             vec![ActivityRule {
+                blank_when_idle: false,
                 rule: dormant_core::types::RuleId("panel".into()),
                 idle_threshold: Duration::from_secs(1),
             }],

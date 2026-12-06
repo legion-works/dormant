@@ -60,7 +60,7 @@ describe("CREATABLE_FIELDS — exact mirror of config_patch.rs:488-545", () => {
   it("rules: exactly the 11 Rust fields", () => {
     expect(CREATABLE_FIELDS.rules).toEqual([
       "zone", "displays", "grace_period", "inhibitors",
-      "min_blank_time", "min_wake_time", "activity_idle_threshold",
+      "min_blank_time", "min_wake_time", "activity_idle_threshold", "blank_when_idle",
       "activity_poll_interval", "wake_retries", "wake_retry_backoff",
       "wake_retry_interval",
     ]);

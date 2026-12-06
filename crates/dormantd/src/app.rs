@@ -6166,6 +6166,7 @@ async fn assemble_static_with_context(
         .rules
         .iter()
         .map(|(id, rc)| RuleRuntimeCfg {
+            blank_when_idle: rc.blank_when_idle,
             rule: RuleId(id.clone()),
             zone: ZoneId(rc.zone.clone()),
             displays: rc
@@ -6313,6 +6314,7 @@ fn activity_rules(cfg: &Config) -> (Vec<ActivityRule>, Option<Duration>) {
     for (id, rc) in &cfg.rules {
         if rc.inhibitors.iter().any(|i| i == "user-activity") {
             rules.push(ActivityRule {
+                blank_when_idle: rc.blank_when_idle,
                 rule: RuleId(id.clone()),
                 idle_threshold: rc.activity_idle_threshold,
             });
@@ -6379,6 +6381,7 @@ mod audio_rules_tests {
             min_wake_time: Duration::from_secs(0),
             inhibitors,
             activity_idle_threshold: Duration::from_secs(60),
+            blank_when_idle: false,
             activity_poll_interval: Duration::from_secs(5),
             wake_retries: 0,
             wake_retry_backoff: Duration::from_millis(10),
@@ -8565,6 +8568,7 @@ mod render_tests {
                         min_wake_time: Duration::from_secs(0),
                         inhibitors: vec![],
                         activity_idle_threshold: Duration::from_secs(60),
+                        blank_when_idle: false,
                         activity_poll_interval: Duration::from_secs(5),
                         wake_retries: 0,
                         wake_retry_backoff: Duration::from_millis(10),
@@ -10241,6 +10245,7 @@ mod gamma_reload_tests {
                     min_wake_time: Duration::from_secs(0),
                     inhibitors: vec![],
                     activity_idle_threshold: Duration::from_secs(300),
+                    blank_when_idle: false,
                     activity_poll_interval: Duration::from_secs(5),
                     wake_retries: 0,
                     wake_retry_backoff: Duration::from_millis(10),

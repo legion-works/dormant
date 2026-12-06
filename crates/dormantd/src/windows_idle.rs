@@ -53,7 +53,6 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use dormant_core::rules::ControlMsg;
-use dormant_core::types::RuleId;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -137,7 +136,7 @@ pub(crate) async fn windows_run<C: WindowsIdleClock>(
     cancel: CancellationToken,
 ) {
     let start = Instant::now();
-    let mut last_sent: HashMap<RuleId, bool> = HashMap::new();
+    let mut last_sent = HashMap::new();
 
     loop {
         match clock.idle_millis() {
@@ -163,7 +162,7 @@ pub(crate) async fn windows_run<C: WindowsIdleClock>(
                         }
                         for r in &rules {
                             let inhibited = idle_dur < r.idle_threshold;
-                            publish(&ctl, &mut last_sent, &r.rule, inhibited);
+                            publish(&ctl, &mut last_sent, r, Some(inhibited));
                         }
                     }
                     GuardOutcome::StartupGrace => {
@@ -385,6 +384,7 @@ mod tests {
     #[tokio::test]
     async fn frozen_clock_publishes_inactive_then_recovers() {
         let rules = vec![ActivityRule {
+            blank_when_idle: false,
             rule: RuleId("r".into()),
             idle_threshold: Duration::from_secs(2),
         }];
@@ -426,6 +426,7 @@ mod tests {
         // Zero startup grace so the cap is enforced immediately; a 5s sample
         // against a 1s cap must be rejected as Broken(SanityCap).
         let rules = vec![ActivityRule {
+            blank_when_idle: false,
             rule: RuleId("r".into()),
             idle_threshold: Duration::from_secs(120),
         }];
@@ -469,6 +470,7 @@ mod tests {
         // A huge sample within the startup grace window is not yet Broken,
         // but must still fail toward inactive.
         let rules = vec![ActivityRule {
+            blank_when_idle: false,
             rule: RuleId("r".into()),
             idle_threshold: Duration::from_secs(120),
         }];
@@ -522,10 +524,12 @@ mod tests {
 
         let rules = vec![
             ActivityRule {
+                blank_when_idle: false,
                 rule: RuleId("a".into()),
                 idle_threshold: Duration::from_secs(120),
             },
             ActivityRule {
+                blank_when_idle: false,
                 rule: RuleId("b".into()),
                 idle_threshold: Duration::from_secs(60),
             },

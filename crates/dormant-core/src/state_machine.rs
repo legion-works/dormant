@@ -295,6 +295,7 @@ pub struct DisplayStateMachine {
     /// Last observed zone level from `Input::ZonePresent`. `None` until the
     /// first `ZonePresent` input arrives.
     zone_present: Option<bool>,
+    user_idle: bool,
     /// When `Some`, the grace countdown is frozen with this much time
     /// remaining.  Set when inhibitor or pause activates during Grace; cleared
     /// when both inhibitor and pause are removed.
@@ -337,6 +338,7 @@ impl DisplayStateMachine {
             pending_wake: false,
             pending_reblank: false,
             zone_present: None,
+            user_idle: false,
             grace_frozen_remaining: None,
             input_wake_hold_active: false,
             scheduled_stage_deadline: None,
@@ -379,6 +381,7 @@ impl DisplayStateMachine {
             pending_wake: false,
             pending_reblank: false,
             zone_present: None,
+            user_idle: false,
             grace_frozen_remaining: None,
             input_wake_hold_active: false,
             scheduled_stage_deadline: None,
@@ -421,7 +424,14 @@ impl DisplayStateMachine {
                 if present {
                     vec![]
                 } else {
-                    self.enter_grace(now, "zone_clear")
+                    self.enter_grace(
+                        now,
+                        if self.user_idle {
+                            "user_idle"
+                        } else {
+                            "zone_clear"
+                        },
+                    )
                 }
             }
             // Tick in Active: only serves pause auto-resume.
@@ -1308,6 +1318,11 @@ impl DisplayStateMachine {
         self.input_wake_hold_active = active;
     }
 
+    /// Record whether input idle is the reason for the effective vacancy.
+    pub(crate) fn set_user_idle(&mut self, idle: bool) {
+        self.user_idle = idle;
+    }
+
     /// Return the current command generation counter (for snapshot carry-over).
     #[must_use]
     pub fn cmd_gen(&self) -> u64 {
@@ -1445,7 +1460,14 @@ impl DisplayStateMachine {
         // awake so the operator can type without a blank → type → wake →
         // re-blank loop every grace period).
         if self.zone_present == Some(false) && !self.input_wake_hold_active {
-            effects.append(&mut self.enter_grace(now, "deferred_zone_clear"));
+            effects.append(&mut self.enter_grace(
+                now,
+                if self.user_idle {
+                    "user_idle"
+                } else {
+                    "deferred_zone_clear"
+                },
+            ));
         }
         effects
     }

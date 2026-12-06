@@ -9,9 +9,8 @@
 //! * [`WaylandIdleNotifier`] — connects to the compositor's
 //!   `ext_idle_notifier_v1` global and listens for `idled` / `resumed` events.
 //!
-//! Both implementations follow the fail-toward-normal-blanking rule: any error
-//! or unavailability treats the user as **inactive** (inhibitor OFF → blanking
-//! ALLOWED). A broken idle probe must never wedge displays awake.
+//! When input data is unavailable, both sources release the legacy inhibitor.
+//! Rules that blank on idle distinguish unavailability from confirmed idle.
 
 // Linux owns the D-Bus and Wayland idle implementations. Non-Linux builds
 // retain their shared test seams and platform fallbacks without reaching them.
@@ -42,6 +41,8 @@ pub struct ActivityRule {
     pub rule: RuleId,
     /// Idle time below which the user is considered active (inhibited).
     pub idle_threshold: Duration,
+    /// Whether the rule requires confirmed idle before blanking an occupied zone.
+    pub blank_when_idle: bool,
 }
 
 // ── IdleSource trait ───────────────────────────────────────────────────────────
@@ -238,7 +239,7 @@ async fn dbus_run(
     cancel: CancellationToken,
 ) {
     let mut conn: Option<zbus::Connection> = None;
-    let mut last_sent: HashMap<RuleId, bool> = HashMap::new();
+    let mut last_sent = HashMap::new();
     let mut detector = UnitDetector::new(poll_interval, configured_unit(unit));
     let mut warned_offline = false;
     let mut warned_undetermined = false;
@@ -302,7 +303,7 @@ async fn dbus_run(
                     }
                     for r in &rules {
                         let inhibited = idle < r.idle_threshold;
-                        publish(&ctl, &mut last_sent, &r.rule, inhibited);
+                        publish(&ctl, &mut last_sent, r, Some(inhibited));
                     }
                 } else {
                     if !warned_undetermined {
@@ -359,44 +360,54 @@ async fn dbus_run(
     cancel.cancelled().await;
 }
 
-/// Publish `inhibited = false` for every rule (fail-toward-blanking).
+/// Release legacy inhibition and clear idle evidence for all rules.
 ///
 /// Platform-neutral: shared by the Linux `DBus`/Wayland sources and the
 /// macOS `CoreGraphics` source (`crate::macos_idle::macos_run`) — not
 /// `cfg`-gated so it stays testable wherever those callers are.
 pub(crate) fn set_all_inactive(
     ctl: &mpsc::Sender<ControlMsg>,
-    last_sent: &mut HashMap<RuleId, bool>,
+    last_sent: &mut HashMap<RuleId, Option<bool>>,
     rules: &[ActivityRule],
 ) {
     for r in rules {
-        publish(ctl, last_sent, &r.rule, false);
+        publish(ctl, last_sent, r, None);
     }
 }
 
-/// Send a `SetInhibited` only when the value changed for this rule, and record
+/// Send an activity update only when the value changed for this rule, and record
 /// the new value **only on a successful send** so a dropped edge is retried on
 /// the next poll rather than silently lost.
 ///
 /// Platform-neutral for the same reason as [`set_all_inactive`].
 pub(crate) fn publish(
     ctl: &mpsc::Sender<ControlMsg>,
-    last_sent: &mut HashMap<RuleId, bool>,
-    rule: &RuleId,
-    inhibited: bool,
+    last_sent: &mut HashMap<RuleId, Option<bool>>,
+    rule: &ActivityRule,
+    active: Option<bool>,
 ) {
-    if last_sent.get(rule) == Some(&inhibited) {
+    let active = if rule.blank_when_idle {
+        active
+    } else {
+        Some(active.unwrap_or(false))
+    };
+    if last_sent.get(&rule.rule) == Some(&active) {
         return;
     }
-    if ctl
-        .try_send(ControlMsg::SetInhibited {
-            rule: Some(rule.clone()),
+    if ctl.try_send(activity_message(rule, active)).is_ok() {
+        last_sent.insert(rule.rule.clone(), active);
+    }
+}
+
+fn activity_message(rule: &ActivityRule, active: Option<bool>) -> ControlMsg {
+    if active.is_none() && rule.blank_when_idle {
+        ControlMsg::UserActivityUnavailable(rule.rule.clone())
+    } else {
+        ControlMsg::SetInhibited {
+            rule: Some(rule.rule.clone()),
             kind: InhibitorKind::UserActivity,
-            inhibited,
-        })
-        .is_ok()
-    {
-        last_sent.insert(rule.clone(), inhibited);
+            inhibited: active.unwrap_or(false),
+        }
     }
 }
 
@@ -701,15 +712,11 @@ impl IdleSource for WaylandIdleNotifier {
 #[cfg(target_os = "linux")]
 async fn send_wayland_inhibited(
     ctl: &mpsc::Sender<ControlMsg>,
-    rule: &RuleId,
-    inhibited: bool,
+    rule: &ActivityRule,
+    active: Option<bool>,
     cancel: &CancellationToken,
 ) -> bool {
-    let message = ControlMsg::SetInhibited {
-        rule: Some(rule.clone()),
-        kind: InhibitorKind::UserActivity,
-        inhibited,
-    };
+    let message = activity_message(rule, active);
     tokio::select! {
         biased;
         () = cancel.cancelled() => false,
@@ -751,7 +758,7 @@ async fn publish_wayland_event(
             continue;
         }
         let inhibited = !matches!(event, WaylandIdleEvent::Idled(_));
-        if !send_wayland_inhibited(ctl, &r.rule, inhibited, cancel).await {
+        if !send_wayland_inhibited(ctl, r, Some(inhibited), cancel).await {
             break;
         }
     }
@@ -932,7 +939,7 @@ async fn wayland_run(
                         }
                         // Treat as inactive (fail-toward-blanking).
                         for r in &rules {
-                            if !send_wayland_inhibited(&ctl, &r.rule, false, &cancel).await {
+                            if !send_wayland_inhibited(&ctl, r, None, &cancel).await {
                                 break;
                             }
                         }
@@ -1159,6 +1166,49 @@ pub fn create_source(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn idle_blank_source_distinguishes_outage_from_idle_at_poll_boundary() {
+        let mut rule = ActivityRule {
+            rule: RuleId("office".into()),
+            idle_threshold: Duration::from_secs(120),
+            blank_when_idle: true,
+        };
+        let (ctl, mut rx) = mpsc::channel(4);
+        let mut last_sent = HashMap::new();
+        set_all_inactive(&ctl, &mut last_sent, std::slice::from_ref(&rule));
+        assert!(
+            matches!(rx.try_recv(), Ok(ControlMsg::UserActivityUnavailable(id)) if id == rule.rule)
+        );
+        publish(&ctl, &mut last_sent, &rule, Some(false));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ControlMsg::SetInhibited {
+                inhibited: false,
+                ..
+            })
+        ));
+        set_all_inactive(&ctl, &mut last_sent, std::slice::from_ref(&rule));
+        assert!(
+            matches!(rx.try_recv(), Ok(ControlMsg::UserActivityUnavailable(id)) if id == rule.rule)
+        );
+
+        rule.blank_when_idle = false;
+        last_sent.clear();
+        set_all_inactive(&ctl, &mut last_sent, std::slice::from_ref(&rule));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ControlMsg::SetInhibited {
+                inhibited: false,
+                ..
+            })
+        ));
+        publish(&ctl, &mut last_sent, &rule, Some(false));
+        assert!(
+            rx.try_recv().is_err(),
+            "legacy outage must deduplicate against the inactive bit"
+        );
+    }
+
     use super::*;
 
     // ── Unit detector tests (copied from inhibit_activity.rs) ────────────────
@@ -1243,10 +1293,12 @@ mod tests {
             ActivityRule {
                 rule: long.clone(),
                 idle_threshold: Duration::from_secs(1),
+                blank_when_idle: false,
             },
             ActivityRule {
                 rule: short.clone(),
                 idle_threshold: Duration::from_millis(250),
+                blank_when_idle: false,
             },
         ];
         let (idle_tx, mut idle_rx) = crate::idle_observation::idle_observation_channel();
@@ -1346,6 +1398,7 @@ mod tests {
                 vec![ActivityRule {
                     rule: RuleId("panel".into()),
                     idle_threshold: POLL,
+                    blank_when_idle: false,
                 }],
                 POLL,
                 IdleTimeUnit::Auto,
@@ -1535,6 +1588,7 @@ mod tests {
     #[test]
     fn create_source_dbus_returns_some() {
         let rules = vec![ActivityRule {
+            blank_when_idle: false,
             rule: RuleId("r".into()),
             idle_threshold: Duration::from_secs(120),
         }];
@@ -1553,6 +1607,7 @@ mod tests {
     fn create_source_auto_falls_back_to_dbus() {
         // On non-Linux CI, Auto should fall back to DBus.
         let rules = vec![ActivityRule {
+            blank_when_idle: false,
             rule: RuleId("r".into()),
             idle_threshold: Duration::from_secs(120),
         }];
@@ -1571,6 +1626,7 @@ mod tests {
     #[test]
     fn create_source_wayland_falls_back_when_not_available() {
         let rules = vec![ActivityRule {
+            blank_when_idle: false,
             rule: RuleId("r".into()),
             idle_threshold: Duration::from_secs(120),
         }];
@@ -1590,6 +1646,7 @@ mod tests {
     #[tokio::test]
     async fn wayland_inhibits_each_rule_before_first_idle_event() {
         let rules = ["desk_blank", "other_blank"].map(|name| ActivityRule {
+            blank_when_idle: false,
             rule: RuleId(name.into()),
             idle_threshold: Duration::from_secs(300),
         });
@@ -1626,6 +1683,7 @@ mod tests {
     async fn wayland_events_only_change_rules_with_the_matching_timeout() {
         let rules =
             [("short", 30), ("long", 120), ("also_short", 30)].map(|(name, secs)| ActivityRule {
+                blank_when_idle: false,
                 rule: RuleId(name.into()),
                 idle_threshold: Duration::from_secs(secs),
             });
@@ -1685,6 +1743,7 @@ mod tests {
     async fn wayland_resume_survives_full_control_queue() {
         let rule = RuleId("desk_blank".into());
         let rules = [ActivityRule {
+            blank_when_idle: false,
             rule: rule.clone(),
             idle_threshold: Duration::from_secs(30),
         }];
@@ -1744,6 +1803,7 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     fn create_source_macos_explicit_on_foreign_target_falls_back_to_dbus() {
         let rules = vec![ActivityRule {
+            blank_when_idle: false,
             rule: RuleId("r".into()),
             idle_threshold: Duration::from_secs(120),
         }];
@@ -1765,6 +1825,7 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     fn create_source_auto_on_foreign_target_never_selects_macos() {
         let rules = vec![ActivityRule {
+            blank_when_idle: false,
             rule: RuleId("r".into()),
             idle_threshold: Duration::from_secs(120),
         }];
@@ -1791,6 +1852,7 @@ mod tests {
     #[cfg(not(target_os = "windows"))]
     fn create_source_windows_explicit_on_foreign_target_falls_back_to_dbus() {
         let rules = vec![ActivityRule {
+            blank_when_idle: false,
             rule: RuleId("r".into()),
             idle_threshold: Duration::from_secs(120),
         }];
@@ -1812,6 +1874,7 @@ mod tests {
     #[cfg(not(target_os = "windows"))]
     fn create_source_auto_on_foreign_target_never_selects_windows() {
         let rules = vec![ActivityRule {
+            blank_when_idle: false,
             rule: RuleId("r".into()),
             idle_threshold: Duration::from_secs(120),
         }];

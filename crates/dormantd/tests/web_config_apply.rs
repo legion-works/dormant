@@ -19,11 +19,11 @@ use std::time::Duration;
 use dormant_core::config::Strictness;
 use dormant_core::config::schema::Credentials;
 use dormant_core::fakes::FakeSensorSource;
-use dormant_core::observation::{DaemonObservation, ObservationHub};
+use dormant_core::observation::{DaemonObservation, ObservationHub, ReloadSource};
 use dormant_core::state_machine::Phase;
 use dormant_core::traits::SensorSource;
 use dormant_core::types::{PresenceEvent, SensorId, SensorState, Timestamp};
-use dormantd::app::App;
+use dormantd::app::{App, ReloadOutcome};
 use reqwest::header;
 use tempfile::TempDir;
 
@@ -182,17 +182,20 @@ async fn config_apply_full_loop() {
     // Room is always occupied — display will never blank, so defensive wake
     // never fires.  Keeps the apply's reload path short.
     let script = vec![(Duration::from_millis(0), ev("desk", SensorState::Present))];
-    let app = App::build_with_sources(
-        cfg_path.clone(),
-        creds_path,
-        Strictness::Strict,
-        fake_factory("desk", script),
-    )
-    .expect("build app")
-    .with_notify_sink_builder(noop_factory)
-    .with_state_dir(dir.path().join("state"))
-    .disable_ipc();
-    let (handle, join) = app.start().await.expect("start app");
+    let build_app = || {
+        App::build_with_sources(
+            cfg_path.clone(),
+            creds_path.clone(),
+            Strictness::Strict,
+            fake_factory("desk", script.clone()),
+        )
+        .expect("build app")
+        .with_notify_sink_builder(noop_factory)
+        .with_state_dir(dir.path().join("state"))
+        .disable_ipc()
+    };
+    let (handle, join) = build_app().start().await.expect("start app");
+    let mut observations = handle.subscribe_observations();
 
     let client = reqwest::Client::new();
 
@@ -249,6 +252,21 @@ async fn config_apply_full_loop() {
         reload == "reloaded" || reload == "pending",
         "reload must be reloaded or pending, got {reload}"
     );
+    let receipt = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let DaemonObservation::ReloadCompleted(receipt) = observations
+                .recv()
+                .await
+                .expect("receive reload observation")
+                && receipt.sources.contains(&ReloadSource::WebApply)
+            {
+                break receipt;
+            }
+        }
+    })
+    .await
+    .expect("web apply must complete its reload");
+    assert_eq!(receipt.outcome, ReloadOutcome::Reloaded);
 
     // ── Follow-up GET: new fingerprint, value changed ────────────────────
     let cfg_resp2: serde_json::Value = client
@@ -288,32 +306,22 @@ async fn config_apply_full_loop() {
         "backup name starts with config.toml.: {backup_name:?}"
     );
 
-    // ── Backup-write-no-reload pin ───────────────────────────────────────
-    // The config watcher uses RecursiveMode::NonRecursive.  Writes to the
-    // `backups/` subdirectory must not trigger a reload — the subdirectory
-    // is the whole reason backups live there (spec §11.3).
-    //
-    // The apply we just performed can schedule a reload on a debounce
-    // timer (config `reload_debounce = 50ms`); if that reload fires AFTER
-    // the subscribe but BEFORE the backup write completes, the
-    // verification window below catches it and the test fails. Drain
-    // any pending apply reload first so the window only counts reloads
-    // that the backup write itself would trigger.
+    // The apply receipt does not drain notifications from the file rename.
+    // Start a new watcher on the saved config so the probe cannot receive these events.
+    drop(client);
+    handle.shutdown();
+    tokio::time::timeout(Duration::from_secs(5), join)
+        .await
+        .expect("apply daemon must stop before the backup probe")
+        .expect("apply daemon must not panic");
+    let (handle, join) = build_app().start().await.expect("start backup probe app");
     let mut reloads = handle.subscribe_reload();
-    let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-    while tokio::time::Instant::now() < drain_deadline {
-        if tokio::time::timeout(Duration::from_millis(100), reloads.recv())
-            .await
-            .is_err()
-        {
-            break;
-        }
-    }
     fs::write(backups_dir.join("junk"), "should be ignored").unwrap();
-    let outcome = tokio::time::timeout(Duration::from_secs(1), reloads.recv()).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let outcome = tokio::time::timeout_at(deadline, reloads.recv()).await;
     assert!(
-        outcome.is_err(), // timeout
-        "backup write must NOT trigger a reload (NonRecursive watcher)"
+        outcome.is_err(),
+        "backup write must NOT trigger a reload (NonRecursive watcher): {outcome:?}"
     );
 
     shutdown(handle, join).await;

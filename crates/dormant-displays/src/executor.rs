@@ -63,14 +63,16 @@
 //! there is no chain to iterate.
 
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use dormant_core::config::defaults::DDC_WAKE_SETTLE;
 use dormant_core::error::{DormantError, E_BLANK_FAILED, E_WAKE_FAILED};
 use dormant_core::rules::{ControllerHealth, ControllerRole};
 use dormant_core::traits::{
     CommandSink, DisplayController, INPUT_SOURCE_WRITE_UNSUPPORTED, InputSourceTarget, PanelState,
+    WakeVerification,
 };
 use dormant_core::types::{BlankMode, CmdFailure, DisplayId};
 use tokio_util::sync::CancellationToken;
@@ -100,24 +102,27 @@ pub struct RetrySettings {
 /// handed to [`dormant_core::rules::RulesEngine`] as a
 /// [`CommandSink`].
 pub struct DisplayExecutor {
+    state: Arc<WakeChain>,
+    /// The mode the rules engine will request on the blank path.
+    #[allow(dead_code)]
+    effective_mode: BlankMode,
+    /// Cancel the previous request, including any pending verification.
+    supersede: Mutex<Option<CancellationToken>>,
+    wake_settle: Duration,
+    wake_verification_stop: CancellationToken,
+    #[cfg(test)]
+    verification_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+struct WakeChain {
     /// Display this executor drives (for logging).
     display: DisplayId,
     /// Ordered chain — first controller is preferred.
     chain: Vec<Box<dyn DisplayController>>,
-    /// The mode the rules engine will request on the blank path. Stored for
-    /// the Task-16 post-probe validator (`effective_modes` ⊇ `effective_mode`);
-    /// the executor itself takes the mode per call from the [`CommandSink`].
-    #[allow(dead_code)]
-    effective_mode: BlankMode,
     /// Wake retry parameters.
     retry: RetrySettings,
-    /// The current in-flight command's cancellation token. `None` between
-    /// commands.
-    supersede: Mutex<Option<CancellationToken>>,
-    /// Per-controller health from the last blank/wake attempt.  `Arc<Mutex<…>>`
-    /// so [`CommandSink::controller_health`] (sync, `&self`) can return a
-    /// snapshot even when spawned tasks are writing this field.
-    health: std::sync::Arc<std::sync::Mutex<Vec<ControllerHealth>>>,
+    /// Per-controller health from the last blank/wake attempt.
+    health: Mutex<Vec<ControllerHealth>>,
     /// Chain index of the controller that performed the *last successful*
     /// `blank()`. `None` before any successful blank, or once a wake
     /// attempted by this owner has itself succeeded.
@@ -145,6 +150,12 @@ pub struct DisplayExecutor {
     /// exactly as if there had been no owner at all.
     blank_owners: std::sync::Arc<BlankOwnerRegistry>,
     chain_fingerprint: String,
+}
+
+impl Drop for DisplayExecutor {
+    fn drop(&mut self) {
+        self.wake_verification_stop.cancel();
+    }
 }
 
 impl DisplayExecutor {
@@ -182,15 +193,29 @@ impl DisplayExecutor {
         chain_fingerprint: String,
     ) -> Self {
         Self {
-            display,
-            chain: controllers,
+            state: Arc::new(WakeChain {
+                display,
+                chain: controllers,
+                retry,
+                health: Mutex::new(Vec::new()),
+                blank_owners,
+                chain_fingerprint,
+            }),
             effective_mode,
-            retry,
             supersede: Mutex::new(None),
-            health: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            blank_owners,
-            chain_fingerprint,
+            wake_settle: DDC_WAKE_SETTLE,
+            wake_verification_stop: CancellationToken::new(),
+            #[cfg(test)]
+            verification_task: Mutex::new(None),
         }
+    }
+
+    /// Set the settle interval and stop deferred verification on shutdown.
+    #[must_use]
+    pub fn with_wake_verification(mut self, delay: Duration, shutdown: &CancellationToken) -> Self {
+        self.wake_settle = delay;
+        self.wake_verification_stop = shutdown.child_token();
+        self
     }
 
     /// Run each controller's one-time [`DisplayController::probe`] in chain
@@ -207,11 +232,13 @@ impl DisplayExecutor {
     ///
     /// # Panics
     ///
-    /// Panics if the internal health [`Mutex`] is poisoned.
+    /// Panics if the internal health [`Mutex`] is poisoned or a command
+    /// already has a pending verification. Probe before issuing commands.
     pub async fn probe_all(&mut self) -> Vec<(String, Result<(), DormantError>)> {
-        let mut out = Vec::with_capacity(self.chain.len());
-        let mut health: Vec<ControllerHealth> = Vec::with_capacity(self.chain.len());
-        for (i, controller) in self.chain.iter_mut().enumerate() {
+        let state = Arc::get_mut(&mut self.state).expect("probe before issuing commands");
+        let mut out = Vec::with_capacity(state.chain.len());
+        let mut health: Vec<ControllerHealth> = Vec::with_capacity(state.chain.len());
+        for (i, controller) in state.chain.iter_mut().enumerate() {
             let name = controller.name().to_string();
             let result = controller.probe().await;
             let role = if i == 0 {
@@ -222,7 +249,7 @@ impl DisplayExecutor {
             if let Err(ref e) = result {
                 tracing::warn!(
                     event = "display_probe_failed",
-                    display = %self.display,
+                    display = %state.display,
                     controller = %name,
                     error = %e,
                     "controller probe failed; staying in chain",
@@ -243,9 +270,9 @@ impl DisplayExecutor {
             }
             out.push((controller.name().to_string(), result));
         }
-        *self
+        *state
             .health
-            .lock()
+            .get_mut()
             .expect("DisplayExecutor health lock poisoned") = health;
         out
     }
@@ -258,7 +285,7 @@ impl DisplayExecutor {
     pub fn effective_modes(&self) -> Vec<BlankMode> {
         let mut seen: HashSet<BlankMode> = HashSet::new();
         let mut out: Vec<BlankMode> = Vec::new();
-        for c in &self.chain {
+        for c in &self.state.chain {
             for m in c.supported_modes() {
                 if seen.insert(m) {
                     out.push(m);
@@ -311,10 +338,71 @@ impl DisplayExecutor {
     /// Snapshot of the current blank owner — test-only introspection.
     #[cfg(test)]
     fn blank_owner_for_test(&self) -> Option<usize> {
-        self.blank_owners
-            .owner(&self.display, &self.chain_fingerprint)
+        self.state
+            .blank_owners
+            .owner(&self.state.display, &self.state.chain_fingerprint)
     }
 
+    fn schedule_wake_verification(
+        &self,
+        index: usize,
+        supersede: CancellationToken,
+        check: Option<WakeVerification>,
+    ) {
+        let Some(check) = check else { return };
+        if supersede.is_cancelled() || self.wake_verification_stop.is_cancelled() {
+            return;
+        }
+        let stop = self.wake_verification_stop.clone();
+        let deadline = tokio::time::Instant::now() + self.wake_settle;
+        let chain = Arc::downgrade(&self.state);
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                () = supersede.cancelled() => return,
+                () = tokio::time::sleep_until(deadline) => {}
+            }
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => {},
+                () = finish_wake_verification(check, &supersede, || async {
+                    if let Some(chain) = chain.upgrade() {
+                        let _ = chain.wake_burst(&supersede, Some(index)).await;
+                    }
+                }) => {}
+            }
+        });
+        #[cfg(test)]
+        {
+            *self.verification_task.lock().unwrap() = Some(task);
+        }
+        #[cfg(not(test))]
+        drop(task);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_verification_task(&self) -> tokio::task::JoinHandle<()> {
+        self.verification_task
+            .lock()
+            .unwrap()
+            .take()
+            .expect("wake must schedule a verification")
+    }
+}
+
+async fn finish_wake_verification(
+    check: WakeVerification,
+    supersede: &CancellationToken,
+    re_wake: impl AsyncFnOnce(),
+) {
+    // A command can supersede this wake while the panel read is in progress.
+    if check.await && !supersede.is_cancelled() {
+        re_wake().await;
+    }
+}
+
+impl WakeChain {
     /// One bounded re-probe pass over the chain — called by
     /// [`CommandSink::blank`] after the main round fails (either zero
     /// eligible controllers OR every eligible controller I/O-failed).
@@ -386,18 +474,12 @@ impl DisplayExecutor {
         }
         Ok(false)
     }
-}
-
-#[async_trait]
-impl CommandSink for DisplayExecutor {
-    fn last_power_on(&self) -> Option<tokio::time::Instant> {
-        self.chain.iter().filter_map(|c| c.last_power_on()).max()
-    }
-
     #[allow(clippy::too_many_lines)]
-    async fn blank(&self, mode: BlankMode) -> Result<(), CmdFailure> {
-        let supersede_token = self.rotate_supersede();
-
+    async fn run_blank(
+        &self,
+        mode: BlankMode,
+        supersede_token: &CancellationToken,
+    ) -> Result<(), CmdFailure> {
         let mut last_controller = String::from("none-eligible");
         let mut eligible_count: usize = 0;
         // Task 21 / issue #182: explicit flag for the "every eligible
@@ -493,7 +575,7 @@ impl CommandSink for DisplayExecutor {
                     &mut health,
                     &mut eligible_count,
                     &mut last_controller,
-                    &supersede_token,
+                    supersede_token,
                 )
                 .await?
         {
@@ -518,11 +600,12 @@ impl CommandSink for DisplayExecutor {
         })
     }
 
-    async fn wake_once(&self) -> Result<(), CmdFailure> {
+    async fn run_wake_once(
+        &self,
+        supersede_token: &CancellationToken,
+    ) -> Result<(usize, Option<WakeVerification>), CmdFailure> {
         // Single round through the chain — no retries, no backoff. Used by
         // the emergency-wake path so a panic-recovery command returns fast.
-        let supersede_token = self.rotate_supersede();
-
         if self.chain.is_empty() {
             return Err(CmdFailure {
                 controller: "none-eligible".into(),
@@ -533,7 +616,7 @@ impl CommandSink for DisplayExecutor {
         let owner = self
             .blank_owners
             .owner(&self.display, &self.chain_fingerprint);
-        let order = Self::owner_first_order(owner, self.chain.len());
+        let order = DisplayExecutor::owner_first_order(owner, self.chain.len());
 
         for i in order {
             let controller = &self.chain[i];
@@ -557,7 +640,7 @@ impl CommandSink for DisplayExecutor {
             if !available {
                 continue;
             }
-            if controller.wake().await.is_ok() {
+            if let Ok(check) = controller.wake_with_verification(true).await {
                 if supersede_token.is_cancelled() {
                     return Err(CmdFailure {
                         controller: "superseded".to_string(),
@@ -568,7 +651,7 @@ impl CommandSink for DisplayExecutor {
                     self.blank_owners
                         .clear_if_owner(&self.display, &self.chain_fingerprint, i);
                 }
-                return Ok(());
+                return Ok((i, check));
             }
         }
 
@@ -600,7 +683,7 @@ impl CommandSink for DisplayExecutor {
                     error: format!("{E_WAKE_FAILED}: superseded by blank"),
                 });
             }
-            if controller.wake().await.is_ok() {
+            if let Ok(check) = controller.wake_with_verification(true).await {
                 if supersede_token.is_cancelled() {
                     return Err(CmdFailure {
                         controller: "superseded".to_string(),
@@ -614,7 +697,7 @@ impl CommandSink for DisplayExecutor {
                     self.blank_owners
                         .clear_if_owner(&self.display, &self.chain_fingerprint, i);
                 }
-                return Ok(());
+                return Ok((i, check));
             }
         }
 
@@ -631,9 +714,12 @@ impl CommandSink for DisplayExecutor {
     }
 
     #[allow(clippy::too_many_lines)] // owner-first ordering + per-round retry/backoff/supersede bookkeeping form one sequential protocol; extracting helpers would scatter the invariants
-    async fn wake(&self) -> Result<(), CmdFailure> {
-        let supersede_token = self.rotate_supersede();
-
+    async fn wake_burst(
+        &self,
+        supersede_token: &CancellationToken,
+        unverified: Option<usize>,
+    ) -> Result<(usize, Option<WakeVerification>), CmdFailure> {
+        let request_verification = unverified.is_none();
         // Empty-chain short-circuit: never enter the retry loop (and its
         // inter-round sleeps) when there is nothing to iterate. A display
         // misconfigured with no controllers should fail immediately, not
@@ -677,7 +763,9 @@ impl CommandSink for DisplayExecutor {
         let owner = self
             .blank_owners
             .owner(&self.display, &self.chain_fingerprint);
-        let order = Self::owner_first_order(owner, self.chain.len());
+        // Another controller can report success before the DDC controller
+        // gets a chance to correct the unverified write.
+        let order = DisplayExecutor::owner_first_order(unverified.or(owner), self.chain.len());
 
         for round in 0..total_rounds {
             for &i in &order {
@@ -698,7 +786,8 @@ impl CommandSink for DisplayExecutor {
                 // Ownership is stronger than probe availability: the owner
                 // is attempted regardless of `is_available()`. Non-owner
                 // candidates are still gated as before.
-                let available = is_owner_attempt || controller.is_available().await;
+                let available =
+                    is_owner_attempt || unverified == Some(i) || controller.is_available().await;
                 if supersede_token.is_cancelled() {
                     return Err(CmdFailure {
                         controller: "superseded".to_string(),
@@ -713,8 +802,11 @@ impl CommandSink for DisplayExecutor {
                 // Wake is mode-independent: any available controller is
                 // eligible to wake the display, regardless of which blank
                 // modes it supports.
-                match controller.wake().await {
-                    Ok(()) => {
+                match controller
+                    .wake_with_verification(request_verification)
+                    .await
+                {
+                    Ok(check) => {
                         // Must 1: a blank that superseded while this wake
                         // call was in flight must NOT commit wake health and
                         // must NOT return Ok — the blank is the last command.
@@ -741,7 +833,7 @@ impl CommandSink for DisplayExecutor {
                                 i,
                             );
                         }
-                        return Ok(());
+                        return Ok((i, check));
                     }
                     Err(e) => {
                         health[i].healthy = false;
@@ -800,7 +892,7 @@ impl CommandSink for DisplayExecutor {
             }
             let _ = controller.reprobe().await;
             let is_owner_attempt = owner == Some(i);
-            if !is_owner_attempt && !controller.is_available().await {
+            if !is_owner_attempt && unverified != Some(i) && !controller.is_available().await {
                 continue;
             }
             if supersede_token.is_cancelled() {
@@ -809,7 +901,10 @@ impl CommandSink for DisplayExecutor {
                     error: format!("{E_WAKE_FAILED}: superseded by blank"),
                 });
             }
-            if controller.wake().await.is_ok() {
+            if let Ok(check) = controller
+                .wake_with_verification(request_verification)
+                .await
+            {
                 if supersede_token.is_cancelled() {
                     return Err(CmdFailure {
                         controller: "superseded".to_string(),
@@ -823,7 +918,7 @@ impl CommandSink for DisplayExecutor {
                     self.blank_owners
                         .clear_if_owner(&self.display, &self.chain_fingerprint, i);
                 }
-                return Ok(());
+                return Ok((i, check));
             }
         }
 
@@ -838,9 +933,39 @@ impl CommandSink for DisplayExecutor {
             error: format!("{E_WAKE_FAILED}: burst exhausted after {total_rounds} rounds"),
         })
     }
+}
+
+#[async_trait]
+impl CommandSink for DisplayExecutor {
+    fn last_power_on(&self) -> Option<tokio::time::Instant> {
+        self.state
+            .chain
+            .iter()
+            .filter_map(|c| c.last_power_on())
+            .max()
+    }
+
+    async fn blank(&self, mode: BlankMode) -> Result<(), CmdFailure> {
+        self.state.run_blank(mode, &self.rotate_supersede()).await
+    }
+
+    async fn wake_once(&self) -> Result<(), CmdFailure> {
+        let supersede = self.rotate_supersede();
+        let (index, check) = self.state.run_wake_once(&supersede).await?;
+        self.schedule_wake_verification(index, supersede, check);
+        Ok(())
+    }
+
+    async fn wake(&self) -> Result<(), CmdFailure> {
+        let supersede = self.rotate_supersede();
+        let (index, check) = self.state.wake_burst(&supersede, None).await?;
+        self.schedule_wake_verification(index, supersede, check);
+        Ok(())
+    }
 
     fn controller_health(&self) -> Vec<ControllerHealth> {
-        self.health
+        self.state
+            .health
             .lock()
             .expect("DisplayExecutor health lock poisoned")
             .clone()
@@ -858,7 +983,7 @@ impl CommandSink for DisplayExecutor {
     /// controller in the chain supports readback — the honest answer that
     /// the exercise handler renders as `Unconfirmable`.
     async fn read_state(&self) -> Option<PanelState> {
-        for controller in &self.chain {
+        for controller in &self.state.chain {
             if let Some(state) = controller.read_state().await {
                 return Some(state);
             }
@@ -879,7 +1004,7 @@ impl CommandSink for DisplayExecutor {
     /// engine ever talks to a display is through this trait object, not
     /// through the concrete controller chain.
     async fn read_state_sampled(&self) -> Option<PanelState> {
-        for controller in &self.chain {
+        for controller in &self.state.chain {
             if let Some(state) = controller.read_state_sampled().await {
                 return Some(state);
             }
@@ -898,7 +1023,7 @@ impl CommandSink for DisplayExecutor {
     /// source successfully.
     async fn read_input_source_sampled(&self) -> Result<Option<u8>, String> {
         let mut last_error = None;
-        for controller in &self.chain {
+        for controller in &self.state.chain {
             match controller.read_input_source_sampled().await {
                 Ok(Some(code)) => return Ok(Some(code)),
                 Ok(None) => {}
@@ -913,7 +1038,7 @@ impl CommandSink for DisplayExecutor {
 
     async fn read_input_source(&self) -> Result<Option<u8>, String> {
         let mut last_error = None;
-        for controller in &self.chain {
+        for controller in &self.state.chain {
             match controller.read_input_source().await {
                 Ok(Some(code)) => return Ok(Some(code)),
                 Ok(None) => {}
@@ -928,7 +1053,7 @@ impl CommandSink for DisplayExecutor {
 
     async fn ensure_powered_on(&self) -> Result<bool, String> {
         let mut last_error = None;
-        for controller in &self.chain {
+        for controller in &self.state.chain {
             match controller.ensure_powered_on().await {
                 Ok(true) => return Ok(true),
                 Ok(false) => {}
@@ -946,7 +1071,7 @@ impl CommandSink for DisplayExecutor {
     async fn reprobe(&self) -> Result<(), String> {
         let mut last_error = None;
         let mut succeeded = false;
-        for controller in &self.chain {
+        for controller in &self.state.chain {
             match controller.reprobe().await {
                 Ok(()) => succeeded = true,
                 Err(error) => last_error = Some(format!("{}: {error}", controller.name())),
@@ -964,7 +1089,7 @@ impl CommandSink for DisplayExecutor {
     /// from the selected writer is final so claim orchestration can retain
     /// ownership and run its failure compensation.
     async fn write_input_source(&self, target: InputSourceTarget) -> Result<(), CmdFailure> {
-        for controller in &self.chain {
+        for controller in &self.state.chain {
             match controller.write_input_source(target).await {
                 Ok(()) => return Ok(()),
                 Err(error) if error.error == INPUT_SOURCE_WRITE_UNSUPPORTED => {}
@@ -985,7 +1110,7 @@ impl CommandSink for DisplayExecutor {
     /// readback (e.g. `command`, `kwin-dpms`) falls through to a `ddcci`
     /// fallback that does.
     async fn read_usage_hours(&self) -> Option<u32> {
-        for controller in &self.chain {
+        for controller in &self.state.chain {
             if let Some(hours) = controller.read_usage_hours().await {
                 return Some(hours);
             }
@@ -1000,7 +1125,7 @@ impl CommandSink for DisplayExecutor {
     /// panel identity (e.g. `command`, `kwin-dpms`) falls through to a
     /// `ddcci`/`samsung-tizen` fallback that does.
     fn panel_identity(&self) -> Option<String> {
-        for controller in &self.chain {
+        for controller in &self.state.chain {
             if let Some(id) = controller.panel_identity() {
                 return Some(id);
             }
@@ -1009,7 +1134,8 @@ impl CommandSink for DisplayExecutor {
     }
 
     fn wear_identity(&self) -> Option<String> {
-        self.chain
+        self.state
+            .chain
             .iter()
             .find_map(|controller| controller.wear_identity())
     }
@@ -1021,7 +1147,7 @@ impl CommandSink for DisplayExecutor {
     /// primary controller that has no EDID identity (e.g. `command`,
     /// `kwin-dpms`) falls through to a `ddcci` fallback that does.
     fn claim_identity(&self) -> Option<String> {
-        for controller in &self.chain {
+        for controller in &self.state.chain {
             if let Some(id) = controller.claim_identity() {
                 return Some(id);
             }
@@ -1043,6 +1169,92 @@ mod tests {
     use std::future::Future;
     use std::sync::Arc;
     use tokio::sync::Notify;
+
+    #[tokio::test(start_paused = true)]
+    async fn wake_verification_blank_after_read_does_not_enter_rewake() {
+        use crate::ddc_lock::PanelLocks;
+        use crate::ddcci::DdcciController;
+        use crate::vcp_ops::{FakeVcp, VcpDisplayInfo, VcpOps, VcpPriority};
+        use std::cell::Cell;
+
+        let ident = "i2c-dev:56 DEL DELL U2723QE";
+        let fake = Arc::new(FakeVcp::new(vec![VcpDisplayInfo {
+            ident_string: ident.into(),
+            manufacturer: None,
+            model: None,
+            serial: None,
+        }]));
+        fake.expect_get(ident, 0xd6, Ok(1));
+        let mut executor = DisplayExecutor::new(
+            DisplayId("panel".into()),
+            vec![Box::new(DdcciController::with_ops(
+                None,
+                80,
+                BlankMode::PowerOff,
+                Arc::clone(&fake) as Arc<dyn VcpOps>,
+                &PanelLocks::new(),
+            ))],
+            BlankMode::PowerOff,
+            RetrySettings {
+                wake_retries: 0,
+                wake_retry_backoff: Duration::ZERO,
+            },
+        );
+        for (_, result) in executor.probe_all().await {
+            result.unwrap();
+        }
+        fake.expect_set(ident, 0xd6, 1, Ok(()));
+        fake.expect_get(ident, 0xd6, Ok(5));
+        fake.expect_set(ident, 0xd6, 5, Ok(()));
+        fake.expect_get(ident, 0xd6, Ok(5));
+        fake.expect_set(ident, 0xd6, 1, Ok(()));
+
+        let supersede = executor.rotate_supersede();
+        let (index, check) = executor.state.wake_burst(&supersede, None).await.unwrap();
+        let check = check.expect("DDC must supply a check after the ACK");
+        let off_observed = Arc::new(Notify::new());
+        let blank_finished = Arc::new(Notify::new());
+        let read = {
+            let off_observed = Arc::clone(&off_observed);
+            let blank_finished = Arc::clone(&blank_finished);
+            Box::pin(async move {
+                let off = check.await;
+                assert!(off, "the fake must finish the D6 read and report off");
+                off_observed.notify_one();
+                blank_finished.notified().await;
+                off
+            })
+        };
+        let burst_entries = Cell::new(0);
+        let finish = finish_wake_verification(read, &supersede, async || {
+            burst_entries.set(burst_entries.get() + 1);
+            let _ = executor.state.wake_burst(&supersede, Some(index)).await;
+        });
+        let blank = async {
+            off_observed.notified().await;
+            executor.blank(BlankMode::PowerOff).await.unwrap();
+            blank_finished.notify_one();
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(finish, blank)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            fake.set_calls(),
+            [
+                (0xd6, 1, VcpPriority::Command),
+                (0xd6, 5, VcpPriority::Command)
+            ],
+            "a blank after the D6 read must leave zero re-wake writes",
+        );
+        assert_eq!(
+            burst_entries.get(),
+            0,
+            "a blank after the D6 read must stop burst re-entry"
+        );
+    }
 
     #[test]
     fn wake_order_discards_an_owner_at_the_chain_length() {

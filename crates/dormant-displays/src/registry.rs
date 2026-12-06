@@ -73,6 +73,7 @@ use crate::samsung_tizen::SamsungTizenController;
 pub struct ControllerBuildContext {
     locks: Arc<PanelLocks>,
     blank_owners: Arc<BlankOwnerRegistry>,
+    shutdown: tokio_util::sync::CancellationToken,
     state_dir: PathBuf,
     #[cfg(target_os = "macos")]
     gamma_holds: Arc<GammaHoldRegistry>,
@@ -102,6 +103,7 @@ impl ControllerBuildContext {
         Self {
             locks,
             blank_owners: Arc::new(BlankOwnerRegistry::new()),
+            shutdown: tokio_util::sync::CancellationToken::new(),
             #[cfg(target_os = "macos")]
             gamma_holds: Arc::new(GammaHoldRegistry::new()),
             #[cfg(target_os = "macos")]
@@ -120,6 +122,19 @@ impl ControllerBuildContext {
     #[must_use]
     pub fn blank_owners(&self) -> &Arc<BlankOwnerRegistry> {
         &self.blank_owners
+    }
+
+    /// Set the daemon shutdown signal for deferred controller work.
+    #[must_use]
+    pub fn with_shutdown(mut self, shutdown: tokio_util::sync::CancellationToken) -> Self {
+        self.shutdown = shutdown;
+        self
+    }
+
+    /// The signal that stops deferred controller work on daemon shutdown.
+    #[must_use]
+    pub fn shutdown(&self) -> &tokio_util::sync::CancellationToken {
+        &self.shutdown
     }
 
     /// The resolved state directory this context was built with.

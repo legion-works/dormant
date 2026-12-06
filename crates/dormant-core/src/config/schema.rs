@@ -362,6 +362,10 @@ pub struct DaemonConfig {
     )]
     pub doctor_wake_settle: Duration,
 
+    /// Time between a DDC power-on write and its background readback.
+    #[serde(default = "default_ddc_wake_settle", with = "crate::duration::serde")]
+    pub ddc_wake_settle: Duration,
+
     /// macOS `CoreGraphics` idle source: number of consecutive
     /// identical-looking polls before a reading is treated as "frozen"
     /// rather than genuine sustained idleness. Only consulted when
@@ -408,6 +412,7 @@ impl Default for DaemonConfig {
             pair_timeout: defaults::PAIR_TIMEOUT,
             hook_edit_enabled: defaults::HOOK_EDIT_ENABLED,
             doctor_wake_settle: defaults::DOCTOR_WAKE_SETTLE,
+            ddc_wake_settle: defaults::DDC_WAKE_SETTLE,
             macos_idle_frozen_polls: defaults::MACOS_IDLE_FROZEN_POLLS,
             macos_idle_sanity_cap: defaults::MACOS_IDLE_SANITY_CAP,
             macos_idle_startup_grace: defaults::MACOS_IDLE_STARTUP_GRACE,
@@ -2143,6 +2148,10 @@ fn default_pair_timeout() -> Duration {
 }
 fn default_doctor_wake_settle() -> Duration {
     defaults::DOCTOR_WAKE_SETTLE
+}
+
+fn default_ddc_wake_settle() -> Duration {
+    defaults::DDC_WAKE_SETTLE
 }
 fn default_macos_idle_frozen_polls() -> u32 {
     defaults::MACOS_IDLE_FROZEN_POLLS

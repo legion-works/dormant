@@ -6,6 +6,8 @@
 //! contract so that [`crate::rules::RulesEngine`] stays free of concrete I/O.
 
 use std::any::Any;
+use std::future::Future;
+use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +19,10 @@ use crate::types::{BlankMode, CmdFailure, PresenceEvent, StageKind};
 /// mixed controller chain without treating unsupported hardware as an I/O
 /// failure.
 pub const INPUT_SOURCE_WRITE_UNSUPPORTED: &str = "E_DISPLAY_IO: unsupported input-source write";
+
+/// A deferred wake check. `true` means the panel did not wake; an unreadable
+/// panel must not request another wake.
+pub type WakeVerification = Pin<Box<dyn Future<Output = bool> + Send>>;
 
 /// Expected VCP `0x60` value after an input-source write.
 ///
@@ -159,6 +165,15 @@ pub trait DisplayController: Any + Send + Sync {
 
     /// Wake the display.
     async fn wake(&self) -> Result<(), CmdFailure>;
+
+    /// Wake the display without waiting for readback. If requested and
+    /// supported, return a check for the executor to run after the panel settles.
+    async fn wake_with_verification(
+        &self,
+        _request_verification: bool,
+    ) -> Result<Option<WakeVerification>, CmdFailure> {
+        self.wake().await.map(|()| None)
+    }
 
     /// Read the current panel state — `power` and/or `brightness`, in the
     /// controller's native scale.

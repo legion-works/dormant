@@ -4,12 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import dataclasses
-import pathlib
+import os
 import re
 import subprocess
 import sys
-from collections.abc import Iterable
 
 
 ALLOWLIST_HEADER = (
@@ -53,15 +53,19 @@ def parse_added_lines(diff: str) -> list[AddedLine]:
     path: str | None = None
     new_line: int | None = None
     added: list[AddedLine] = []
-    for line in diff.splitlines():
+    for line in diff.split("\n"):
         if line.startswith("diff --git "):
             path = None
             new_line = None
-        elif line.startswith("+++ b/"):
-            path = line[6:]
+        elif new_line is None and line.startswith("+++ "):
+            target = line[4:].partition("\t")[0]
+            if target.startswith('"'):
+                target = os.fsdecode(ast.literal_eval("b" + target))
+            if target.startswith("b/"):
+                path = target[2:]
         elif match := HUNK.match(line):
             new_line = int(match.group("line"))
-        elif new_line is not None and line.startswith("+") and not line.startswith("+++"):
+        elif new_line is not None and line.startswith("+"):
             if path is not None:
                 added.append(AddedLine(path, new_line, line[1:]))
             new_line += 1
@@ -120,41 +124,31 @@ def _is_integration_test_path(path: str) -> bool:
     return path.startswith("tests/") or "/tests/" in path
 
 
-def find_sleep_calls(root: pathlib.Path, added_lines: Iterable[AddedLine]) -> list[SleepFinding]:
+def find_sleep_calls(path: str, source: str) -> list[SleepFinding]:
+    lines = source.split("\n")
+    cfg_ranges, function_ranges = _spans(lines)
     findings: list[SleepFinding] = []
-    by_path: dict[str, list[AddedLine]] = {}
-    for added in added_lines:
-        if SLEEP_CALL.search(added.text):
-            by_path.setdefault(added.path, []).append(added)
-
-    for path, candidates in by_path.items():
-        if not path.endswith(".rs"):
+    for line, text in enumerate(lines, start=1):
+        calls = list(SLEEP_CALL.finditer(text))
+        if not calls:
             continue
-        source_path = root / path
-        try:
-            source = source_path.read_text().splitlines()
-        except OSError as error:
-            raise RuntimeError(f"cannot inspect {path} after diff: {error}") from error
-        cfg_ranges, function_ranges = _spans(source)
-        for candidate in candidates:
-            in_cfg_test = any(start <= candidate.line <= end for start, end in cfg_ranges)
-            if not (_is_integration_test_path(path) or in_cfg_test):
-                continue
-            containing = [
-                (name, end - start)
-                for name, start, end in function_ranges
-                if start <= candidate.line <= end
-            ]
-            function = min(containing, key=lambda item: item[1])[0] if containing else "<module>"
+        in_cfg_test = any(start <= line <= end for start, end in cfg_ranges)
+        if not (_is_integration_test_path(path) or in_cfg_test):
+            continue
+        containing = [
+            (name, end - start) for name, start, end in function_ranges if start <= line <= end
+        ]
+        function = min(containing, key=lambda item: item[1])[0] if containing else "<module>"
+        for call in calls:
             findings.append(
-                SleepFinding(path, candidate.line, function, normalize_call_anchor(candidate.text))
+                SleepFinding(path, line, function, normalize_call_anchor(call.group("call")))
             )
     return findings
 
 
-def load_allowlist(path: pathlib.Path) -> list[AllowlistRecord]:
+def load_allowlist(path: str, text: str) -> list[AllowlistRecord]:
     records: list[AllowlistRecord] = []
-    for line_number, raw in enumerate(path.read_text().splitlines(), start=1):
+    for line_number, raw in enumerate(text.splitlines(), start=1):
         if not raw or raw.startswith("#") or raw == ALLOWLIST_HEADER:
             continue
         fields = raw.split("\t")
@@ -168,7 +162,9 @@ def load_allowlist(path: pathlib.Path) -> list[AllowlistRecord]:
     return records
 
 
-def evaluate_findings(findings: list[SleepFinding], records: list[AllowlistRecord]) -> list[str]:
+def evaluate_findings(
+    findings: list[SleepFinding], records: list[AllowlistRecord], added: set[tuple[str, int]]
+) -> list[str]:
     failures: list[str] = []
     duplicate_keys: set[tuple[str, str, str]] = set()
     seen_keys: set[tuple[str, str, str]] = set()
@@ -180,6 +176,8 @@ def evaluate_findings(findings: list[SleepFinding], records: list[AllowlistRecor
 
     allowed = {(record.path, record.function, record.anchor) for record in records}
     for finding in findings:
+        if (finding.path, finding.line) not in added:
+            continue
         key = (finding.path, finding.function, finding.anchor)
         location = f"{finding.path}:{finding.line} ({finding.function})"
         if key in duplicate_keys:
@@ -194,22 +192,48 @@ def evaluate_findings(findings: list[SleepFinding], records: list[AllowlistRecor
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--range", required=True, dest="revision_range", help="git revision range, e.g. BASE..HEAD")
-    args = parser.parse_args()
-    root = pathlib.Path(
-        subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"], check=True, text=True, capture_output=True
-        ).stdout.strip()
+    parser.add_argument(
+        "--range", required=True, dest="revision_range", help="Git revision range, e.g. BASE..HEAD"
     )
+    args = parser.parse_args()
+    _, separator, target = args.revision_range.rpartition("..")
+    if not separator:
+        parser.error("--range must be a two-dot or three-dot Git revision range")
+    root = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
+    tree = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "--end-of-options", f"{target or 'HEAD'}^{{tree}}"],
+        cwd=root,
+        text=True,
+    ).strip()
+
+    def read_target(path: str) -> str:
+        return subprocess.check_output(
+            ["git", "cat-file", "blob", f"{tree}:{path}"], cwd=root, text=True
+        )
+
     diff = subprocess.run(
-        ["git", "diff", "-U0", args.revision_range],
+        [
+            "git", "-c", "core.quotePath=true", "diff", "-U0", "--src-prefix=a/", "--dst-prefix=b/",
+            args.revision_range, "--",
+        ],
         cwd=root,
         check=True,
         text=True,
         capture_output=True,
     ).stdout
-    allowlist = load_allowlist(root / "scripts/ci/test-sleep-allowlist.tsv")
-    failures = evaluate_findings(find_sleep_calls(root, parse_added_lines(diff)), allowlist)
+    allowlist_path = "scripts/ci/test-sleep-allowlist.tsv"
+    allowlist = load_allowlist(allowlist_path, read_target(allowlist_path))
+    added = {
+        (line.path, line.line)
+        for line in parse_added_lines(diff)
+        if line.path.endswith(".rs") and SLEEP_CALL.search(line.text)
+    }
+    findings = [
+        finding
+        for path in sorted({path for path, _ in added})
+        for finding in find_sleep_calls(path, read_target(path))
+    ]
+    failures = evaluate_findings(findings, allowlist, added)
     if failures:
         print("raw test sleep policy failed:", file=sys.stderr)
         print(*failures, sep="\n", file=sys.stderr)

@@ -1217,11 +1217,49 @@ impl DisplayStateMachine {
         input: Input,
         now: Tick,
     ) -> (Vec<Effect>, Option<(Phase, Phase)>) {
+        self.step_with_observation(input, now, false)
+    }
+
+    pub(crate) fn step_with_observation(
+        &mut self,
+        input: Input,
+        now: Tick,
+        unobserved_shared: bool,
+    ) -> (Vec<Effect>, Option<(Phase, Phase)>) {
         let old_phase = self.phase.clone();
-        let effects = self.step(input, now);
+        let effects = if unobserved_shared {
+            self.step_unobserved_shared(input, now)
+        } else {
+            self.step(input, now)
+        };
         let new_phase = self.phase.clone();
         let transition = (old_phase != new_phase).then_some((old_phase, new_phase));
         (effects, transition)
+    }
+
+    fn step_unobserved_shared(&mut self, input: Input, now: Tick) -> Vec<Effect> {
+        // The phase does not tell whether an unreadable panel is awake.
+        let cause = match (&self.phase, input) {
+            (_, Input::ForceBlank | Input::SoftBlank) => return vec![],
+            (Phase::Active | Phase::Grace { .. }, Input::ZonePresent(true))
+                if self.zone_present != Some(true) =>
+            {
+                self.zone_present = Some(true);
+                "presence_unobserved_shared"
+            }
+            (Phase::Active | Phase::Grace { .. }, Input::ForceWake) => "force_wake",
+            (Phase::Active | Phase::Grace { .. }, Input::InputWake) => "input_wake",
+            (_, input) => return self.step(input, now),
+        };
+        self.grace_frozen_remaining = None;
+        self.issue_wake(
+            vec![Effect::LogTransition {
+                from: self.phase_name(),
+                to: "waking",
+                cause,
+            }],
+            now,
+        )
     }
 
     /// Return the current phase.
@@ -1283,7 +1321,8 @@ impl DisplayStateMachine {
 
     /// Reconcile a panel's visible state after this machine gains ownership.
     ///
-    /// An unknown zone is treated as absent on ownership gain: without an observed presence level there is no presence-correct wake to reconcile; cold-start ownership is already seeded true, so the panel was not yielded before the first observation.
+    /// With no presence reading, an ownership gain does not request a wake
+    /// unless an inhibitor or pause holds the display awake.
     /// An active inhibitor/pause overlay is a hold state — the operator's machine is in active use, so ownership gain re-establishes the visible panel with a wake; this is the wake-side mirror of the blank-side freeze.
     fn reconcile_ownership_gain(&mut self, now: Tick, from: &'static str) -> Vec<Effect> {
         self.owned = true;

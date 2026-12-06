@@ -184,7 +184,7 @@ pub struct CoordRecord {
 impl CoordRecord {
     fn seeded() -> Self {
         Self {
-            owned: true,
+            owned: false,
             has_successful_input_read: false,
             input_code: None,
             panel_state: None,
@@ -329,7 +329,7 @@ pub struct CoordinationHandle {
 }
 
 impl CoordinationHandle {
-    /// Create a cache with an owned material record for every shared display.
+    /// Create a cache with a not-owned record for every shared display.
     #[must_use]
     pub fn new(shared: impl IntoIterator<Item = DisplayId>) -> Self {
         let records = shared
@@ -658,6 +658,14 @@ impl CoordinationHandle {
             .clone()
     }
 
+    pub(crate) fn is_unobserved_shared(&self, display: &DisplayId) -> bool {
+        self.records
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(display)
+            .is_some_and(|record| record.last_observed_code.is_none())
+    }
+
     #[cfg(test)]
     pub(crate) fn seeded_ids(&self) -> Vec<DisplayId> {
         let mut displays: Vec<_> = self
@@ -769,11 +777,14 @@ mod tests {
     }
 
     #[test]
-    fn coordination_gate_seeds_every_shared_display_owned() {
+    fn coordination_gate_seeds_every_shared_display_not_owned() {
         let gate = CoordinationGate::new(CoordinationHandle::new([display("aoc"), display("tv")]));
 
-        assert!(gate.owns(&display("aoc")));
-        assert!(gate.owns(&display("tv")));
+        assert!(
+            !gate.owns(&display("aoc")),
+            "an unobserved shared display is not owned"
+        );
+        assert!(!gate.owns(&display("tv")));
     }
 
     #[test]
@@ -793,6 +804,7 @@ mod tests {
     #[test]
     fn successful_other_input_changes_false_and_returns_previous_true() {
         let handle = CoordinationHandle::new([display("aoc")]);
+        handle.mark_owned_immediate(&display("aoc"), 1);
 
         assert_eq!(
             handle.record_success(&display("aoc"), 2, 1, None),
@@ -804,6 +816,7 @@ mod tests {
     #[test]
     fn transient_failure_holds_false_verdict() {
         let handle = CoordinationHandle::new([display("aoc")]);
+        handle.mark_owned_immediate(&display("aoc"), 1);
         handle.record_success(&display("aoc"), 2, 1, None);
 
         handle.record_failure(&display("aoc"));
@@ -813,12 +826,13 @@ mod tests {
     }
 
     #[test]
-    fn cold_start_failure_retains_no_successful_read_marker() {
+    fn cold_start_failure_and_unknown_preserve_not_owned() {
         let handle = CoordinationHandle::new([display("aoc")]);
 
         handle.record_failure(&display("aoc"));
+        handle.record_unknown_input(&display("aoc"));
 
-        assert!(CoordinationGate::new(handle.clone()).owns(&display("aoc")));
+        assert!(!CoordinationGate::new(handle.clone()).owns(&display("aoc")));
         assert!(!handle.has_successful_read(&display("aoc")));
     }
 
@@ -867,7 +881,7 @@ mod tests {
         assert_eq!(handle.seeded_ids(), vec![aoc.clone(), projector.clone()]);
         assert_eq!(handle.snapshot()[&aoc], survivor);
         assert!(!CoordinationGate::new(handle.clone()).owns(&aoc));
-        assert!(CoordinationGate::new(handle.clone()).owns(&projector));
+        assert!(!CoordinationGate::new(handle.clone()).owns(&projector));
         assert!(!handle.has_successful_read(&projector));
         assert!(CoordinationGate::new(handle).owns(&display("tv")));
     }
@@ -875,6 +889,7 @@ mod tests {
     #[test]
     fn poisoned_cache_recovers_for_read_and_write() {
         let handle = CoordinationHandle::new([display("aoc")]);
+        handle.mark_owned_immediate(&display("aoc"), 1);
         let poisoned = Arc::clone(&handle.records);
         let thread = std::thread::spawn(move || {
             let _guard = poisoned.write().expect("lock is initially healthy");
@@ -948,10 +963,6 @@ mod tests {
         let aoc = display("aoc");
         let aliases = aliases(0x11);
 
-        // Drive to not-owned via the confirmed-loss path (3 agreeing readings).
-        for _ in 0..3 {
-            let _ = handle.record_input_observation(&aoc, 0x12, &aliases, 3, None);
-        }
         assert!(!handle.snapshot()[&aoc].owned);
 
         // A single "mine" reading must NOT immediately flip the verdict — gain
@@ -984,6 +995,7 @@ mod tests {
     fn brief_peer_tenure_then_confirmed_return_reports_observed_return() {
         let aoc = display("aoc");
         let handle = CoordinationHandle::new([aoc.clone()]);
+        handle.mark_owned_immediate(&aoc, 0x11);
         let al = InputCodeAliases {
             peer_read: Some(0x12),
             ..aliases(0x11)
@@ -1018,6 +1030,7 @@ mod tests {
     fn unknown_code_does_not_arm_observed_return() {
         let aoc = display("aoc");
         let handle = CoordinationHandle::new([aoc.clone()]);
+        handle.mark_owned_immediate(&aoc, 0x11);
         let al = InputCodeAliases {
             peer_read: Some(0x12),
             ..aliases(0x11)
@@ -1042,6 +1055,7 @@ mod tests {
     fn mark_owned_immediate_clears_pending_observed_return() {
         let aoc = display("aoc");
         let handle = CoordinationHandle::new([aoc.clone()]);
+        handle.mark_owned_immediate(&aoc, 0x11);
         let al = InputCodeAliases {
             peer_read: Some(0x12),
             ..aliases(0x11)
@@ -1067,6 +1081,7 @@ mod tests {
     fn committed_loss_then_gain_reports_only_the_committed_gain() {
         let aoc = display("aoc");
         let handle = CoordinationHandle::new([aoc.clone()]);
+        handle.mark_owned_immediate(&aoc, 0x11);
         let al = InputCodeAliases {
             peer_read: Some(0x12),
             ..aliases(0x11)
@@ -1109,6 +1124,7 @@ mod tests {
     fn observed_return_restarts_count_when_peer_reappears() {
         let aoc = display("aoc");
         let handle = CoordinationHandle::new([aoc.clone()]);
+        handle.mark_owned_immediate(&aoc, 0x11);
         let al = InputCodeAliases {
             peer_read: Some(0x12),
             ..aliases(0x11)
@@ -1137,6 +1153,7 @@ mod tests {
     fn contested_entry_clears_pending_observed_return() {
         let aoc = display("aoc");
         let handle = CoordinationHandle::new([aoc.clone()]);
+        handle.mark_owned_immediate(&aoc, 0x11);
         let al = InputCodeAliases {
             peer_read: Some(0x12),
             ..aliases(0x11)
@@ -1216,6 +1233,7 @@ mod tests {
         };
 
         // Drive to not-owned.
+        handle.mark_owned_immediate(&aoc, 0x10);
         for _ in 0..3 {
             let _ = handle.record_input_observation(&aoc, 0x12, &aliases, 3, None);
         }
@@ -1246,6 +1264,7 @@ mod tests {
         let handle = CoordinationHandle::new([display("aoc")]);
         let aoc = display("aoc");
         let al = aliases(0x11);
+        handle.mark_owned_immediate(&aoc, 0x11);
 
         // owned: 0x11 (mine), 0x11 (mine), 0x99 (garbled stray), 0x11 (mine)
         let outcome = handle.record_input_observation(&aoc, 0x11, &al, 3, None);
@@ -1280,6 +1299,7 @@ mod tests {
         let handle = CoordinationHandle::new([display("aoc")]);
         let aoc = display("aoc");
         let al = aliases(0x11);
+        handle.mark_owned_immediate(&aoc, 0x11);
 
         // First not-mine reading — counter advances, verdict still owned.
         let outcome = handle.record_input_observation(&aoc, 0x12, &al, 3, None);
@@ -1317,6 +1337,7 @@ mod tests {
         let handle = CoordinationHandle::new([display("aoc")]);
         let aoc = display("aoc");
         let al = aliases(0x11);
+        handle.mark_owned_immediate(&aoc, 0x11);
 
         // Garbled reading #1: pending=1, no commitment.
         let outcome = handle.record_input_observation(&aoc, 0x12, &al, 3, None);
@@ -1347,6 +1368,7 @@ mod tests {
         let handle = CoordinationHandle::new([display("aoc")]);
         let aoc = display("aoc");
         let al = aliases(0x11);
+        handle.mark_owned_immediate(&aoc, 0x11);
 
         // Unknown(0x99) — candidate loss, pending=1.
         let outcome = handle.record_input_observation(&aoc, 0x99, &al, 3, None);
@@ -1366,6 +1388,7 @@ mod tests {
         let handle = CoordinationHandle::new([display("aoc")]);
         let aoc = display("aoc");
         let al = aliases(0x11);
+        handle.mark_owned_immediate(&aoc, 0x11);
 
         // Unknown(0xFE) × 3
         let outcome = handle.record_input_observation(&aoc, 0xFE, &al, 3, None);
@@ -1387,6 +1410,7 @@ mod tests {
             ..aliases(1)
         };
         let now = Instant::now();
+        handle.mark_owned_immediate(&id, 1);
 
         let mismatch = handle.record_panel_mismatch_at(&id, 2, now);
         assert_eq!(
@@ -1414,6 +1438,7 @@ mod tests {
         let al = aliases(0x11);
 
         // Drive to not-owned.
+        handle.mark_owned_immediate(&aoc, 0x11);
         for _ in 0..3 {
             let _ = handle.record_input_observation(&aoc, 0x12, &al, 3, None);
         }
@@ -1434,6 +1459,7 @@ mod tests {
         let handle = CoordinationHandle::new([display("aoc")]);
         let aoc = display("aoc");
         let al = aliases(0x11);
+        handle.mark_owned_immediate(&aoc, 0x11);
 
         let outcome = handle.record_input_observation(&aoc, 0x12, &al, 1, None);
         assert_eq!(outcome.committed_prior_owned, Some(true));
@@ -1449,6 +1475,7 @@ mod tests {
         let al = aliases(0x11);
 
         // Drive to not-owned with confirmations=1.
+        handle.mark_owned_immediate(&aoc, 0x11);
         let _ = handle.record_input_observation(&aoc, 0x12, &al, 1, None);
         assert!(!handle.snapshot()[&aoc].owned);
 
@@ -1467,6 +1494,7 @@ mod tests {
         let handle = CoordinationHandle::new([display("aoc")]);
         let aoc = display("aoc");
         let al = aliases(0x11);
+        handle.mark_owned_immediate(&aoc, 0x11);
 
         let _ = handle.record_input_observation(&aoc, 0x99, &al, 3, None); // garbled #1
         let _ = handle.record_input_observation(&aoc, 0x9a, &al, 3, None); // garbled #2 (differs)
@@ -1489,6 +1517,7 @@ mod tests {
         let al = aliases(0x11);
 
         // Drive to not-owned.
+        handle.mark_owned_immediate(&aoc, 0x11);
         for _ in 0..3 {
             let _ = handle.record_input_observation(&aoc, 0x12, &al, 3, None);
         }
@@ -1524,6 +1553,7 @@ mod tests {
 
         // Drive the record into a peer-owned state with a known last code.
         // First, make it not-owned via loss path.
+        handle.mark_owned_immediate(&aoc, 0x11);
         for _ in 0..3 {
             let _ = handle.record_input_observation(&aoc, 0x22, &al, 3, None); // peer code
         }
@@ -1573,6 +1603,7 @@ mod tests {
         let handle = CoordinationHandle::new([display("aoc")]);
         let aoc = display("aoc");
         let al = aliases(0x0f);
+        handle.mark_owned_immediate(&aoc, 0x0f);
         let policy = flap_policy(8);
         let mut now = Instant::now();
         let mut contested_edges = 0;
@@ -1616,6 +1647,7 @@ mod tests {
             [(2, &[2, 1][..], None), (3, &[2, 1, 2][..], Some(true))]
         {
             let handle = CoordinationHandle::new([id.clone()]);
+            handle.mark_owned_immediate(&id, 1);
             let policy = flap_policy(threshold);
             let (&last_code, preceding) = codes.split_last().unwrap();
             for &code in preceding {
@@ -1660,6 +1692,7 @@ mod tests {
         let handle = CoordinationHandle::new([display("aoc")]);
         let aoc = display("aoc");
         let al = aliases(0x0f);
+        handle.mark_owned_immediate(&aoc, 0x0f);
         let policy = flap_policy(8);
         let start = Instant::now();
 
@@ -1701,6 +1734,7 @@ mod tests {
         let handle = CoordinationHandle::new([display("aoc")]);
         let aoc = display("aoc");
         let al = aliases(0x0f);
+        handle.mark_owned_immediate(&aoc, 0x0f);
         let policy = flap_policy(8);
         let start = Instant::now();
 
@@ -1751,6 +1785,7 @@ mod tests {
         let handle = CoordinationHandle::new([display("aoc")]);
         let aoc = display("aoc");
         let al = aliases(0x0f);
+        handle.mark_owned_immediate(&aoc, 0x0f);
         let policy = flap_policy(8);
         let start = Instant::now();
 
@@ -1802,6 +1837,7 @@ mod tests {
         let handle = CoordinationHandle::new([display("aoc")]);
         let aoc = display("aoc");
         let al = aliases(0x0f);
+        handle.mark_owned_immediate(&aoc, 0x0f);
         let policy = flap_policy(8);
         let start = Instant::now();
 
@@ -1857,6 +1893,7 @@ mod tests {
         let handle = CoordinationHandle::new([display("aoc")]);
         let aoc = display("aoc");
         let al = aliases(0x0f);
+        handle.mark_owned_immediate(&aoc, 0x0f);
         let policy = flap_policy(8);
         let mut now = Instant::now();
 
@@ -1890,6 +1927,7 @@ mod tests {
             (policy.window + Duration::from_millis(1), false),
         ] {
             let handle = CoordinationHandle::new([id.clone()]);
+            handle.mark_owned_immediate(&id, 0x0f);
             let loss = observe_at(&handle, &id, 0x10, &al, 1, policy, start);
             assert_eq!(loss.committed_prior_owned, Some(true));
 
@@ -1906,6 +1944,7 @@ mod tests {
         let handle = CoordinationHandle::new([display("aoc")]);
         let aoc = display("aoc");
         let al = aliases(0x0f);
+        handle.mark_owned_immediate(&aoc, 0x0f);
         let policy = flap_policy(2);
         let start = Instant::now();
 
@@ -1969,6 +2008,7 @@ mod tests {
         let handle = CoordinationHandle::new([display("aoc")]);
         let aoc = display("aoc");
         let al = aliases(0x0f);
+        handle.mark_owned_immediate(&aoc, 0x0f);
         let policy = flap_policy(2);
         let start = Instant::now();
 
@@ -1997,6 +2037,7 @@ mod tests {
         let handle = CoordinationHandle::new([display("aoc")]);
         let aoc = display("aoc");
         let al = aliases(0x0f);
+        handle.mark_owned_immediate(&aoc, 0x0f);
         let policy = flap_policy(crate::config::defaults::COORDINATION_FLAP_THRESHOLD);
         let mut now = Instant::now();
 

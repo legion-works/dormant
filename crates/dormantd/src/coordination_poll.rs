@@ -1068,6 +1068,10 @@ mod tests {
         tokio::task::yield_now().await;
     }
 
+    fn mark_shared_owned(state: &CoordinationHandle) {
+        state.mark_owned_immediate(&DisplayId("shared".into()), 0x11);
+    }
+
     struct ScriptedPanel {
         found: Mutex<Option<String>>,
         calls: Mutex<u32>,
@@ -1111,6 +1115,7 @@ mod tests {
         let (_cfg, _exec, mut ctl, state, cancel) =
             setup_with_panel_reader(cfg, sink.clone(), panel.clone());
         let id = DisplayId("shared".into());
+        mark_shared_owned(&state);
         for n in 1..=confirmations {
             tick().await;
             assert_eq!(state.snapshot()[&id].owned, n < confirmations);
@@ -1157,8 +1162,9 @@ mod tests {
             found: Mutex::new(Some("SAM:TV".into())),
             calls: Mutex::new(0),
         });
-        let (_cfg, _exec, mut ctl, _state, cancel) =
+        let (_cfg, _exec, mut ctl, state, cancel) =
             setup_with_panel_reader(cfg, Arc::new(ScriptedSink::default()), panel.clone());
+        mark_shared_owned(&state);
 
         tick().await;
         assert_eq!(
@@ -1228,6 +1234,7 @@ mod tests {
         )));
         let (_cfg, _exec, _ctl, state, cancel) = setup_with_panel_reader(cfg, sink.clone(), panel);
         let id = DisplayId("shared".into());
+        mark_shared_owned(&state);
         tick().await;
         assert_eq!(sink.reads(), 1, "unknown must still read VCP 0x60");
         assert!(state.snapshot()[&id].owned);
@@ -1259,17 +1266,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn cold_start_failure_keeps_owned_true_without_poke() {
-        let sink = Arc::new(ScriptedSink::with_inputs([Err("no readback".to_string())]));
-        let (_config_tx, _executors_tx, mut ctl_rx, state, cancel) = setup(sink);
+    async fn cold_start_unusable_reads_keep_not_owned_until_local_read_is_confirmed() {
+        let cfg = config();
+        let confirmations = cfg.coordination.loss_confirmations;
+        let sink = Arc::new(ScriptedSink::with_inputs([
+            Err("no readback".to_string()),
+            Ok(Some(0x99)),
+        ]));
+        let (_config_tx, _executors_tx, mut ctl_rx, state, cancel) = setup_with_config(cfg, sink);
+        let display = DisplayId("shared".into());
+        for _ in 0..2 {
+            tick().await;
+            assert!(
+                !state.snapshot()[&display].owned,
+                "unusable reads cannot grant ownership"
+            );
+            assert!(!state.has_successful_read(&display));
+            assert!(ctl_rx.try_recv().is_err());
+        }
+        for _ in 1..confirmations {
+            tick().await;
+            assert!(!state.snapshot()[&display].owned);
+            assert!(ctl_rx.try_recv().is_err());
+        }
         tick().await;
-        let record = state
-            .snapshot()
-            .remove(&DisplayId("shared".to_string()))
-            .unwrap();
-        assert!(record.owned);
-        assert!(!state.has_successful_read(&DisplayId("shared".to_string())));
-        assert!(ctl_rx.try_recv().is_err());
+        assert!(state.snapshot()[&display].owned);
+        assert!(
+            matches!(ctl_rx.try_recv(), Ok(ControlMsg::OwnershipPoll { display: id }) if id == display)
+        );
         cancel.cancel();
     }
 
@@ -1285,7 +1309,8 @@ mod tests {
             Ok(Some(0x12)),
             Ok(Some(0x12)),
         ]));
-        let (_config_tx, _executors_tx, mut ctl_rx, _state, cancel) = setup_with_config(cfg, sink);
+        let (_config_tx, _executors_tx, mut ctl_rx, state, cancel) = setup_with_config(cfg, sink);
+        mark_shared_owned(&state);
         tick().await;
         tick().await;
         tick().await;
@@ -1316,7 +1341,8 @@ mod tests {
             Ok(Some(0x12)),
             Ok(Some(0x12)),
         ]));
-        let (_config_tx, _executors_tx, mut ctl_rx, _state, cancel) = setup_with_config(cfg, sink);
+        let (_config_tx, _executors_tx, mut ctl_rx, state, cancel) = setup_with_config(cfg, sink);
+        mark_shared_owned(&state);
         tick().await;
         tick().await;
         tick().await; // third tick: loss confirmed, OwnershipPoll + PublishDaemonEvent sent
@@ -1339,11 +1365,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn each_shared_display_polls_independently() {
         let failing = Arc::new(ScriptedSink::with_inputs([Err("unavailable".to_string())]));
-        let healthy = Arc::new(ScriptedSink::with_inputs([
-            Ok(Some(0x12)),
-            Ok(Some(0x12)),
-            Ok(Some(0x12)),
-        ]));
+        let healthy = Arc::new(ScriptedSink::default());
         let (config_tx, executors_tx, mut ctl_rx, state, cancel) = setup(failing);
         state.reconcile_shared([
             DisplayId("shared".to_string()),
@@ -1369,8 +1391,8 @@ mod tests {
             ctl_rx.recv().await,
             Some(ControlMsg::OwnershipPoll { display }) if display == DisplayId("healthy".to_string())
         ));
-        assert!(state.snapshot()[&DisplayId("shared".to_string())].owned);
-        assert!(!state.snapshot()[&DisplayId("healthy".to_string())].owned);
+        assert!(!state.snapshot()[&DisplayId("shared".to_string())].owned);
+        assert!(state.snapshot()[&DisplayId("healthy".to_string())].owned);
         cancel.cancel();
     }
 
@@ -1405,6 +1427,7 @@ mod tests {
             Err(dormant_displays::vcp_ops::INPUT_SOURCE_SKIPPED.to_string()),
         ]));
         let (_config_tx, _executors_tx, mut ctl_rx, state, cancel) = setup(sink);
+        mark_shared_owned(&state);
         tick().await;
         tick().await;
         tick().await;
@@ -1940,6 +1963,7 @@ mod tests {
             direct_switch: None,
         };
         let mut last_failing_log = HashMap::new();
+        mark_shared_owned(&deps.state);
         let mut unknown_code_log = HashMap::new();
         let mut last_state_read = HashMap::new();
         let mut reprobe_state = HashMap::new();
@@ -2063,7 +2087,7 @@ mod tests {
         // not-mine readings before the verdict commits and the literal
         // `coord_ownership_changed` event fires.
         assert!(
-            captured_events([Ok(Some(0x12)), Ok(Some(0x12)), Ok(Some(0x12))], 3,)
+            captured_events_with_config(config(), [0x12; 3].map(|code| Ok(Some(code))), 3)
                 .await
                 .iter()
                 .any(|event| event.starts_with("coord_ownership_changed "))
@@ -2166,6 +2190,7 @@ mod tests {
         ));
         let (_cfg, _exec, _ctl, state, cancel) = setup_with_config(cfg, sink);
         let id = DisplayId("shared".into());
+        mark_shared_owned(&state);
 
         for (index, (_, owned, contested)) in script.into_iter().enumerate() {
             tick().await;
@@ -2227,6 +2252,7 @@ mod tests {
         ));
         let (_cfg, _exec, mut ctl, state, cancel) = setup_with_config(cfg, sink);
         let id = DisplayId("shared".into());
+        mark_shared_owned(&state);
 
         tick().await;
         assert!(matches!(
@@ -2286,6 +2312,7 @@ mod tests {
         ));
         let (_cfg, _exec, mut ctl, state, cancel) = setup_with_config(cfg, sink);
         let id = DisplayId("shared".into());
+        mark_shared_owned(&state);
 
         tick().await;
         tick().await;
@@ -2328,6 +2355,7 @@ mod tests {
             Ok(Some(0x11)),
         ]));
         let (_config_tx, _executors_tx, mut ctl_rx, state, cancel) = setup(sink);
+        mark_shared_owned(&state);
         for _ in 0..4 {
             tick().await;
         }
@@ -2350,6 +2378,7 @@ mod tests {
             Ok(Some(0x11)), // tick 3: mine again
         ]));
         let (_config_tx, _executors_tx, mut ctl_rx, state, cancel) = setup_with_config(cfg, sink);
+        mark_shared_owned(&state);
         let events_layer = EventCapture::default();
         let events = events_layer.0.clone();
         let _guard =
@@ -2385,6 +2414,7 @@ mod tests {
         ));
         let (_config_tx, _executors_tx, _ctl_rx, state, cancel) =
             setup_with_config(cfg, sink.clone());
+        mark_shared_owned(&state);
         for _ in 0..12 {
             tick().await;
         }
@@ -2419,6 +2449,7 @@ mod tests {
             Ok(Some(0x12)), // tick 4: not-mine peer, pending=2 (still under N=3)
         ]));
         let (_config_tx, _executors_tx, mut ctl_rx, state, cancel) = setup_with_config(cfg, sink);
+        mark_shared_owned(&state);
         let events_layer = EventCapture::default();
         let events = events_layer.0.clone();
         let _guard =
@@ -2466,6 +2497,7 @@ mod tests {
             Ok(Some(0x12)),
         ]));
         let (_config_tx, _executors_tx, mut ctl_rx, state, cancel) = setup_with_config(cfg, sink);
+        mark_shared_owned(&state);
         tick().await;
         tick().await;
         tick().await; // third tick: loss confirmed, OwnershipPoll + PublishDaemonEvent sent
@@ -2511,6 +2543,7 @@ mod tests {
             Ok(Some(0x11)),
         ]));
         let ((_config_tx, _executors_tx, state, cancel), _handle, calls) = hooked_poller(cfg, sink);
+        mark_shared_owned(&state);
         for _ in 0..6 {
             tick().await;
         }
@@ -2554,6 +2587,7 @@ mod tests {
         ]));
         let ((_config_tx, _executors_tx, mut ctl_rx, state, cancel), _handle, calls) =
             hooked_poller_with_ctl_rx(cfg, sink);
+        mark_shared_owned(&state);
         for _ in 0..5 {
             tick().await;
         }
@@ -2594,6 +2628,7 @@ mod tests {
             Ok(Some(0x12)),
         ]));
         let ((_config_tx, _executors_tx, state, cancel), _handle, calls) = hooked_poller(cfg, sink);
+        mark_shared_owned(&state);
         for _ in 0..3 {
             tick().await;
         }
@@ -2732,6 +2767,7 @@ mod tests {
         ]));
         let ((_config_tx, _executors_tx, mut ctl_rx, state, cancel), _handle, calls) =
             hooked_poller_with_ctl_rx(cfg, sink);
+        mark_shared_owned(&state);
         let mut script = VecDeque::from([
             // tick 6 — gate query after committed gain
             Some(false),
@@ -2793,6 +2829,7 @@ mod tests {
         ]));
         let ((_config_tx, _executors_tx, mut ctl_rx, state, cancel), _handle, calls) =
             hooked_poller_with_ctl_rx(cfg, sink);
+        mark_shared_owned(&state);
         // Nobody is present while the display is owned (ticks 1-9). Presence
         // is confirmed from tick 10, after the loss has committed: a deferral
         // that survived the loss would fire the gain hook then.
@@ -2830,6 +2867,7 @@ mod tests {
         ]));
         let ((_config_tx, _executors_tx, mut ctl_rx, state, cancel), _handle, calls) =
             hooked_poller_with_ctl_rx(cfg, sink);
+        mark_shared_owned(&state);
         let mut script = VecDeque::from([Some(true)]);
         for _ in 0..6 {
             tick().await;
@@ -2857,6 +2895,7 @@ mod tests {
         ]));
         let ((_config_tx, _executors_tx, mut ctl_rx, state, cancel), _handle, calls) =
             hooked_poller_with_ctl_rx(cfg, sink);
+        mark_shared_owned(&state);
         let mut script = VecDeque::from([Some(false), Some(true)]);
         for tick_n in 1..=5 {
             tick().await;
@@ -2906,8 +2945,9 @@ mod tests {
             Ok(Some(0x11)),
             Ok(Some(0x11)),
         ]));
-        let ((_config_tx, _executors_tx, mut ctl_rx, _state, cancel), _handle, calls) =
+        let ((_config_tx, _executors_tx, mut ctl_rx, state, cancel), _handle, calls) =
             hooked_poller_with_ctl_rx(cfg, sink);
+        mark_shared_owned(&state);
         for _ in 0..6 {
             tick().await;
         }
@@ -2938,8 +2978,9 @@ mod tests {
             Ok(Some(0x11)),
             Ok(Some(0x11)),
         ]));
-        let ((_config_tx, _executors_tx, mut ctl_rx, _state, cancel), _handle, calls) =
+        let ((_config_tx, _executors_tx, mut ctl_rx, state, cancel), _handle, calls) =
             hooked_poller_with_ctl_rx(cfg, sink);
+        mark_shared_owned(&state);
         for _ in 0..7 {
             tick().await;
             // Drop every presence query's reply so the poller's

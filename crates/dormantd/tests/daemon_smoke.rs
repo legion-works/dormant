@@ -474,6 +474,7 @@ async fn reload_retains_false_verdict_for_surviving_shared_display() {
         .coordination_handle()
         .expect("shared startup has cache");
     let display = DisplayId("mon".into());
+    coordination.mark_owned_immediate(&display, 0x0f);
     assert_eq!(
         coordination.record_success(&display, 0x10, 0x0f, None),
         Some(true)
@@ -528,7 +529,7 @@ async fn reload_seeds_new_shared_and_drops_removed() {
     assert!(!records[&mon].owned);
     assert!(!records.contains_key(&removed));
     let added = &records[&DisplayId("added".into())];
-    assert!(added.owned);
+    assert!(!added.owned);
     assert!(!added.has_successful_input_read);
     shutdown(handle, join).await;
 }

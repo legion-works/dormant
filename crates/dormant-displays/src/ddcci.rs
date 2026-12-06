@@ -3305,15 +3305,17 @@ mod tests {
             expected_readback: dormant_core::traits::InputSourceReadback::Exact(0x12),
         });
         tokio::pin!(write);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(25), &mut write)
-                .await
-                .is_err(),
-            "a command write must wait for the in-flight sampler"
-        );
+        tokio::select! {
+            result = &mut write => panic!("command write completed while the sampler held the lock: {result:?}"),
+            () = lock.wait_for_command_for_test() => {}
+        }
         drop(sampler_guard);
 
-        assert_eq!(write.await, Ok(()));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), write).await,
+            Ok(Ok(())),
+            "command write must succeed after the sampler releases the panel lock"
+        );
     }
 
     #[test]
@@ -3478,10 +3480,7 @@ mod tests {
     /// panel's lock BEFORE its first physical VCP transaction. Proven by
     /// pre-holding the SAME key's lock (via the same `PanelLocks` registry,
     /// resolved independently of the controller) and observing that
-    /// `probe()`'s first transaction genuinely blocks on it — if probe
-    /// touched the bus before resolving the canonical key (or resolved a
-    /// *different* lock), this transaction would run immediately and the
-    /// elapsed-time assertion below would fail.
+    /// the first transaction announces a wait before the test releases it.
     #[tokio::test]
     async fn probe_derives_canonical_key_and_serializes_first_transaction_on_it() {
         let ident = "i2c-dev:56 DEL DELL U2723QE";
@@ -3506,17 +3505,12 @@ mod tests {
             ctrl.probe().await.unwrap();
             ctrl
         });
-        // Let the spawned probe reach (and block on) the pre-held lock.
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        let start = Instant::now();
+        pre_held.wait_for_command_for_test().await;
         drop(guard);
-        let ctrl = probe_task.await.unwrap();
-        let elapsed = start.elapsed();
-
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "probe should complete promptly once the pre-held lock is released: {elapsed:?}"
-        );
+        let ctrl = tokio::time::timeout(Duration::from_secs(5), probe_task)
+            .await
+            .expect("probe must finish after the panel is released")
+            .unwrap();
         assert!(
             ctrl.panel_lock_for_test().is_some(),
             "probe must have resolved and stored a panel lock"
@@ -3638,29 +3632,31 @@ mod tests {
             &locks,
         );
         ctrl.probe().await.unwrap();
+        let lock = ctrl.panel_lock_for_test().unwrap();
         let ctrl = Arc::new(ctrl);
 
-        // Script the sampler's slow brightness read + its (unsupported)
-        // power read.
-        fake.expect_get_delay(ident, VCP_BRIGHTNESS, Duration::from_millis(80));
+        let mut held = fake.hold_next_get(ident, VCP_BRIGHTNESS);
         fake.expect_get(ident, VCP_BRIGHTNESS, Ok(50));
         fake.expect_get(ident, VCP_POWER, Err("no".into()));
 
         let sample_ctrl = Arc::clone(&ctrl);
         let sample_task = tokio::spawn(async move { sample_ctrl.read_state_sampled().await });
-        // Let the sampler grab the lock and enter its delayed read before
-        // the wake arrives.
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        held.wait_until_held().await;
 
         fake.expect_set(ident, VCP_BRIGHTNESS, 80, Ok(()));
-        let wake_start = Instant::now();
-        ctrl.wake().await.unwrap();
-        let wake_elapsed = wake_start.elapsed();
+        let wake_task = tokio::spawn(async move {
+            let wake_start = Instant::now();
+            ctrl.wake().await.unwrap();
+            wake_start.elapsed()
+        });
+        lock.wait_for_command_for_test().await;
+        drop(held);
+        let wake_elapsed = wake_task.await.unwrap();
 
         sample_task.await.unwrap();
         let sampler_read_elapsed = fake
             .take_last_get_elapsed()
-            .expect("sampler's delayed read must have measured its own elapsed time");
+            .expect("sampler's held read must have measured its own elapsed time");
 
         let read_timeout = Duration::from_secs(5);
         // Slack sized for shared CI runners (macos-latest showed 203ms of

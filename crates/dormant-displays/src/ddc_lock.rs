@@ -231,6 +231,21 @@ impl PanelLock {
         (result, stages)
     }
 
+    /// Wait for a command to announce itself while the test holds this lock.
+    #[cfg(test)]
+    pub(crate) async fn wait_for_command_for_test(&self) {
+        use std::time::Duration;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut poll = tokio::time::interval(Duration::from_millis(1));
+            while self.command_waiting.load(Ordering::SeqCst) == 0 {
+                poll.tick().await;
+            }
+        })
+        .await
+        .expect("command must announce itself while the panel lock is held");
+    }
+
     /// Test-only: announce a command-path waiter without blocking on the
     /// mutex, for provoking the sampler's double-check race directly.
     #[cfg(test)]
@@ -258,7 +273,6 @@ pub struct PanelGuard<'a> {
 mod tests {
     use super::*;
     use std::thread;
-    use std::time::Duration;
 
     #[test]
     fn same_key_same_lock_instance() {
@@ -270,8 +284,8 @@ mod tests {
         assert!(!Arc::ptr_eq(&a, &locks.get("ddc:other:2")));
     }
 
-    #[test]
-    fn command_guard_serializes() {
+    #[tokio::test]
+    async fn command_guard_serializes() {
         // pin (a) unit form
         let locks = PanelLocks::new();
         let l = locks.get("p");
@@ -283,15 +297,15 @@ mod tests {
             let _g = l2.command_guard();
             o2.lock().unwrap().push("second");
         });
-        thread::sleep(Duration::from_millis(50));
+        l.wait_for_command_for_test().await;
         order.lock().unwrap().push("first");
         drop(g);
         h.join().unwrap();
         assert_eq!(*order.lock().unwrap(), vec!["first", "second"]);
     }
 
-    #[test]
-    fn sampler_skips_when_command_waiting() {
+    #[tokio::test]
+    async fn sampler_skips_when_command_waiting() {
         // pin (b) — realistic scenario: a command-path caller is genuinely
         // blocked on the mutex while announced. Kept alongside the
         // de-confounded `sampler_fast_path_skips_without_lock_contention`
@@ -304,8 +318,8 @@ mod tests {
         let l2 = Arc::clone(&l);
         let waiter = thread::spawn(move || {
             let _g = l2.command_guard();
-        }); // blocked, announced
-        thread::sleep(Duration::from_millis(50)); // waiter has incremented
+        });
+        l.wait_for_command_for_test().await;
         assert!(l.sampler_try().is_none()); // skip: command_waiting > 0 and/or mutex held
         drop(g);
         waiter.join().unwrap();

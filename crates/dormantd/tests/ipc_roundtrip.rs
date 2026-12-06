@@ -566,27 +566,17 @@ async fn line_exceeding_max_rejected() {
 
     let mut reader = BufReader::new(reader);
     let mut response_line = String::new();
-    let read_result =
-        tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut response_line)).await;
-
-    // The server may close the connection after an oversized line (bail in
-    // handle_connection logs and returns).  Either an error response or EOF
-    // is acceptable — what matters is that the oversized line is rejected.
-    match read_result {
-        Ok(Ok(0)) => {
-            // EOF — server closed connection, which is fine.
-        }
-        Ok(Ok(_)) => {
-            let resp: IpcResponse = serde_json::from_str(response_line.trim()).unwrap();
-            assert!(!resp.ok, "oversized line should be rejected");
-            assert!(
-                resp.error.as_deref().unwrap().contains("line exceeds"),
-                "error should mention line exceeds: {:?}",
-                resp.error
-            );
-        }
-        other => panic!("unexpected read result: {other:?}"),
-    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let bytes = reader.read_line(&mut response_line).await.unwrap();
+        assert_ne!(bytes, 0, "oversized request must get an error before EOF");
+        let resp: IpcResponse = serde_json::from_str(&response_line).unwrap();
+        assert!(!resp.ok, "oversized line should be rejected");
+        assert_eq!(resp.error.as_deref(), Some("request exceeds 1048576 bytes"));
+        response_line.clear();
+        assert_eq!(reader.read_line(&mut response_line).await.unwrap(), 0);
+    })
+    .await
+    .expect("server must reply and close within 2s");
 
     cancel.cancel();
 }

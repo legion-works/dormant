@@ -152,6 +152,27 @@ pub struct WearTrackerDeps {
 /// Spawn the wear tracker. Runs until `deps.cancel` fires.
 #[must_use]
 pub fn spawn(deps: WearTrackerDeps) -> tokio::task::JoinHandle<()> {
+    #[cfg(feature = "render")]
+    {
+        let cfg = deps.config_rx.borrow().clone();
+        let now = Tick::now().0;
+        // Give the first sample window a clear baseline without replacing render history.
+        let span = Duration::from_secs(cfg.wear.sample_interval.as_secs().max(1));
+        let observed_at = now.checked_sub(span).unwrap_or(now);
+        if let Ok(mut journal) = deps.item_journal.lock() {
+            for key in cfg.displays.keys() {
+                let display_id = DisplayId(key.clone());
+                journal.entry(display_id.clone()).or_insert_with(|| {
+                    VecDeque::from([ScreensaverItemReport {
+                        display_id,
+                        uri: None,
+                        luma: None,
+                        observed_at,
+                    }])
+                });
+            }
+        }
+    }
     tokio::spawn(run(deps))
 }
 
@@ -669,8 +690,8 @@ fn exposure_luma(report: &ScreensaverItemReport) -> ScreensaverExposureLuma {
 #[cfg(feature = "render")]
 /// Drain render reports through the current monotonic tick boundary and turn
 /// them into exact, contiguous exposure slices. A missing report at the window
-/// start means the bounded journal may have overflowed, so the display is left
-/// out of the map and `tick` applies its tagged uniform fallback.
+/// start means the bounded journal can have incomplete history. Use the
+/// missing-history marker so `tick` applies the uniform fallback.
 fn collect_exposure_slices(
     journal: &crate::app::CurrentItemJournal,
     state: &mut TrackerState,
@@ -691,12 +712,7 @@ fn collect_exposure_slices(
     let mut output = HashMap::new();
 
     for display_id in state.ledgers.keys() {
-        let mut reports = state
-            .screensaver_items
-            .get(display_id)
-            .cloned()
-            .into_iter()
-            .collect::<Vec<_>>();
+        let mut reports = Vec::new();
         let Ok(mut guard) = journal.lock() else {
             tracing::warn!(event = "screensaver_item_journal_unavailable");
             output.insert(
@@ -717,16 +733,15 @@ fn collect_exposure_slices(
                     retained.push_back(report);
                 }
             }
+            // Keep the baseline in the bounded journal so overflow can remove it.
+            if let Some(latest) = reports.iter().max_by_key(|report| report.observed_at) {
+                retained.push_front(latest.clone());
+            }
             *queue = retained;
         }
         drop(guard);
 
         reports.sort_by_key(|report| report.observed_at);
-        if let Some(report) = reports.last() {
-            state
-                .screensaver_items
-                .insert(display_id.clone(), report.clone());
-        }
         let slices = split_exposure_slices(&reports, start, boundary).unwrap_or_else(|| {
             vec![ScreensaverExposureSlice {
                 span,
@@ -787,10 +802,6 @@ struct TrackerState {
     /// log once per fallback EPISODE rather than once per tick (T7 review
     /// S2 — spec §4.3.3's rate-limit note).
     sample_fallback_active: HashMap<DisplayId, bool>,
-    /// Last render item observed per display, retained across journal drains
-    /// so the item visible at the start of a window can own its leading dwell.
-    #[cfg(feature = "render")]
-    screensaver_items: HashMap<DisplayId, ScreensaverItemReport>,
     /// Monotonic boundary of the previous screensaver attribution tick.
     #[cfg(feature = "render")]
     screensaver_tick_at: Option<Instant>,
@@ -4705,8 +4716,126 @@ mod tests {
     }
 
     #[cfg(feature = "render")]
+    #[tokio::test(start_paused = true)]
+    async fn first_screensaver_show_after_tracker_start_does_not_warn() {
+        let display = DisplayId("mon".into());
+        let mut cfg = minimal_config();
+        cfg.displays.insert(
+            display.0.clone(),
+            display_config_with_controllers(&["command"]),
+        );
+        let wear_cfg = cfg.wear.clone();
+        let (_config_tx, config_rx) = watch::channel(Arc::new(cfg));
+        let (_executors_tx, executors_rx) = watch::channel(Arc::new(HashMap::new()));
+        let (ctl_tx, _ctl_rx) = mpsc::channel(1);
+        let journal = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = spawn(WearTrackerDeps {
+            config_rx,
+            ctl_tx,
+            executors_rx,
+            handle: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            latest_grids: crate::active_sampler::new_latest_grids(),
+            sampler_statuses: crate::active_sampler::new_sampler_statuses(),
+            heat_snapshots: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            cancel: CancellationToken::new(),
+            dir: dir.path().to_path_buf(),
+            observations: ObservationHub::new(1),
+            item_journal: Arc::clone(&journal),
+        });
+        tracker.abort();
+        assert!(tracker.await.unwrap_err().is_cancelled());
+
+        let start = Tick::now().0;
+        journal
+            .lock()
+            .unwrap()
+            .entry(display.clone())
+            .or_default()
+            .push_back(ScreensaverItemReport {
+                display_id: display.clone(),
+                uri: Some("first".into()),
+                luma: dormant_core::spatial_grid::LumaGrid::new(vec![1.0; 9 * 16]),
+                observed_at: start + wear_cfg.sample_interval / 2,
+            });
+        let mut state = TrackerState::default();
+        state
+            .ledgers
+            .insert(display.clone(), fresh_ledger(&display, 0));
+        let exposures = collect_exposure_slices(
+            &journal,
+            &mut state,
+            start + wear_cfg.sample_interval,
+            &wear_cfg,
+        );
+        assert_screensaver_history_outcome(&display, &mut state, &wear_cfg, &exposures, false);
+    }
+
+    #[cfg(feature = "render")]
+    fn assert_screensaver_history_outcome(
+        display: &DisplayId,
+        state: &mut TrackerState,
+        cfg: &WearConfig,
+        exposures: &HashMap<DisplayId, Vec<ScreensaverExposureSlice>>,
+        missing_history: bool,
+    ) {
+        let snapshot = snapshot_with(
+            display,
+            "staged",
+            Some(StageInfo {
+                idx: 0,
+                kind: StageKind::RenderScreensaver,
+            }),
+        );
+        let mut actions = Vec::new();
+        let logs = capture_tracing(|| {
+            actions = tick(
+                state,
+                &snapshot,
+                &HashMap::new(),
+                cfg,
+                60,
+                cfg.sample_interval,
+                None,
+                None,
+                exposures,
+            );
+        });
+        if missing_history {
+            assert!(
+                logs.lines()
+                    .any(|line| line.contains("wear_screensaver_luma_fallback")
+                        && line.contains("item_journal_incomplete")),
+                "missing history must still warn: {logs}"
+            );
+        } else {
+            assert!(
+                !logs.contains("wear_screensaver_luma_fallback"),
+                "first show must not warn about incomplete history: {logs}"
+            );
+        }
+        let attributed_span = actions
+            .iter()
+            .filter_map(|action| match action {
+                TrackerAction::Attribute {
+                    display: id, span, ..
+                } if id == display => Some(*span),
+                _ => None,
+            })
+            .sum::<Duration>();
+        assert_eq!(attributed_span, cfg.sample_interval);
+        let expected_wear = cfg.screensaver_factor * attributed_span.as_secs_f64() / 3600.0;
+        assert!(
+            state.ledgers[display]
+                .cells
+                .iter()
+                .all(|cell| (cell.wear_hours - expected_wear).abs() < 1e-12)
+        );
+    }
+
+    #[cfg(feature = "render")]
     #[test]
-    fn staged_screensaver_overflow_without_window_start_degrades_to_uniform_factor() {
+    fn staged_screensaver_dropped_history_warns_and_degrades_to_uniform_factor() {
         let display = DisplayId("mon".into());
         let mut state = TrackerState::default();
         state
@@ -4718,44 +4847,52 @@ mod tests {
             display.clone(),
             VecDeque::from([ScreensaverItemReport {
                 display_id: display.clone(),
+                uri: None,
+                luma: None,
+                observed_at: start.checked_sub(Duration::from_secs(60)).unwrap(),
+            }]),
+        )])));
+        let cfg = WearConfig::default();
+        let _ = collect_exposure_slices(&journal, &mut state, start, &cfg);
+        journal.lock().unwrap().insert(
+            display.clone(),
+            VecDeque::from([ScreensaverItemReport {
+                display_id: display.clone(),
                 uri: Some("late".into()),
                 luma: dormant_core::spatial_grid::LumaGrid::new(vec![1.0; 9 * 16]),
                 observed_at: start + Duration::from_secs(30),
             }]),
-        )])));
-        let exposures =
-            collect_exposure_slices(&journal, &mut state, boundary, &WearConfig::default());
+        );
+        let exposures = collect_exposure_slices(&journal, &mut state, boundary, &cfg);
+        assert_screensaver_history_outcome(&display, &mut state, &cfg, &exposures, true);
         let fallback = exposures.get(&display).expect("incomplete window marker");
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].span, Duration::from_secs(60));
         assert_eq!(fallback[0].luma, ScreensaverExposureLuma::MissingHistory);
+    }
 
-        let snapshot = snapshot_with(
-            &display,
-            "staged",
-            Some(StageInfo {
-                idx: 0,
-                kind: StageKind::RenderScreensaver,
-            }),
-        );
-        let cfg = WearConfig::default();
-        let _ = tick(
-            &mut state,
-            &snapshot,
-            &HashMap::new(),
-            &cfg,
-            60,
-            Duration::from_secs(60),
-            None,
-            None,
-            &exposures,
-        );
+    #[cfg(feature = "render")]
+    #[test]
+    fn screensaver_journal_lock_failure_warns_and_preserves_wear() {
+        let display = DisplayId("mon".into());
+        let mut state = TrackerState::default();
+        state
+            .ledgers
+            .insert(display.clone(), fresh_ledger(&display, 0));
+        let journal = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let locked_journal = Arc::clone(&journal);
         assert!(
-            state.ledgers[&display]
-                .cells
-                .iter()
-                .all(|cell| (cell.wear_hours - cfg.screensaver_factor / 60.0).abs() < 1e-12)
+            std::thread::spawn(move || {
+                let _guard = locked_journal.lock().unwrap();
+                panic!("poison item journal");
+            })
+            .join()
+            .is_err()
         );
+
+        let cfg = WearConfig::default();
+        let exposures = collect_exposure_slices(&journal, &mut state, Instant::now(), &cfg);
+        assert_screensaver_history_outcome(&display, &mut state, &cfg, &exposures, true);
     }
 
     #[test]

@@ -981,9 +981,8 @@ pub(crate) struct FakeVcp {
     get_raw_script: StdMutex<Vec<RawScriptEntry>>,
     /// (ident, code, value) → Result<(), err>
     set_script: StdMutex<Vec<SetScriptEntry>>,
-    /// (ident, code) → a fixed delay applied *while the panel lock is
-    /// held*, for the "slow read delays wake by that read only" pin test.
-    get_delay: StdMutex<std::collections::HashMap<(String, u8), std::time::Duration>>,
+    #[cfg(test)]
+    get_gate: StdMutex<std::collections::HashMap<(String, u8), GetGate>>,
     /// (ident, code) idents scripted to panic (instead of returning their
     /// scripted result) on their next `get_vcp` call — one-shot, removed on
     /// use.
@@ -996,7 +995,7 @@ pub(crate) struct FakeVcp {
     /// without coupling to its diagnostic formatting.
     set_calls: StdMutex<Vec<(u8, u16, VcpPriority)>>,
     call_log: StdMutex<Vec<String>>,
-    /// Wall-clock elapsed time of the most recent delayed `get_vcp` call
+    /// Wall-clock elapsed time of the most recent held `get_vcp` call
     /// (measured *inside* the blocking closure, while the lock was held) —
     /// the ground truth the relational wake-latency pin test compares
     /// against.
@@ -1008,6 +1007,30 @@ pub(crate) struct FakeVcp {
     /// runner measures the scheduler as much as the lock.
     in_lock: Arc<std::sync::atomic::AtomicUsize>,
     max_in_lock: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+type GetGate = (
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
+/// Drop this handle to let the VCP read release the panel lock.
+#[cfg(test)]
+pub(crate) struct HeldGet {
+    entered: tokio::sync::oneshot::Receiver<()>,
+    _release: std::sync::mpsc::Sender<()>,
+}
+
+#[cfg(test)]
+impl HeldGet {
+    /// Wait until the read holds the panel lock.
+    pub(crate) async fn wait_until_held(&mut self) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut self.entered)
+            .await
+            .expect("scripted VCP read did not enter the panel lock")
+            .expect("scripted VCP read exited before it held the panel lock");
+    }
 }
 
 /// A single scripted `get_vcp` response.
@@ -1032,7 +1055,8 @@ impl FakeVcp {
             get_script: StdMutex::new(Vec::new()),
             get_raw_script: StdMutex::new(Vec::new()),
             set_script: StdMutex::new(Vec::new()),
-            get_delay: StdMutex::new(std::collections::HashMap::new()),
+            #[cfg(test)]
+            get_gate: StdMutex::new(std::collections::HashMap::new()),
             get_panic: StdMutex::new(std::collections::HashSet::new()),
             set_panic: StdMutex::new(std::collections::HashSet::new()),
             set_calls: StdMutex::new(Vec::new()),
@@ -1085,18 +1109,19 @@ impl FakeVcp {
             .push(((ident.to_string(), code, value), result));
     }
 
-    /// The next `get_vcp(ident, code)` call sleeps `delay` *while holding
-    /// the panel lock* before returning its scripted result — used by the
-    /// relational "slow read delays wake by that read only" pin test.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal mutex is poisoned.
-    pub fn expect_get_delay(&self, ident: &str, code: u8, delay: std::time::Duration) {
-        self.get_delay
+    /// Hold the next matching read inside the panel lock until the handle drops.
+    #[cfg(test)]
+    pub(crate) fn hold_next_get(&self, ident: &str, code: u8) -> HeldGet {
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        self.get_gate
             .lock()
             .unwrap()
-            .insert((ident.to_string(), code), delay);
+            .insert((ident.to_string(), code), (entered_tx, release_rx));
+        HeldGet {
+            entered,
+            _release: release,
+        }
     }
 
     /// The next `get_vcp(ident, code)` call panics instead of returning a
@@ -1147,7 +1172,7 @@ impl FakeVcp {
         self.set_calls.lock().unwrap().clone()
     }
 
-    /// Take the elapsed wall-clock time of the most recent delayed
+    /// Take the elapsed wall-clock time of the most recent held
     /// `get_vcp` call, if any.
     ///
     /// # Panics
@@ -1190,7 +1215,8 @@ impl VcpOps for FakeVcp {
                 )),
             }
         };
-        let delay = self.get_delay.lock().unwrap().get(&key).copied();
+        #[cfg(test)]
+        let gate = self.get_gate.lock().unwrap().remove(&key);
         let should_panic = self.get_panic.lock().unwrap().remove(&key);
         let lock = Arc::clone(lock);
         let in_lock = Arc::clone(&self.in_lock);
@@ -1207,15 +1233,19 @@ impl VcpOps for FakeVcp {
             };
             // Occupancy is tracked inside the guard so the high-water mark
             // is only ever >1 if two callers genuinely held the lock at the
-            // same instant. Recorded before the scripted delay and released
-            // after, so a delayed transaction covers the whole window a
-            // second caller could collide with.
+            // same instant.
             let depth = in_lock.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             max_in_lock.fetch_max(depth, std::sync::atomic::Ordering::SeqCst);
             let start = std::time::Instant::now();
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if let Some(d) = delay {
-                    std::thread::sleep(d);
+                #[cfg(test)]
+                if let Some((entered, release)) = gate {
+                    let _ = entered.send(());
+                    assert!(
+                        release.recv_timeout(std::time::Duration::from_secs(30))
+                            == Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+                        "test must release the held VCP read by dropping its handle"
+                    );
                 }
                 assert!(
                     !should_panic,
@@ -1637,27 +1667,15 @@ pub(crate) mod tests {
     /// second one's op only starts after the first one's guard is
     /// dropped.
     ///
-    /// Proven by the fake's in-guard occupancy high-water mark rather than
-    /// by a wall-clock bound. The earlier form asserted
-    /// `t2_elapsed >= 40ms` after a 15ms stagger into a 60ms delay, leaving
-    /// a ~5ms margin against scheduler jitter; it failed twice on shared
-    /// macOS runners (`FLAKE-2026-08-05-VCP-COMMAND-PRIORITY`, once at
-    /// 38.4ms) while the lock was working correctly. Its companion
-    /// `total >= 60ms` assertion did not discriminate at all: t1 sleeps
-    /// 60ms whether or not the two serialize, so concurrent and serialized
-    /// runs both satisfy it.
-    ///
-    /// `max_concurrent_in_lock()` is the direct measurement of the property
-    /// the panel lock exists for — `1` means mutual exclusion held, `2`
-    /// means it did not — and it does not depend on how the OS scheduled
-    /// the two tasks.
+    /// The first read holds the lock until the second announces its wait.
+    /// The fake records whether the two transactions overlap.
     #[tokio::test]
     async fn command_priority_serializes_two_concurrent_transactions() {
         let fake = Arc::new(single_display_fake());
         let locks = PanelLocks::new();
         let lock = locks.get(IDENT);
 
-        fake.expect_get_delay(IDENT, 0x10, Duration::from_millis(60));
+        let mut held = fake.hold_next_get(IDENT, 0x10);
         fake.expect_get(IDENT, 0x10, Ok(1));
         fake.expect_get(IDENT, 0x11, Ok(2));
 
@@ -1668,17 +1686,18 @@ pub(crate) mod tests {
                 .get_vcp(IDENT, 0x10, &task_lock, VcpPriority::Command)
                 .await
         });
-        // Give t1 a chance to acquire the lock and enter its 60ms delay
-        // before t2 arrives. A short stagger is still needed to make the
-        // overlap *possible* — but no assertion depends on its precision:
-        // if the stagger is late and t1 has already finished, the two never
-        // contend and the high-water mark is 1 for the trivial reason,
-        // which is a weaker pass rather than a false failure.
-        tokio::time::sleep(Duration::from_millis(15)).await;
-        let v2 = fake
-            .get_vcp(IDENT, 0x11, &lock, VcpPriority::Command)
-            .await
-            .unwrap();
+        held.wait_until_held().await;
+        let fake2 = Arc::clone(&fake);
+        let task_lock = Arc::clone(&lock);
+        let t2 = tokio::spawn(async move {
+            fake2
+                .get_vcp(IDENT, 0x11, &task_lock, VcpPriority::Command)
+                .await
+        });
+        lock.wait_for_command_for_test().await;
+        drop(held);
+
+        let v2 = t2.await.unwrap().unwrap();
         let v1 = t1.await.unwrap().unwrap();
 
         assert_eq!(v1, 1);
@@ -1742,44 +1761,16 @@ pub(crate) mod tests {
         assert_eq!(v, 7);
     }
 
-    /// Task 6 test 4: sampler yields to a waiting command through the
-    /// `vcp_ops` acquisition layer (`acquire()` + `PanelLock`), combining
-    /// the existing delayed-transaction pattern
-    /// (`command_priority_serializes_two_concurrent_transactions`) with the
-    /// existing skip-on-contention pattern (`sampler_priority_skips_when_lock_is_held`)
-    /// into one three-party scenario neither covers alone: an in-flight
-    /// sampler read, a command that arrives and announces itself while that
-    /// read is still running, and a SECOND sampler read that arrives after
-    /// the command has announced.
-    ///
-    /// `FakeVcp::call_log` records each call the instant its (synchronous)
-    /// prelude runs — before the spawned closure ever touches the panel
-    /// lock — so, given the staggered spawn order below, the log order IS
-    /// invocation order: `["sample-1", "command", "sample-2"]`. That both
-    /// proves the plain ordering AND, combined with the return-value
-    /// assertions, proves `sample-2` never blocked behind `sample-1`'s
-    /// in-flight transaction — it yielded (`VCP_SKIPPED`) the instant it
-    /// observed the command's announcement, never touching the panel.
+    /// A second sampler read must skip while a command waits behind the first.
     #[tokio::test]
     async fn sampler_yields_to_a_waiting_command_through_real_vcp_ops() {
         let fake = Arc::new(single_display_fake());
         let panel_locks = PanelLocks::new();
         let panel_lock = panel_locks.get(IDENT);
 
-        // sample-1: holds the panel for 80ms via a sampler-priority read on
-        // 0x10 — the "in-flight sampler transaction" a command must wait
-        // behind (mirrors `command_priority_serializes_two_concurrent_transactions`).
-        fake.expect_get_delay(IDENT, 0x10, Duration::from_millis(80));
+        let mut held = fake.hold_next_get(IDENT, 0x10);
         fake.expect_get(IDENT, 0x10, Ok(1));
-        // command: a command-priority read on a distinct code (0x11) so its
-        // call-log entry is unambiguous; it must wait for sample-1 to
-        // release before it can even attempt acquisition.
         fake.expect_get(IDENT, 0x11, Ok(2));
-        // sample-2 (0x12) is deliberately left unscripted: it must yield
-        // via VCP_SKIPPED before ever consuming a script entry — if it
-        // instead blocked and eventually ran, it would surface FakeVcp's
-        // "no scripted response" error instead, failing the assertion below
-        // for the right reason.
 
         let fake1 = Arc::clone(&fake);
         let sample1_lock = Arc::clone(&panel_lock);
@@ -1789,8 +1780,7 @@ pub(crate) mod tests {
                 .await
         });
 
-        // Let sample-1 acquire the lock and enter its 80ms delay.
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        held.wait_until_held().await;
 
         let fake2 = Arc::clone(&fake);
         let command_lock = Arc::clone(&panel_lock);
@@ -1800,13 +1790,19 @@ pub(crate) mod tests {
                 .await
         });
 
-        // Let command's spawn_blocking closure actually reach
-        // `command_guard()` (announcing itself) before sample-2 arrives.
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        panel_lock.wait_for_command_for_test().await;
 
-        let sample2_result = fake
-            .get_vcp(IDENT, 0x12, &panel_lock, VcpPriority::Sampler)
-            .await;
+        let sample2_result = tokio::time::timeout(
+            Duration::from_secs(5),
+            fake.get_vcp(IDENT, 0x12, &panel_lock, VcpPriority::Sampler),
+        )
+        .await;
+        assert_eq!(
+            sample2_result,
+            Ok(Err(VCP_SKIPPED.to_string())),
+            "sample-2 must yield to the waiting command, not queue behind it"
+        );
+        drop(held);
 
         let sample1_result = sample1.await.unwrap();
         let command_result = command.await.unwrap();
@@ -1821,12 +1817,6 @@ pub(crate) mod tests {
             Ok(2),
             "command waits for sample-1, then succeeds"
         );
-        assert_eq!(
-            sample2_result,
-            Err(VCP_SKIPPED.to_string()),
-            "sample-2 must yield to the waiting command, not queue behind it"
-        );
-
         let log = fake.take_call_log();
         let order: Vec<&str> = log
             .iter()
@@ -1845,7 +1835,7 @@ pub(crate) mod tests {
         assert_eq!(
             order,
             vec!["sample-1", "command", "sample-2"],
-            "invocation order must match the staggered spawn order: {log:?}"
+            "invocation order must match the lock-state sequence: {log:?}"
         );
     }
 

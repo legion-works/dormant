@@ -3317,17 +3317,10 @@ mod tests {
     /// + real `PanelLock`, not a hand-rolled fake that could accidentally
     /// bypass the real acquisition logic.
     ///
-    /// RED-first: this test is exactly what would fail if
-    /// `DisplayExecutor::read_state_sampled` were deleted and the
-    /// `CommandSink` trait default (delegate to `read_state`, command
-    /// priority) took over instead — the sampled call would then block
-    /// and succeed just like `read_state()`, and the `assert_eq!(..,
-    /// None)` below would fail. Verified by temporarily deleting the
-    /// override during development (see T5.md for the pasted failure).
+    /// The trait default uses command priority. If it takes over, the
+    /// sampled call cannot finish while the test holds the panel lock.
     #[tokio::test]
     async fn read_state_sampled_priority_observable_at_command_sink_trait_boundary() {
-        use std::time::Instant;
-
         let ident = "i2c-dev:99 TST TEST";
         let fake = Arc::new({
             let f = crate::vcp_ops::FakeVcp::new(vec![crate::vcp_ops::VcpDisplayInfo {
@@ -3362,60 +3355,39 @@ mod tests {
             default_retry(),
         ));
 
-        // Two rounds of scripted responses. `FakeVcp::get_vcp` pops its
-        // script entry before checking whether the priority gate lets the
-        // transaction proceed (mirroring `RealVcp`, which can't know a
-        // scripted value in advance either) — so the sampled attempt below
-        // consumes one throwaway entry per code regardless of outcome; the
-        // second, definitely-successful command-priority read consumes the
-        // real entries.
+        // The fake takes its scripted response before it checks priority,
+        // so the sampled and command reads need separate responses.
         fake.expect_get(ident, 0x10, Ok(77)); // consumed by the sampled attempt
         fake.expect_get(ident, 0xD6, Err("no".into()));
         fake.expect_get(ident, 0x10, Ok(50)); // consumed by the command-priority read
         fake.expect_get(ident, 0xD6, Err("no".into()));
 
-        // A "fake command" holds the panel lock on a REAL OS thread for
-        // 60ms — standing in for an in-flight blank/wake elsewhere in the
-        // daemon, exercising the real `PanelLock` mutex contention (not a
-        // simulated announcement).
-        let held_lock = Arc::clone(&lock);
-        let holder = std::thread::spawn(move || {
-            let _g = held_lock.command_guard();
-            std::thread::sleep(Duration::from_millis(60));
-        });
-        // Let the holder thread actually acquire the mutex first.
-        tokio::time::sleep(Duration::from_millis(15)).await;
-
-        let sampled_start = Instant::now();
-        let sampled = sink.read_state_sampled().await;
-        let sampled_elapsed = sampled_start.elapsed();
+        let held = lock.command_guard();
+        let sampled = tokio::time::timeout(Duration::from_secs(5), sink.read_state_sampled()).await;
         assert_eq!(
-            sampled, None,
+            sampled,
+            Ok(None),
             "sampler must skip through the CommandSink trait boundary while \
              a command-path caller holds the panel lock"
-        );
-        assert!(
-            sampled_elapsed < Duration::from_millis(30),
-            "a skipped sampler read must return immediately, not block on \
-             the held lock: {sampled_elapsed:?}"
         );
 
         // Command priority blocks until the holder releases, then
         // succeeds — the SAME scenario, proving both halves of the
         // priority contract at the same trait boundary.
-        let start = Instant::now();
-        let state = sink.read_state().await;
-        let elapsed = start.elapsed();
-        holder.join().unwrap();
+        let command = sink.read_state();
+        tokio::pin!(command);
+        tokio::select! {
+            state = &mut command => panic!("read_state returned before the panel was released: {state:?}"),
+            () = lock.wait_for_command_for_test() => {}
+        }
+        drop(held);
 
+        let state = tokio::time::timeout(Duration::from_secs(5), command)
+            .await
+            .expect("read_state must finish after the panel is released");
         assert!(
             state.is_some(),
             "command-priority read_state must block then succeed: {state:?}"
-        );
-        assert!(
-            elapsed >= Duration::from_millis(20),
-            "read_state must have actually waited for the held lock, not \
-             raced past it: {elapsed:?}"
         );
     }
 

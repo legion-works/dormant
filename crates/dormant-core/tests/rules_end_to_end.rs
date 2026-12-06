@@ -83,6 +83,7 @@ fn display_cfg(id: &str) -> DisplayRuntimeCfg {
 
 fn rule_cfg(id: &str, zone: &str, displays: &[&str]) -> RuleRuntimeCfg {
     RuleRuntimeCfg {
+        blank_when_idle: false,
         rule: RuleId(id.into()),
         zone: ZoneId(zone.into()),
         displays: displays.iter().map(|s| DisplayId((*s).into())).collect(),

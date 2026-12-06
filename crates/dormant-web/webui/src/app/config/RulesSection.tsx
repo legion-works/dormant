@@ -6,7 +6,7 @@
  */
 import { useState, useCallback } from "react";
 import FormSection from "./FormSection";
-import { DurationField, NumberField, TextField, EnumField, MultiSelectField } from "./fields";
+import { BoolField, DurationField, NumberField, TextField, EnumField, MultiSelectField } from "./fields";
 import type { FieldProps } from "./fields";
 import type { PatchStore } from "./patch";
 import type { RuleConfig } from "../../api/types";
@@ -18,7 +18,8 @@ import { readEntityExpanded, writeEntityExpanded, ruleSummary } from "./density"
 const RULE_HELP: Record<string, string> = {
   min_blank_time: "Minimum time a display must stay blanked before it can be woken.",
   min_wake_time: "Minimum time a display must stay awake before it can be blanked again.",
-  activity_idle_threshold: "No keyboard/mouse events for this long means the user is inactive.",
+  activity_idle_threshold: "No keyboard or mouse input for this long means the user is idle.",
+  blank_when_idle: "Blank after the grace period when the user is idle, even if the zone is occupied. Requires user-activity.",
   activity_poll_interval: "How often to poll user-activity state while an activity inhibitor is active.",
   wake_retry_backoff: "Backoff between the immediate wake attempt and the first retry.",
   input_wake_hold: "How long to hold a display awake after typing wakens it in a vacant room (0s disables).",
@@ -177,8 +178,12 @@ export default function RulesSection({
                 )
               )}
 
+              <div className={rowCls("blank_when_idle", cfg.blank_when_idle ?? false)}>
+                <BoolField {...makeShared("blank_when_idle", cfg.blank_when_idle ?? false, { help: RULE_HELP.blank_when_idle })} />
+              </div>
+
               {Object.keys(cfg)
-                .filter((k) => !["zone", "displays", "grace_period", "wake_retry_interval", "wake_retries", "inhibitors"].includes(k))
+                .filter((k) => !["zone", "displays", "grace_period", "wake_retry_interval", "wake_retries", "inhibitors", "blank_when_idle"].includes(k))
                 .map((key) => {
                   const value = (cfg as unknown as Record<string, unknown>)[key];
                   const extra = RULE_HELP[key] ? { help: RULE_HELP[key] } : {};
@@ -187,7 +192,7 @@ export default function RulesSection({
                   let widget: React.ReactNode;
                   if (typeof value === "number") widget = <NumberField key={key} {...makeShared(key, value, extra)} />;
                   else if (typeof value === "string") {
-                    if (/_time$|_period$|_interval$|_backoff$|_hold$/.test(key)) widget = <DurationField key={key} {...makeShared(key, value, extra)} />;
+                    if (/_time$|_period$|_interval$|_backoff$|_hold$|_threshold$/.test(key)) widget = <DurationField key={key} {...makeShared(key, value, extra)} />;
                     else widget = <TextField key={key} {...makeShared(key, value, extra)} />;
                   } else return null;
                   return (

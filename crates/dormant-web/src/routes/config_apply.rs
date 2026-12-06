@@ -653,6 +653,7 @@ mod tests {
                 min_wake_time: std::time::Duration::from_secs(30),
                 inhibitors: vec![],
                 activity_idle_threshold: std::time::Duration::from_secs(300),
+                blank_when_idle: false,
                 activity_poll_interval: std::time::Duration::from_secs(30),
                 wake_retries: 3,
                 wake_retry_backoff: std::time::Duration::from_secs(2),

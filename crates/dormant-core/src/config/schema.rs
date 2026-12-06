@@ -1946,6 +1946,10 @@ pub struct RuleConfig {
     )]
     pub activity_idle_threshold: Duration,
 
+    /// Start the vacancy grace period on confirmed local input idle.
+    #[serde(default = "default_blank_when_idle")]
+    pub blank_when_idle: bool,
+
     /// How often to poll activity state.
     #[serde(
         default = "default_activity_poll_interval",
@@ -2076,6 +2080,10 @@ fn default_min_wake_time() -> Duration {
 }
 fn default_activity_idle_threshold() -> Duration {
     defaults::ACTIVITY_IDLE_THRESHOLD
+}
+
+const fn default_blank_when_idle() -> bool {
+    defaults::BLANK_WHEN_IDLE
 }
 fn default_activity_poll_interval() -> Duration {
     defaults::ACTIVITY_POLL_INTERVAL

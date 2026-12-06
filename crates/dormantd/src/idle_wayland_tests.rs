@@ -151,6 +151,7 @@ async fn expect_edge(rx: &mut mpsc::Receiver<ControlMsg>, expected: bool, reason
 
 fn activity_rules() -> Vec<ActivityRule> {
     vec![ActivityRule {
+        blank_when_idle: false,
         rule: RuleId("panel".into()),
         idle_threshold: Duration::from_millis(1500),
     }]

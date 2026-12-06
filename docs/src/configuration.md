@@ -470,6 +470,7 @@ A rule links a zone to one or more displays with timing parameters.
 | `min_wake_time` | duration | `"10s"` | Minimum time a display stays awake before blanking |
 | `inhibitors` | []string | `[]` | Named inhibitors: `"user-activity"`, `"manual-pause"`, `"audio-playback"`, `"call"` |
 | `activity_idle_threshold` | duration | `"2m"` | How long without input before user-activity inhibitor considers user idle |
+| `blank_when_idle` | boolean | `false` | Blank when the user is idle, even if the zone is occupied. Requires `"user-activity"` |
 | `activity_poll_interval` | duration | `"5s"` | How often to poll activity state |
 | `wake_retries` | integer | `3` | Number of wake retries before escalating |
 | `wake_retry_backoff` | duration | `"2s"` | Backoff before the first wake retry |
@@ -485,6 +486,13 @@ path independently of `inhibitors`.
 
 When the Wayland source connects at startup or reconnects, it sets the `user-activity` inhibitor for each rule that uses it.
 For each rule, the inhibitor stays active until the compositor reports no input for that rule's `activity_idle_threshold`.
+
+Enable `blank_when_idle` to use the same blanking ladder for local input idle
+as for a vacant zone. When input stops for `activity_idle_threshold`, the
+rule starts its `grace_period`. The first input takes the normal presence
+wake path if the zone is occupied. If idle data is missing or unavailable,
+the rule treats the user as active. The rule does not blank a shared display
+that this host does not own.
 
 `"user-activity"` reads raw input idle. On Wayland compositors that offer
 `ext_idle_notifier_v1` version 2, dormant uses the input-idle notification,

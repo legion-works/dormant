@@ -19,7 +19,7 @@ export type CrudCollection = (typeof CRUD_COLLECTIONS)[number];
  *
  * Per-collection closed top-level field allowlist for `CreateEntity`
  * payloads. Copied EXACTLY (order preserved) — sensors 13 fields, zones
- * 4, displays 10, rules 11. `displays` deliberately OMITS
+ * 4, displays 10, rules 12. `displays` deliberately OMITS
  * `blank_command`/`wake_command` (cold-gate M3 Must-1 — daemon-executed
  * `sh -c` commands are not web-creatable in v1). A change to the Rust
  * array must be mirrored here by hand; `entityCrud.test.ts` pins the
@@ -45,7 +45,7 @@ export const CREATABLE_FIELDS: Record<CrudCollection, readonly string[]> = {
   ],
   rules: [
     "zone", "displays", "grace_period", "inhibitors",
-    "min_blank_time", "min_wake_time", "activity_idle_threshold",
+    "min_blank_time", "min_wake_time", "activity_idle_threshold", "blank_when_idle",
     "activity_poll_interval", "wake_retries", "wake_retry_backoff",
     "wake_retry_interval",
   ],
@@ -342,6 +342,7 @@ export const FIELD_HELP: Record<CrudCollection, Record<string, string>> = {
     min_wake_time: "Minimum time a display stays awake before blanking (default 10s).",
     inhibitors: "Hold the blank while any listed inhibitor is active \u2014 user-activity, audio-playback, call, manual-pause (no-op).",
     activity_idle_threshold: "How long without input before user-activity inhibitor considers the user idle (default 2m).",
+    blank_when_idle: "Blank after the grace period when the user is idle, even if the zone is occupied. Requires user-activity.",
     activity_poll_interval: "How often to poll activity state (default 5s).",
     wake_retries: "Number of wake retries before escalating (default 3).",
     wake_retry_backoff: "Backoff before the first wake retry (default 2s).",

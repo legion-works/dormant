@@ -30,7 +30,6 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use dormant_core::rules::ControlMsg;
-use dormant_core::types::RuleId;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -259,7 +258,7 @@ pub(crate) async fn macos_run<C: MacosIdleClock>(
     cancel: CancellationToken,
 ) {
     let start = Instant::now();
-    let mut last_sent: HashMap<RuleId, bool> = HashMap::new();
+    let mut last_sent = HashMap::new();
 
     loop {
         match clock.seconds_since_any_input() {
@@ -280,7 +279,7 @@ pub(crate) async fn macos_run<C: MacosIdleClock>(
                     }
                     for r in &rules {
                         let inhibited = idle_dur < r.idle_threshold;
-                        publish(&ctl, &mut last_sent, &r.rule, inhibited);
+                        publish(&ctl, &mut last_sent, r, Some(inhibited));
                     }
                 }
                 GuardOutcome::StartupGrace => {
@@ -521,10 +520,12 @@ mod tests {
 
         let rules = vec![
             ActivityRule {
+                blank_when_idle: false,
                 rule: RuleId("a".into()),
                 idle_threshold: Duration::from_secs(120),
             },
             ActivityRule {
+                blank_when_idle: false,
                 rule: RuleId("b".into()),
                 idle_threshold: Duration::from_secs(60),
             },
@@ -701,6 +702,7 @@ mod tests {
         // Source-level half of the same scenario: verify the publish
         // sequence over the control channel.
         let rules = vec![ActivityRule {
+            blank_when_idle: false,
             rule: RuleId("r".into()),
             idle_threshold: Duration::from_secs(2),
         }];
@@ -739,6 +741,7 @@ mod tests {
     async fn malformed_samples_force_inactive_after_active_state() {
         for bad in [-1.0_f64, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let rules = vec![ActivityRule {
+                blank_when_idle: false,
                 rule: RuleId("r".into()),
                 idle_threshold: Duration::from_secs(2),
             }];

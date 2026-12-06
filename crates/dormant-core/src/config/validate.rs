@@ -278,6 +278,7 @@ static KNOWN_KEYS: &[(&str, &[&str])] = &[
             "min_wake_time",
             "inhibitors",
             "activity_idle_threshold",
+            "blank_when_idle",
             "activity_poll_interval",
             "wake_retries",
             "wake_retry_backoff",
@@ -2577,6 +2578,18 @@ fn validate_rule(
         }
     }
 
+    if rc.blank_when_idle
+        && !rc
+            .inhibitors
+            .iter()
+            .any(|kind| kind == crate::rules::INHIBITOR_USER_ACTIVITY)
+    {
+        errors.push(ValidationError {
+            what: "blank_when_idle requires user-activity".into(),
+            detail: format!("add 'user-activity' to rules.{rule_id}.inhibitors"),
+        });
+    }
+
     // Duration sanity.
     if rc.wake_retry_interval.as_secs() == 0 {
         errors.push(ValidationError {
@@ -3666,6 +3679,31 @@ gracee_period = "60s"
         );
     }
 
+    #[test]
+    fn idle_blank_requires_user_activity_inhibitor() {
+        let mut cfg = valid_full_config();
+        let rule = cfg.rules.get_mut("office_blank").unwrap();
+        assert!(
+            !rule.blank_when_idle,
+            "existing configs must keep the feature off"
+        );
+        rule.inhibitors.clear();
+        let mut value = toml::Value::try_from(&*rule).unwrap();
+        value
+            .as_table_mut()
+            .unwrap()
+            .insert("blank_when_idle".into(), true.into());
+        *rule = value.try_into().unwrap();
+
+        let errors = validate(&cfg, &test_capabilities(), &test_creds());
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.what == "blank_when_idle requires user-activity"),
+            "blank_when_idle without user-activity must give a validation error: {errors:?}"
+        );
+    }
+
     // ── [audio] section ──────────────────────────────────────────────────
 
     #[test]
@@ -4341,6 +4379,7 @@ gracee_period = "60s"
                 min_wake_time: Duration::from_secs(1),
                 inhibitors: vec![],
                 activity_idle_threshold: Duration::from_secs(300),
+                blank_when_idle: false,
                 activity_poll_interval: Duration::from_secs(5),
                 wake_retries: 3,
                 wake_retry_backoff: Duration::from_secs(1),

@@ -684,6 +684,8 @@ mod active_sampler_reload_tests {
             shared_input_write_code: None,
             shared_peer_input_write_code: None,
             shared_peer_input_code: None,
+            input_lock: None,
+            input_lock_topic: None,
             hooks: dormant_core::config::schema::HookSlots::default(),
             blank_mode: None,
             degraded_mode: None,
@@ -1992,7 +1994,10 @@ pub struct ValidationReport {
 
 /// Resolve hook MQTT settings from the sensor plane first, falling back to the
 /// optional state-publish broker when no MQTT sensor is configured.
-fn hook_mqtt_config(cfg: &Config, creds: &Credentials) -> Option<(String, Option<MqttCredential>)> {
+pub(crate) fn hook_mqtt_config(
+    cfg: &Config,
+    creds: &Credentials,
+) -> Option<(String, Option<MqttCredential>)> {
     let broker_url = cfg
         .sensors
         .values()
@@ -2903,13 +2908,15 @@ impl App {
         // Every write is verified against the semantic readback code; no
         // network, no peer identity.
         let hook_engine = build_hook_engine(&cfg_clone, &creds_clone);
-        let direct_switch = Arc::new(DirectSwitchHandle::new(
+        let mut direct_switch = DirectSwitchHandle::new(
             executors_rx.clone(),
             config_rx.clone(),
             hook_engine,
             front_ctl_tx.clone(),
             coordination.clone(),
-        ));
+        );
+        direct_switch.input_locks = Arc::new(crate::input_lock::InputLocks::load(&self.state_dir));
+        let direct_switch = Arc::new(direct_switch);
 
         let operation_registry = Arc::new(OperationRegistry::default());
         #[cfg(any(test, feature = "test-util"))]
@@ -3042,9 +3049,18 @@ impl App {
                 switch_capable_displays: switch_capable,
                 activity_following: activity_follow_slot.is_some(),
                 push_capable_displays: push_capable,
+                input_locks: direct_switch.input_locks.snapshot(&cfg_clone),
+                input_lock_defaults: crate::input_lock::InputLocks::defaults(&cfg_clone),
             };
             let _ = spawn.ctl_tx.send(ControlMsg::SetKvmStatus(kvm)).await;
         }
+        tokio::spawn(crate::input_lock::sync_mqtt(
+            direct_switch.input_locks.clone(),
+            config_rx.clone(),
+            creds_rx.clone(),
+            front_ctl_tx.clone(),
+            root.clone(),
+        ));
 
         let (reload_tx, _) = broadcast::channel(16);
         let (reload_request_tx, reload_request_rx) = mpsc::channel::<ReloadRequest>(32);
@@ -4119,6 +4135,8 @@ impl Runner {
             switch_capable_displays: switch_capable,
             activity_following: self.activity_follow_slot.is_some(),
             push_capable_displays: push_capable,
+            input_locks: self.direct_switch.input_locks.snapshot(cfg),
+            input_lock_defaults: crate::input_lock::InputLocks::defaults(cfg),
         }
     }
 
@@ -6835,6 +6853,7 @@ fn spawn_generation(
             filtered_activity_rx,
             assembly.render_sinks.clone(),
             producer_token.clone(),
+            Some(direct_switch.input_locks.clone()),
         ));
     }
 
@@ -6859,6 +6878,23 @@ fn spawn_generation(
         sanity_cap: assembly.cfg.daemon.macos_idle_sanity_cap,
         startup_grace: assembly.cfg.daemon.macos_idle_startup_grace,
     };
+    if assembly
+        .cfg
+        .displays
+        .values()
+        .any(|dc| dc.scope == dormant_core::config::DisplayScope::Shared)
+    {
+        let (tx, rx) = crate::idle_observation::idle_observation_channel();
+        direct_switch.set_lock_activity_source(rx);
+        if let Some(task) = crate::input_lock::spawn_activity_source(
+            &assembly.cfg,
+            macos_guard_cfg,
+            tx,
+            producer_token.clone(),
+        ) {
+            producer_handles.push(task);
+        }
+    }
     if let Some(handle) = inhibit_activity::spawn(
         assembly.activity_rules,
         poll,
@@ -7585,6 +7621,7 @@ fn spawn_input_wake_drain(
     filtered_activity_rx: Option<crate::filtered_activity::FilteredActivityRx>,
     render_sinks: std::collections::HashMap<DisplayId, std::sync::Arc<dyn RenderSink>>,
     cancel: CancellationToken,
+    input_locks: Option<Arc<crate::input_lock::InputLocks>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         tokio::select! {
@@ -7620,6 +7657,9 @@ fn spawn_input_wake_drain(
                         }
                         continue;
                     }
+                    if let Some(locks) = &input_locks {
+                        locks.record_input_wake(&display);
+                    }
                     if ctl_tx.send(ControlMsg::InputWake(display)).await.is_err() {
                         break; // engine channel closed — shutdown in progress
                     }
@@ -7646,6 +7686,8 @@ mod render_tests {
             shared_input_code: None,
             shared_input_write_code: None,
             shared_peer_input_code: None,
+            input_lock: None,
+            input_lock_topic: None,
             shared_peer_input_write_code: None,
             hooks: dormant_core::config::HookSlots::default(),
             controllers: Vec::new(),
@@ -8205,6 +8247,7 @@ mod render_tests {
             None,  // no filtered activity receiver
             HashMap::new(),
             cancel.clone(),
+            None,
         );
 
         // Push three displays through the wake channel.
@@ -8261,6 +8304,7 @@ mod render_tests {
                 None,  // no filtered activity receiver
                 sinks,
                 cancel.clone(),
+                None,
             );
             Self {
                 input_wake_tx,
@@ -8299,6 +8343,7 @@ mod render_tests {
                 Some(filtered_rx),
                 sinks,
                 cancel.clone(),
+                None,
             );
             Self {
                 input_wake_tx,
@@ -8341,6 +8386,7 @@ mod render_tests {
                 Some(filtered_rx),
                 sinks,
                 cancel.clone(),
+                None,
             );
             Self {
                 input_wake_tx,
@@ -8380,6 +8426,7 @@ mod render_tests {
                 Some(filtered_rx),
                 sinks,
                 cancel.clone(),
+                None,
             );
             Self {
                 input_wake_tx,
@@ -8511,51 +8558,49 @@ mod render_tests {
             audio: dormant_core::config::schema::AudioConfig::default(),
             sensors: IndexMap::new(),
             zones: IndexMap::new(),
-            displays: {
-                let mut m = IndexMap::new();
-                m.insert(
-                    "mon".into(),
-                    dormant_core::config::schema::DisplayConfig {
-                        output_panel: None,
-                        scope: dormant_core::config::DisplayScope::default(),
-                        shared_input_code: None,
-                        shared_input_write_code: None,
-                        shared_peer_input_code: None,
-                        shared_peer_input_write_code: None,
-                        hooks: dormant_core::config::HookSlots::default(),
-                        controllers: vec!["command".into()],
-                        blank_mode: None,
-                        degraded_mode: None,
-                        ladder: vec![dormant_core::types::LadderStage {
-                            kind: dormant_core::types::StageKind::RenderBlack,
-                            dwell: Some(Duration::from_secs(30)),
-                        }],
-                        screensaver: None,
-                        output: Some("DP-1".into()),
-                        ddc_display: None,
-                        host: None,
-                        wol_mac: None,
-                        blank_command: None,
-                        wake_command: None,
-                        modes: Some(vec![dormant_core::types::BlankMode::PowerOff]),
-                        ha_url: None,
-                        blank_service: None,
-                        blank_data: None,
-                        wake_service: None,
-                        wake_data: None,
-                        command_timeout: Duration::from_secs(5),
-                        restore_brightness: 100,
-                        samsung_restore_backlight:
-                            dormant_core::config::defaults::SAMSUNG_RESTORE_BACKLIGHT,
-                        treat_unreachable_as_blanked: true,
-                        panel_type: dormant_core::wear::PanelType::default(),
-                        power_off_opt_in: false,
-                        compositor_output: None,
-                        sampling: None,
-                    },
-                );
-                m
-            },
+            displays: IndexMap::from([(
+                "mon".into(),
+                dormant_core::config::schema::DisplayConfig {
+                    output_panel: None,
+                    scope: dormant_core::config::DisplayScope::default(),
+                    shared_input_code: None,
+                    shared_input_write_code: None,
+                    shared_peer_input_code: None,
+                    input_lock: None,
+                    input_lock_topic: None,
+                    shared_peer_input_write_code: None,
+                    hooks: dormant_core::config::HookSlots::default(),
+                    controllers: vec!["command".into()],
+                    blank_mode: None,
+                    degraded_mode: None,
+                    ladder: vec![dormant_core::types::LadderStage {
+                        kind: dormant_core::types::StageKind::RenderBlack,
+                        dwell: Some(Duration::from_secs(30)),
+                    }],
+                    screensaver: None,
+                    output: Some("DP-1".into()),
+                    ddc_display: None,
+                    host: None,
+                    wol_mac: None,
+                    blank_command: None,
+                    wake_command: None,
+                    modes: Some(vec![dormant_core::types::BlankMode::PowerOff]),
+                    ha_url: None,
+                    blank_service: None,
+                    blank_data: None,
+                    wake_service: None,
+                    wake_data: None,
+                    command_timeout: Duration::from_secs(5),
+                    restore_brightness: 100,
+                    samsung_restore_backlight:
+                        dormant_core::config::defaults::SAMSUNG_RESTORE_BACKLIGHT,
+                    treat_unreachable_as_blanked: true,
+                    panel_type: dormant_core::wear::PanelType::default(),
+                    power_off_opt_in: false,
+                    compositor_output: None,
+                    sampling: None,
+                },
+            )]),
             rules: {
                 let mut m = IndexMap::new();
                 m.insert(
@@ -9833,6 +9878,8 @@ mod macos_gamma_black_assembly_tests {
             shared_input_code: None,
             shared_input_write_code: None,
             shared_peer_input_code: None,
+            input_lock: None,
+            input_lock_topic: None,
             shared_peer_input_write_code: None,
             hooks: dormant_core::config::HookSlots::default(),
             controllers: vec!["command".into()],
@@ -9917,6 +9964,8 @@ mod macos_gamma_black_assembly_tests {
             shared_input_code: None,
             shared_input_write_code: None,
             shared_peer_input_code: None,
+            input_lock: None,
+            input_lock_topic: None,
             shared_peer_input_write_code: None,
             hooks: dormant_core::config::HookSlots::default(),
             controllers: vec!["command".into()],
@@ -10198,6 +10247,8 @@ mod gamma_reload_tests {
             shared_input_code: None,
             shared_input_write_code: None,
             shared_peer_input_code: None,
+            input_lock: None,
+            input_lock_topic: None,
             shared_peer_input_write_code: None,
             hooks: dormant_core::config::HookSlots::default(),
             controllers: vec![controller.into()],

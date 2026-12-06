@@ -72,6 +72,7 @@ export default function Switching() {
               snap={snap}
               config={dc}
               coordination={coordination}
+              inputLock={kvm.input_locks?.[displayId]}
               size="full"
             />
 

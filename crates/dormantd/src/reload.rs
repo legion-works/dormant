@@ -314,6 +314,8 @@ mod dispatch_gate_tests {
             shared_input_code: None,
             shared_input_write_code: None,
             shared_peer_input_code: None,
+            input_lock: None,
+            input_lock_topic: None,
             shared_peer_input_write_code: None,
             controllers: vec!["ddcci".into()],
             blank_mode: Some(dormant_core::types::BlankMode::PowerOff),

@@ -26,6 +26,7 @@ pub mod inhibit_activity;
 pub mod inhibit_audio;
 #[cfg(all(test, target_os = "linux"))]
 mod inhibitor_test_trace;
+mod input_lock;
 pub mod ipc;
 #[cfg(windows)]
 mod ipc_pipe_security;

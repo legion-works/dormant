@@ -54,6 +54,7 @@ describe("enum arrays match Rust serde wire strings", () => {
       "display_phase",
       "pause_changed",
       "config_reloaded",
+      "input_lock_changed",
       "wake_retry",
       "config_reload_rejected",
       "wear_snapshot",

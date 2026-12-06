@@ -19,6 +19,7 @@ export interface OwnershipPairProps {
   snap: DisplaySnapshot;
   config?: DisplayConfig;
   coordination?: CoordinationConfig;
+  inputLock?: number;
   size: OwnershipSize;
 }
 
@@ -56,6 +57,7 @@ export default function OwnershipPair({
   snap,
   config,
   coordination,
+  inputLock,
   size,
 }: OwnershipPairProps) {
   const observed = snap.observed_input_code;
@@ -119,6 +121,7 @@ export default function OwnershipPair({
           {isOurs ? "OURS" : ownerUnknown ? "UNKNOWN" : "PEER"}
         </span>
         <span className="op-observed">observed {hexCode(observed)}</span>
+        {inputLock != null && <span className="op-observed">Locked to input {hexCode(inputLock)}</span>}
       </div>
 
       {/* Three-region grid: left (this machine) | center (panel state) | right (peer) */}

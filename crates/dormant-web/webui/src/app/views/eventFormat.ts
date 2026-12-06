@@ -58,6 +58,8 @@ export function messageForEvent(ev: DaemonEvent): string {
       return `${ev.display}: ${ev.phase} (cause: ${ev.cause})`;
     case "config_reloaded":
       return "config reloaded";
+    case "input_lock_changed":
+      return "input lock changed";
     case "config_reload_rejected":
       return `config reload rejected: ${ev.detail}`;
     case "wake_retry":

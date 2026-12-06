@@ -240,6 +240,22 @@ pub struct CoordinationConfig {
     /// Minimum interval between successive activity-driven pulls.
     #[serde(default = "default_cooldown", with = "crate::duration::serde")]
     pub cooldown: Duration,
+
+    /// Minimum time between attempts to reclaim a locked input.
+    #[serde(
+        default = "default_input_lock_retry",
+        with = "crate::duration::serde",
+        skip_serializing_if = "is_default_input_lock_retry"
+    )]
+    pub input_lock_retry: Duration,
+}
+
+fn default_input_lock_retry() -> Duration {
+    defaults::INPUT_LOCK_RETRY
+}
+
+fn is_default_input_lock_retry(value: &Duration) -> bool {
+    *value == defaults::INPUT_LOCK_RETRY
 }
 
 impl Default for CoordinationConfig {
@@ -256,6 +272,7 @@ impl Default for CoordinationConfig {
             activity_follow: defaults::ACTIVITY_FOLLOW,
             arm_after: defaults::ARM_AFTER,
             cooldown: defaults::COOLDOWN,
+            input_lock_retry: defaults::INPUT_LOCK_RETRY,
         }
     }
 }
@@ -1621,6 +1638,14 @@ pub struct DisplayConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_peer_input_code: Option<u8>,
 
+    /// Startup lock as a panel read code. A runtime override takes precedence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_lock: Option<u8>,
+
+    /// Optional retained MQTT topic for the lock shared by both daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_lock_topic: Option<String>,
+
     /// KVM hand-off actions run around release and acquire transitions.
     #[serde(default)]
     pub hooks: HookSlots,
@@ -1843,6 +1868,13 @@ pub struct HookAction {
 }
 
 impl DisplayConfig {
+    /// Whether this is a shared display with the specified read code.
+    #[must_use]
+    pub fn accepts_input_lock(&self, code: u8) -> bool {
+        self.scope == DisplayScope::Shared
+            && [self.shared_input_code, self.shared_peer_input_code].contains(&Some(code))
+    }
+
     /// Return the normalised ladder: the user-supplied `ladder` if present,
     /// otherwise desugar `blank_mode` into a single-stage ladder.
     #[must_use]
@@ -3781,6 +3813,8 @@ blank_mode = "power_off"
             shared_input_write_code: None,
             shared_peer_input_write_code: None,
             shared_peer_input_code: None,
+            input_lock: None,
+            input_lock_topic: None,
             hooks: crate::config::HookSlots::default(),
             blank_mode: None,
             degraded_mode: None,

@@ -94,6 +94,7 @@ static KNOWN_KEYS: &[(&str, &[&str])] = &[
             "activity_follow",
             "arm_after",
             "cooldown",
+            "input_lock_retry",
         ],
     ),
     ("keymap", &["claim_hotkey"]),
@@ -239,6 +240,8 @@ static KNOWN_KEYS: &[(&str, &[&str])] = &[
             "shared_input_write_code",
             "shared_peer_input_code",
             "shared_peer_input_write_code",
+            "input_lock",
+            "input_lock_topic",
             "blank_mode",
             "degraded_mode",
             "ladder",
@@ -1889,6 +1892,7 @@ fn validate_display_with_input_source_readers(
         }
     }
 
+    validate_input_lock(display_id, dc, has_mqtt_broker, errors);
     validate_hooks(display_id, dc, has_mqtt_broker, errors);
 
     // Build the union of supported modes across all controllers.
@@ -2427,6 +2431,35 @@ fn validate_display_with_input_source_readers(
                 "display '{display_id}' restore_brightness is 0 — \
                  a zero restore level would wake to a dark panel; minimum is 1"
             ),
+        });
+    }
+}
+
+fn validate_input_lock(
+    display: &str,
+    dc: &DisplayConfig,
+    has_mqtt_broker: bool,
+    errors: &mut Vec<ValidationError>,
+) {
+    if dc
+        .input_lock
+        .is_some_and(|code| !dc.accepts_input_lock(code))
+    {
+        errors.push(ValidationError {
+            what: crate::error::E_CONFIG_INVALID.into(),
+            detail: format!("display '{display}' input_lock requires shared scope and a configured input read code"),
+        });
+    }
+    if let Some(topic) = &dc.input_lock_topic
+        && (dc.scope != DisplayScope::Shared
+            || !has_mqtt_broker
+            || topic.trim().is_empty()
+            || topic.contains(['#', '+', '\0'])
+            || topic.len() > usize::from(u16::MAX))
+    {
+        errors.push(ValidationError {
+            what: crate::error::E_CONFIG_INVALID.into(),
+            detail: format!("display '{display}' input_lock_topic requires shared scope, a valid MQTT topic name, and an MQTT broker"),
         });
     }
 }
@@ -3073,6 +3106,28 @@ gracee_period = "60s"
     }
 
     // (dead test functions removed — the validated fields no longer exist)
+
+    #[test]
+    fn input_lock_rejects_private_scope_and_unrecognized_read_code() {
+        let cfg = |scope, extra| {
+            format!(
+                "config_version = 1\n[displays.panel]\ncontrollers = ['ddcci']\nblank_mode = 'brightness_zero'\nscope = '{scope}'\ninput_lock = 16\n{extra}"
+            )
+        };
+        for (scope, extra) in [("private", ""), ("shared", "shared_input_code = 15")] {
+            let errors = validate_str(&cfg(scope, extra));
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.detail.contains("input_lock")),
+                "invalid input_lock must be rejected for {scope}: {errors:?}"
+            );
+        }
+        assert!(
+            load_str_strict(&cfg("shared", "shared_input_code = 16")).is_ok(),
+            "valid input_lock must load in strict mode"
+        );
+    }
 
     #[test]
     fn kvm_shared_displays_may_reuse_input_codes() {
@@ -4455,6 +4510,8 @@ gracee_period = "60s"
             shared_input_code: None,
             shared_input_write_code: None,
             shared_peer_input_code: None,
+            input_lock: None,
+            input_lock_topic: None,
             shared_peer_input_write_code: None,
             hooks: crate::config::HookSlots::default(),
             blank_mode: None,
@@ -5305,6 +5362,8 @@ password = "test-pass"
                     shared_input_code: None,
                     shared_input_write_code: None,
                     shared_peer_input_code: None,
+                    input_lock: None,
+                    input_lock_topic: None,
                     shared_peer_input_write_code: None,
                     hooks: crate::config::HookSlots::default(),
                     blank_mode: Some(BlankMode::PowerOff),
@@ -5375,6 +5434,8 @@ password = "test-pass"
                     shared_input_code: None,
                     shared_input_write_code: None,
                     shared_peer_input_code: None,
+                    input_lock: None,
+                    input_lock_topic: None,
                     shared_peer_input_write_code: None,
                     hooks: crate::config::HookSlots::default(),
                     blank_mode: Some(BlankMode::PowerOff),
@@ -5524,6 +5585,8 @@ password = "test-pass"
             shared_input_code: None,
             shared_input_write_code: None,
             shared_peer_input_code: None,
+            input_lock: None,
+            input_lock_topic: None,
             shared_peer_input_write_code: None,
             hooks: crate::config::HookSlots::default(),
             degraded_mode: None,
@@ -6626,6 +6689,8 @@ kind = "power_off"
             shared_input_code: None,
             shared_input_write_code: None,
             shared_peer_input_code: None,
+            input_lock: None,
+            input_lock_topic: None,
             shared_peer_input_write_code: None,
             hooks: crate::config::HookSlots::default(),
             degraded_mode: None,
@@ -8657,6 +8722,8 @@ availability_payload_offline = "down"
                     scope: crate::config::DisplayScope::Shared,
                     shared_input_code: Some(15),
                     shared_peer_input_code: Some(16),
+                    input_lock: None,
+                    input_lock_topic: None,
                     blank_mode: Some(BlankMode::PowerOff),
                     ..base_display_cfg()
                 },

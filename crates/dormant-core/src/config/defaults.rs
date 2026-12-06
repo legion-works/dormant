@@ -7,6 +7,9 @@
 
 use std::time::Duration;
 
+/// Minimum time between attempts to reclaim a locked input.
+pub const INPUT_LOCK_RETRY: Duration = Duration::from_secs(10);
+
 /// How long the daemon waits after startup before beginning any blank/wake
 /// actions (allows sensors to stabilise).
 pub const STARTUP_HOLDOFF: Duration = Duration::from_secs(30);

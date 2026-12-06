@@ -1800,6 +1800,7 @@ pub fn event_records(cfg: &Config, event: &DaemonEvent, instance: &str) -> Vec<P
         // already have their own diagnostic surfaces.
         DaemonEvent::Subscribed
         | DaemonEvent::ConfigReloaded
+        | DaemonEvent::InputLockChanged
         | DaemonEvent::OperationsChanged { .. }
         | DaemonEvent::WakeRetry { .. }
         | DaemonEvent::WearSnapshot { .. }
@@ -2019,6 +2020,8 @@ mod tests {
                 shared_input_code: None,
                 shared_input_write_code: None,
                 shared_peer_input_code: None,
+                input_lock: None,
+                input_lock_topic: None,
                 shared_peer_input_write_code: None,
                 hooks: dormant_core::config::schema::HookSlots::default(),
                 blank_mode: Some(dormant_core::types::BlankMode::PowerOff),
@@ -3651,6 +3654,8 @@ mod async_tests {
                 shared_input_code: None,
                 shared_input_write_code: None,
                 shared_peer_input_code: None,
+                input_lock: None,
+                input_lock_topic: None,
                 shared_peer_input_write_code: None,
                 hooks: dormant_core::config::schema::HookSlots::default(),
                 blank_mode: Some(dormant_core::types::BlankMode::PowerOff),

@@ -51,6 +51,7 @@ export const DAEMON_EVENT_TAGS = [
   "display_phase",
   "pause_changed",
   "config_reloaded",
+  "input_lock_changed",
   "wake_retry",
   "config_reload_rejected",
   "wear_snapshot",
@@ -274,6 +275,8 @@ export interface DaemonIdentity {
  * `pending_reload` is `Option<String>` → null or string.
  */
 export interface KvmStatus {
+  input_locks?: Record<string, number>;
+  input_lock_defaults?: Record<string, number>;
   keymap: { claim_hotkey?: string };
   switch_capable_displays: string[];
   activity_following: boolean;
@@ -303,6 +306,7 @@ export type DaemonEvent =
   | DisplayPhaseEvent
   | PauseChangedEvent
   | ConfigReloadedEvent
+  | { event: "input_lock_changed" }
   | ConfigReloadRejectedEvent
   | WakeRetryEvent
   | WearSnapshotEvent
@@ -609,6 +613,7 @@ export interface WearConfig {
  * owner-mediated claim protocol (Task 16).
  */
 export interface CoordinationConfig {
+  input_lock_retry?: string;
   poll_interval?: string;
   state_poll_interval?: string;
   loss_confirmations?: number;
@@ -806,6 +811,8 @@ export interface DisplayConfig {
   shared_input_code?: number;
   shared_input_write_code?: number;
   shared_peer_input_code?: number;
+  input_lock?: number;
+  input_lock_topic?: string;
   shared_peer_input_write_code?: number;
   hooks?: HookSlots;
   blank_mode?: BlankMode;

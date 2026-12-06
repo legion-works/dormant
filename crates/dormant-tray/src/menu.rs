@@ -103,6 +103,10 @@ pub enum Action {
     },
     /// Write the local input code to switch a shared display to this machine.
     SwitchToLocal(String),
+    /// Lock a shared display to its default input read code.
+    LockInput(String, u8),
+    /// Remove the lock from a shared display.
+    UnlockInput(String),
     /// Quit the tray.
     Quit,
 }
@@ -117,6 +121,7 @@ fn glyph_for(action: &Action) -> Glyph {
         Action::Resume => Glyph::Play,
         Action::BlankAll | Action::BlankOne(_) => Glyph::DisplayOff,
         Action::WakeAll | Action::WakeOne(_) | Action::SwitchToLocal(_) => Glyph::DisplayOn,
+        Action::LockInput(_, _) | Action::UnlockInput(_) => Glyph::Info,
         Action::OpenWebUi { .. } => Glyph::Web,
         Action::Quit => Glyph::Exit,
     }
@@ -330,6 +335,30 @@ pub fn build_menu(
                     icon: glyph_for(&Action::SwitchToLocal(id.clone())),
                     action: Action::SwitchToLocal(id.clone()),
                 });
+                if let Some(kvm) = snapshot.and_then(|snap| snap.kvm.as_ref()) {
+                    let display = dormant_core::types::DisplayId(id.clone());
+                    let toggle = if let Some(code) = kvm.input_locks.get(&display) {
+                        Some((
+                            format!("Unlock input {code}"),
+                            Action::UnlockInput(id.clone()),
+                        ))
+                    } else {
+                        kvm.input_lock_defaults.get(&display).map(|&code| {
+                            (
+                                format!("Lock input to {code}"),
+                                Action::LockInput(id.clone(), code),
+                            )
+                        })
+                    };
+                    if let Some((label, action)) = toggle {
+                        sub_entries.push(MenuEntry::Action {
+                            label,
+                            enabled: !unreachable,
+                            icon: glyph_for(&action),
+                            action,
+                        });
+                    }
+                }
             }
 
             // Submenu shell stays openable regardless of reachability

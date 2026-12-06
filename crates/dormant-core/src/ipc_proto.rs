@@ -156,6 +156,19 @@ pub enum IpcRequest {
         #[serde(default, skip_serializing_if = "is_false")]
         force: bool,
     },
+    /// Lock a shared display to a panel input read code.
+    Lock {
+        /// Shared display ID.
+        display: String,
+        /// Use the configured default when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<u8>,
+    },
+    /// Remove the input lock for a shared display.
+    Unlock {
+        /// Shared display ID.
+        display: String,
+    },
     /// Start the explicit active-sampling consent flow.
     WearSamplingEnable,
     /// Fetch the current active-sampling consent-flow status.

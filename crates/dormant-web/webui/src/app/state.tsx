@@ -460,6 +460,9 @@ export function LiveStateProvider({ children }: { children: ReactNode }) {
         void refresh();
         void refreshWear();
       }
+      if (tag === "input_lock_changed") {
+        void refresh();
+      }
 
       // issue #184: push-driven operations state — replace the removed 1 Hz poll.
       // Both WS frames and HTTP responses commit through the same seq counter.

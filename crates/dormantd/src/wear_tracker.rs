@@ -2076,6 +2076,8 @@ mod tests {
             shared_input_code: None,
             shared_input_write_code: None,
             shared_peer_input_code: None,
+            input_lock: None,
+            input_lock_topic: None,
             shared_peer_input_write_code: None,
             hooks: dormant_core::config::HookSlots::default(),
             controllers: controllers.iter().map(|s| (*s).to_string()).collect(),

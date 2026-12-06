@@ -29,6 +29,8 @@ pub struct OwnershipFlapPolicy {
 /// panel state.
 #[derive(Debug, Clone)]
 pub struct InputObservation<'a> {
+    /// Hold a new ownership gain until the rules engine handles soft blanking.
+    pub refuse_gain: bool,
     /// Raw input-source code read from the panel.
     pub observed: u8,
     /// Configured aliases used to classify [`Self::observed`].
@@ -148,6 +150,8 @@ enum InputReadInterruption {
 pub struct CoordRecord {
     /// Whether this instance may currently control the display.
     pub owned: bool,
+    /// A physical gain awaits its no-wake transition in the rules engine.
+    refused_gain: RefusedGain,
     /// Whether any input-source read has succeeded since this record was seeded.
     pub has_successful_input_read: bool,
     /// Last successfully observed input-source code.
@@ -181,10 +185,18 @@ pub struct CoordRecord {
     pub transition_times: VecDeque<Instant>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RefusedGain {
+    #[default]
+    None,
+    Pending,
+}
+
 impl CoordRecord {
     fn seeded() -> Self {
         Self {
             owned: false,
+            refused_gain: RefusedGain::None,
             has_successful_input_read: false,
             input_code: None,
             panel_state: None,
@@ -400,6 +412,7 @@ impl CoordinationHandle {
         self.record_input_observation_at(
             display,
             InputObservation {
+                refuse_gain: false,
                 observed,
                 aliases,
                 panel_state,
@@ -462,6 +475,7 @@ impl CoordinationHandle {
         };
         let mut outcome = InputObservationOutcome::default();
         let is_input_read = observation.is_some();
+        let refuse_gain = observation.as_ref().is_some_and(|input| input.refuse_gain);
         // The token is internal debounce state only; missing input evidence
         // must never update readback telemetry or produce a raw-code event.
         let (observed, classification, panel_state) =
@@ -541,6 +555,7 @@ impl CoordinationHandle {
                 let threshold = confirmations.max(1);
                 if record.pending_transition_count >= threshold {
                     record.owned = false;
+                    record.refused_gain = RefusedGain::None;
                     record.peer_seen_while_owned = PeerSighting::NotSeen;
                     record.return_confirm_count = 0;
                     record.pending_transition_count = 0;
@@ -554,10 +569,19 @@ impl CoordinationHandle {
 
         if is_input_read && outcome.committed_prior_owned.is_some() {
             record_flap_transition(record, &mut outcome, policy, now, prior_owned);
+            if !record.owned {
+                record.refused_gain = RefusedGain::None;
+            }
         }
 
         if is_input_read {
             record_success_state(record, observed, panel_state);
+        }
+        if refuse_gain
+            && record.owned
+            && (outcome.observed_return || outcome.committed_prior_owned == Some(false))
+        {
+            record.refused_gain = RefusedGain::Pending;
         }
         outcome
     }
@@ -622,6 +646,7 @@ impl CoordinationHandle {
         let mut records = self.records.write().unwrap_or_else(PoisonError::into_inner);
         if let Some(record) = records.get_mut(display) {
             record.owned = true;
+            record.refused_gain = RefusedGain::None;
             record.contested = false;
             record.transition_times.clear();
             record.last_raw_change = None;
@@ -637,6 +662,13 @@ impl CoordinationHandle {
             // same code correctly sees "no change" rather than a disagreement.
             record.last_observed_code = Some(verified_code);
         }
+    }
+
+    pub(crate) fn accept_refused_gain(&self, display: &DisplayId) -> bool {
+        let mut records = self.records.write().unwrap_or_else(PoisonError::into_inner);
+        records.get_mut(display).is_some_and(|record| {
+            record.owned && std::mem::take(&mut record.refused_gain) == RefusedGain::Pending
+        })
     }
 
     /// Reconcile shared displays after reload without resetting surviving records.
@@ -714,7 +746,7 @@ impl OwnershipGate for CoordinationGate {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(display)
-            .is_none_or(|record| record.owned)
+            .is_none_or(|record| record.owned && record.refused_gain == RefusedGain::None)
     }
 }
 
@@ -766,6 +798,7 @@ mod tests {
         handle.record_input_observation_at(
             display,
             InputObservation {
+                refuse_gain: false,
                 observed,
                 aliases,
                 panel_state: None,

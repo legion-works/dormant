@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::direct_switch::DirectSwitchHandle;
+use crate::direct_switch::{DirectSwitchHandle, SwitchReason};
 
 /// Bounded timeout on the in-process presence-confirmed query that gates
 /// `on_observed_gain`. The answer is a near-instant lookup on the rules
@@ -301,10 +301,19 @@ async fn poll_once(
                     log.unlogged_reads = 0;
                     log.last_logged = Some(now);
                 }
+                if let Some(ds) = &deps.direct_switch {
+                    ds.input_locks.clear_loss(&display_id);
+                }
                 continue; // `for` loop — skip the rest of this display's tick
             }
 
             let before = deps.state.snapshot();
+            let refuse_gain = deps.direct_switch.as_ref().is_some_and(|ds| {
+                ds.input_locks
+                    .code(&config, &display_id)
+                    .is_some_and(|code| code != expected)
+                    && !ds.input_locks.operator_pull_active(&display_id)
+            });
             let outcome = if panel_mismatch {
                 deps.state.record_panel_mismatch_at(
                     &display_id,
@@ -315,6 +324,7 @@ async fn poll_once(
                 deps.state.record_input_observation_at(
                     &display_id,
                     InputObservation {
+                        refuse_gain,
                         observed,
                         aliases: &aliases,
                         panel_state,
@@ -406,18 +416,33 @@ async fn poll_once(
                     observed,
                 );
             }
+            let owned = !panel_mismatch && matches!(classification, InputSourceObservation::Local);
+            let gain = outcome.committed_prior_owned == Some(false);
+            let refused = owned
+                && !outcome.entered_contested
+                && refuse_gain
+                && (gain || outcome.observed_return);
+            if refused && let Some(ds) = &deps.direct_switch {
+                pending_observed_gain.remove(&display_id);
+                ds.input_locks.refuse_arrival(&display_id, Instant::now());
+                let _ = deps
+                    .ctl_tx
+                    .send(ControlMsg::InputLockRefuseArrival(display_id.clone()))
+                    .await;
+                tracing::info!(event = "input_lock_refused_arrival", display = %display_id);
+            }
             if let Some(previous_owned) = outcome.committed_prior_owned {
-                let owned = !panel_mismatch
-                    && matches!(aliases.classify(observed), InputSourceObservation::Local);
                 tracing::info!(event = "coord_ownership_changed", display = %display_id, previous_owned, owned);
                 // Feed ownership to the rules engine first so it wakes the
                 // display before consumers see the event.
-                let _ = deps
-                    .ctl_tx
-                    .send(ControlMsg::OwnershipPoll {
-                        display: display_id.clone(),
-                    })
-                    .await;
+                if !refused {
+                    let _ = deps
+                        .ctl_tx
+                        .send(ControlMsg::OwnershipPoll {
+                            display: display_id.clone(),
+                        })
+                        .await;
+                }
                 // Emit ownership event for debounced poll transition.
                 let _ = deps
                     .ctl_tx
@@ -441,7 +466,7 @@ async fn poll_once(
                         // trigger.
                         pending_observed_gain.remove(&display_id);
                         ds.notify_observed_loss(&display_id).await;
-                    } else if owned {
+                    } else if owned && !refused {
                         // Committed ownership gain — gate the post-hoc hook
                         // on confirmed presence when the display opts in
                         // (default true; a panel hunting inputs overnight
@@ -459,7 +484,7 @@ async fn poll_once(
             }
             if outcome.observed_return {
                 tracing::info!(event = "coord_ownership_returned", display = %display_id, observed);
-                if let Some(ref ds) = deps.direct_switch {
+                if !refused && let Some(ref ds) = deps.direct_switch {
                     fire_observed_gain_with_presence_gate(
                         deps,
                         &config,
@@ -470,6 +495,16 @@ async fn poll_once(
                     .await;
                 }
             }
+            update_input_lock(
+                deps,
+                &config,
+                &display_id,
+                expected,
+                (!panel_mismatch).then_some(observed),
+                owned,
+                outcome.committed_prior_owned == Some(true),
+            )
+            .await;
         } else {
             let (kind, error) = match input {
                 Err(error) if error == dormant_displays::vcp_ops::INPUT_SOURCE_SKIPPED => {
@@ -482,6 +517,9 @@ async fn poll_once(
                 Ok(Some(_)) => unreachable!("successful readback handled above"),
             };
             deps.state.record_failure(&display_id);
+            if let Some(ds) = &deps.direct_switch {
+                ds.input_locks.clear_loss(&display_id);
+            }
             let failures = deps
                 .state
                 .snapshot()
@@ -519,6 +557,55 @@ async fn poll_once(
 
 /// Look up the per-display knob, query confirmed presence, and either fire
 /// the hook immediately, defer to a later poll tick, or fail open.
+async fn update_input_lock(
+    deps: &CoordinationPollDeps,
+    cfg: &Config,
+    display: &DisplayId,
+    local: u8,
+    observed: Option<u8>,
+    local_selected: bool,
+    confirmed_loss: bool,
+) {
+    let Some(ds) = &deps.direct_switch else {
+        return;
+    };
+    let locks = &ds.input_locks;
+    let snapshot = deps.state.snapshot();
+    let Some(record) = snapshot.get(display) else {
+        return;
+    };
+    let Some(observed) = observed.filter(|_| !record.contested) else {
+        locks.clear_loss(display);
+        if record.contested || !record.owned {
+            locks.clear_refusal(display);
+        }
+        return;
+    };
+    let now = Instant::now();
+    if local_selected && record.owned {
+        if locks.wake_after_refusal(display, now) {
+            let _ = deps
+                .ctl_tx
+                .send(ControlMsg::InputWake(display.clone()))
+                .await;
+        }
+    } else if !record.owned {
+        locks.clear_refusal(display);
+    }
+    if locks.code(cfg, display) != Some(local) || local_selected {
+        locks.clear_loss(display);
+    } else if !record.owned
+        && !locks.operator_pull_active(display)
+        && locks.should_reclaim(cfg, display, observed, confirmed_loss, now)
+    {
+        let display_id = display;
+        tracing::info!(event = "input_lock_enforced", display = %display_id, input = local);
+        let _ = ds
+            .pull(display.clone(), SwitchReason::InputLock, false)
+            .await;
+    }
+}
+
 async fn fire_observed_gain_with_presence_gate(
     deps: &CoordinationPollDeps,
     config: &Config,
@@ -618,6 +705,15 @@ async fn drain_pending_observed_gain(
             continue;
         }
         if !dc.hooks.observed_gain_requires_presence {
+            pending_observed_gain.remove(&display_id);
+            continue;
+        }
+        if deps.direct_switch.as_ref().is_some_and(|ds| {
+            ds.input_locks
+                .code(config, &display_id)
+                .is_some_and(|code| Some(code) != dc.shared_input_code)
+                && !ds.input_locks.operator_pull_active(&display_id)
+        }) {
             pending_observed_gain.remove(&display_id);
             continue;
         }
@@ -950,6 +1046,8 @@ mod tests {
                 shared_input_code: Some(0x11),
                 shared_input_write_code: None,
                 shared_peer_input_code: Some(0x12),
+                input_lock: None,
+                input_lock_topic: None,
                 shared_peer_input_write_code: None,
                 blank_mode: None,
                 degraded_mode: None,
@@ -2516,6 +2614,198 @@ mod tests {
         ));
         tick().await; // fourth tick: already not owned, no further poke
         assert!(ctl_rx.try_recv().is_err());
+        cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn input_lock_holder_pulls_only_after_fresh_input() {
+        let mut cfg = config_with_input_lock(0x11);
+        cfg.coordination.input_lock_retry = Duration::from_secs(60);
+        cfg.displays.get_mut("shared").unwrap().hooks.before_acquire = vec![hook_action("acquire")];
+        let sink = Arc::new(ScriptedSink::with_inputs(
+            [0x12; 16].map(|code| Ok(Some(code))),
+        ));
+        let ((_config, _executors, state, cancel), handle, calls) =
+            hooked_poller(cfg, Arc::clone(&sink));
+        let (activity, rx) = crate::idle_observation::idle_observation_channel();
+        handle.set_lock_activity_source(rx);
+        mark_shared_owned(&state);
+        for _ in 0..2 {
+            tick().await;
+        }
+        sample_input(&activity);
+        assert_eq!(
+            *sink.writes.lock().unwrap(),
+            0,
+            "wait for loss confirmation"
+        );
+        for _ in 0..3 {
+            tick().await;
+        }
+        assert_eq!(
+            *sink.writes.lock().unwrap(),
+            0,
+            "input before the confirmed move must not reclaim the panel"
+        );
+        sample_input(&activity);
+        tick().await;
+        assert_eq!(
+            *sink.writes.lock().unwrap(),
+            1,
+            "fresh local input after the confirmed move must pull back to the locked input"
+        );
+        tick().await;
+        assert_eq!(
+            *sink.writes.lock().unwrap(),
+            1,
+            "one input edge must not cause repeated writes"
+        );
+        for _ in 0..3 {
+            tick().await;
+        }
+        tokio::time::advance(Duration::from_millis(1)).await;
+        sample_input(&activity);
+        tick().await;
+        assert_eq!(
+            *sink.writes.lock().unwrap(),
+            1,
+            "a second confirmed loss with fresh input must honor the retry interval"
+        );
+        assert_eq!(*calls.lock().unwrap(), ["acquire"]);
+        cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn input_lock_no_pull_when_unlocked_unavailable_or_contested() {
+        for case in ["unlocked", "unavailable", "contested"] {
+            let mut cfg = if case == "unlocked" {
+                config()
+            } else {
+                config_with_input_lock(0x11)
+            };
+            cfg.coordination.loss_confirmations = 1;
+            let mut inputs = [0x12; 6];
+            if case == "contested" {
+                cfg.coordination.flap_threshold = 2;
+                inputs[1] = 0x11;
+            }
+            let sink = Arc::new(ScriptedSink::with_inputs(inputs.map(|code| Ok(Some(code)))));
+            let ((_cfg, _executors, state, cancel), handle, _hooks) =
+                hooked_poller(cfg, sink.clone());
+            mark_shared_owned(&state);
+            let (activity, rx) = crate::idle_observation::idle_observation_channel();
+            handle.set_lock_activity_source(rx);
+            for _ in 0..3 {
+                tick().await;
+            }
+            if case == "contested" {
+                assert!(state.snapshot()[&DisplayId("shared".into())].contested);
+            }
+            if case != "unavailable" {
+                tokio::time::advance(Duration::from_millis(1)).await;
+                sample_input(&activity);
+            }
+            tick().await;
+            assert_eq!(*sink.writes.lock().unwrap(), 0, "must not pull when {case}");
+            cancel.cancel();
+        }
+    }
+
+    fn sample_input(tx: &crate::idle_observation::IdleObservationTx) {
+        let now = tokio::time::Instant::now().into_std();
+        tx.send_replace(crate::idle_observation::IdleObservation {
+            last_activity: Some(now),
+            observed_at: now,
+            available: true,
+        });
+    }
+
+    fn config_with_input_lock(code: u8) -> Config {
+        let mut value = serde_json::to_value(config()).unwrap();
+        value["displays"]["shared"]["input_lock"] = serde_json::json!(code);
+        value["displays"]["shared"]["shared_peer_input_write_code"] = serde_json::json!(0x12);
+        value["displays"]["shared"]["blank_mode"] = serde_json::json!("brightness_zero");
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn input_lock_non_holder_refuses_unrequested_arrival() {
+        let mut cfg = config_with_input_lock(0x12);
+        let hooks = &mut cfg.displays.get_mut("shared").unwrap().hooks;
+        hooks.observed_gain_requires_presence = false;
+        hooks.on_observed_gain = vec![hook_action("gain")];
+        hooks.after_acquire = vec![hook_action("acquire")];
+        let sink = Arc::new(ScriptedSink::with_inputs(
+            [0x11; 3].map(|code| Ok(Some(code))),
+        ));
+        let ((_config, _executors, mut ctl, _state, cancel), handle, calls) =
+            hooked_poller_with_ctl_rx(cfg, Arc::clone(&sink));
+        let (activity, rx) = crate::idle_observation::idle_observation_channel();
+        handle.set_lock_activity_source(rx);
+        for _ in 0..3 {
+            tick().await;
+        }
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "unrequested arrival must not run the observed gain hook"
+        );
+        let messages: Vec<_> = std::iter::from_fn(|| ctl.try_recv().ok()).collect();
+        assert!(
+            messages
+                .iter()
+                .any(|msg| matches!(msg, ControlMsg::InputLockRefuseArrival(_))),
+            "unrequested arrival must dispatch soft blank"
+        );
+        assert!(
+            !messages.iter().any(|msg| matches!(
+                msg,
+                ControlMsg::OwnershipPoll { .. } | ControlMsg::InputWake(_)
+            )),
+            "unrequested arrival must not request wake"
+        );
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        sample_input(&activity);
+        tick().await;
+        assert!(
+            std::iter::from_fn(|| ctl.try_recv().ok())
+                .any(|msg| matches!(msg, ControlMsg::InputWake(_))),
+            "real local input after refusal must dispatch a normal wake"
+        );
+
+        assert_eq!(
+            handle
+                .pull(DisplayId("shared".into()), SwitchReason::Cli, true)
+                .await,
+            SwitchOutcome::Switched
+        );
+        assert_eq!(*calls.lock().unwrap(), ["acquire"]);
+        assert!(
+            std::iter::from_fn(|| ctl.try_recv().ok())
+                .any(|msg| matches!(msg, ControlMsg::InputWake(_)))
+        );
+        cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn input_lock_refuses_push_away_but_allows_switch_to_lock() {
+        let display = DisplayId("shared".into());
+        let sink = Arc::new(ScriptedSink::default());
+        let ((cfg_tx, _exec, _state, cancel), handle, _calls) =
+            hooked_poller(config_with_input_lock(0x11), Arc::clone(&sink));
+        let result = handle.push(display.clone(), SwitchReason::Cli, true).await;
+        assert_eq!(
+            *sink.writes.lock().unwrap(),
+            0,
+            "locked push to the non-holder must not write: {result:?}"
+        );
+        assert!(format!("{result:?}").contains("locked to input 17"));
+        cfg_tx.send_replace(Arc::new(config_with_input_lock(0x12)));
+        assert_eq!(
+            handle.push(display, SwitchReason::Cli, true).await,
+            SwitchOutcome::Switched
+        );
+        assert_eq!(*sink.writes.lock().unwrap(), 1);
         cancel.cancel();
     }
 

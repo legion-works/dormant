@@ -124,6 +124,8 @@ pub enum Input {
     /// `Active` and `Grace` phases this skips grace and enters the ladder
     /// directly (operator-initiated, not a sensor edge).
     SoftBlank,
+    /// Accept physical ownership without wake, and enter one soft stage.
+    InputLockRefuseArrival,
     /// A stage-dwell timer has fired — advance to the next ladder rung.
     ///
     /// Distinct from [`Input::Tick`] so stale ticks from a prior stage
@@ -289,6 +291,7 @@ pub struct DisplayStateMachine {
     /// display in a vacant room; cleared by the engine when the hold expires
     /// or presence returns.  See issue #125.
     input_wake_hold_active: bool,
+    input_lock_single_stage: bool,
     /// Reserved for M2 auto-cycling; not consumed by any M1 transition.
     #[allow(dead_code)]
     pending_reblank: bool,
@@ -341,6 +344,7 @@ impl DisplayStateMachine {
             user_idle: false,
             grace_frozen_remaining: None,
             input_wake_hold_active: false,
+            input_lock_single_stage: false,
             scheduled_stage_deadline: None,
         }
     }
@@ -384,6 +388,7 @@ impl DisplayStateMachine {
             user_idle: false,
             grace_frozen_remaining: None,
             input_wake_hold_active: false,
+            input_lock_single_stage: false,
             scheduled_stage_deadline: None,
         };
 
@@ -416,6 +421,7 @@ impl DisplayStateMachine {
     #[allow(clippy::too_many_lines, clippy::match_same_arms)]
     pub fn step(&mut self, input: Input, now: Tick) -> Vec<Effect> {
         let result = match (&self.phase, input) {
+            (_, Input::InputLockRefuseArrival) => self.refuse_input_arrival(now),
             // ── Active ──────────────────────────────────────────────────────
             // Zone becomes absent → start grace countdown (pre-frozen if
             // inhibitor or pause is already active).
@@ -721,7 +727,7 @@ impl DisplayStateMachine {
                 } else {
                     // Blank failed.
                     self.pending_wake = false;
-                    if self.zone_present == Some(false) {
+                    if self.zone_present == Some(false) && !self.input_lock_single_stage {
                         // Zone is still absent — re-enter Grace directly so
                         // the retry chain has a driver.  No external edge
                         // required.
@@ -1448,6 +1454,7 @@ impl DisplayStateMachine {
         self.stage_dwell_frozen_remaining = None;
         self.scheduled_stage_deadline = None;
         self.current_stage = None;
+        let refused = std::mem::take(&mut self.input_lock_single_stage);
         let from = self.phase_name();
         self.phase = Phase::Active;
         let mut effects = vec![Effect::LogTransition {
@@ -1459,7 +1466,7 @@ impl DisplayStateMachine {
         // input-wake hold is active (issue #125: hold input-woken displays
         // awake so the operator can type without a blank → type → wake →
         // re-blank loop every grace period).
-        if self.zone_present == Some(false) && !self.input_wake_hold_active {
+        if self.zone_present == Some(false) && !self.input_wake_hold_active && !refused {
             effects.append(&mut self.enter_grace(
                 now,
                 if self.user_idle {
@@ -1550,6 +1557,23 @@ impl DisplayStateMachine {
 
     // ── Ladder stage helpers ──────────────────────────────────────────────
 
+    fn refuse_input_arrival(&mut self, now: Tick) -> Vec<Effect> {
+        self.owned = true;
+        let Some(idx) = self
+            .ladder
+            .iter()
+            .position(|stage| stage.kind != StageKind::Controller(BlankMode::PowerOff))
+        else {
+            return Vec::new();
+        };
+        self.grace_frozen_remaining = None;
+        self.stage_dwell_frozen_remaining = None;
+        self.scheduled_stage_deadline = None;
+        self.pending_wake = false;
+        self.input_lock_single_stage = true;
+        self.enter_ladder_stage(idx, now, "input_lock_refused_arrival")
+    }
+
     /// Enter a specific ladder stage.  Bumps `stage_gen`, sets
     /// `current_stage`, and emits the stage's entry effect — `ShowRender`
     /// for render stages, `IssueBlank` via [`Self::issue_blank_for_mode`]
@@ -1632,6 +1656,9 @@ impl DisplayStateMachine {
     /// Advance to the next NON-render stage, skipping all intervening render
     /// stages. Used after a terminal render failure.
     fn advance_to_next_controller(&mut self, now: Tick, cause: &'static str) -> Vec<Effect> {
+        if self.input_lock_single_stage {
+            return self.teardown_render(now, cause);
+        }
         let start = self.current_stage.map_or(0, |i| i + 1);
         for idx in start..self.ladder.len() {
             if !self.ladder[idx].kind.is_render() {
@@ -1652,6 +1679,9 @@ impl DisplayStateMachine {
 
     /// Schedule a stage-tick for the current stage if it has a dwell.
     fn schedule_stage_tick(&mut self, now: Tick) -> Vec<Effect> {
+        if self.input_lock_single_stage {
+            return vec![];
+        }
         let Some(idx) = self.current_stage else {
             return vec![];
         };
@@ -1757,6 +1787,53 @@ mod tests {
             kind: StageKind::Controller(mode),
             dwell: Some(dwell),
         }
+    }
+
+    #[test]
+    fn input_lock_refusal_uses_one_soft_stage_and_accepts_input_wake() {
+        let mut machine = sm_with_ladder(
+            100,
+            vec![
+                controller_stage_dwell(BlankMode::BrightnessZero, Duration::from_secs(1)),
+                controller_stage(BlankMode::PowerOff),
+            ],
+        );
+        let _ = machine.step(Input::OwnershipChanged(false), t(1));
+        let blank = machine.step(Input::InputLockRefuseArrival, t(2));
+        let generation = blank
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::IssueBlank {
+                    r#gen,
+                    mode: BlankMode::BrightnessZero,
+                } => Some(*r#gen),
+                _ => None,
+            })
+            .expect("refusal must blank with the first soft mode");
+        assert!(
+            !blank
+                .iter()
+                .any(|effect| matches!(effect, Effect::IssueWake { .. }))
+        );
+        let result = machine.step(
+            Input::BlankResult {
+                r#gen: generation,
+                result: Ok(()),
+            },
+            t(3),
+        );
+        assert!(
+            !result
+                .iter()
+                .any(|effect| matches!(effect, Effect::ScheduleStageTickAt { .. })),
+            "refusal must never escalate to hardware power-off"
+        );
+        let wake = machine.step(Input::InputWake, t(4));
+        assert!(
+            wake.iter()
+                .any(|effect| matches!(effect, Effect::IssueWake { .. })),
+            "real input must wake a refused arrival normally"
+        );
     }
 
     /// Build a render stage.

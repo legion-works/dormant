@@ -74,6 +74,7 @@ fn fmt_event(event: &DaemonEvent) -> String {
             )
         }
         DaemonEvent::ConfigReloaded => "config reloaded".to_string(),
+        DaemonEvent::InputLockChanged => "input lock changed".to_string(),
         DaemonEvent::WakeRetry { display, attempt } => {
             format!("display {display}: wake retry #{attempt}")
         }

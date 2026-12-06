@@ -1469,6 +1469,10 @@ pub struct ScreensaverConfig {
     #[serde(default = "default_screensaver_audio")]
     pub audio: bool,
 
+    /// Cache screen-size copies of oversized still images. The default is on.
+    #[serde(default = "default_screensaver_prescale_images")]
+    pub prescale_images: bool,
+
     /// Ordered list of media sources (files or URLs).
     #[serde(default)]
     pub source: Vec<ScreensaverSource>,
@@ -2167,6 +2171,9 @@ fn default_trigger() -> String {
 }
 fn default_screensaver_audio() -> bool {
     defaults::SCREENSAVER_AUDIO
+}
+fn default_screensaver_prescale_images() -> bool {
+    defaults::SCREENSAVER_PRESCALE_IMAGES
 }
 fn default_screensaver_wear_temperature() -> f64 {
     defaults::SCREENSAVER_WEAR_TEMPERATURE

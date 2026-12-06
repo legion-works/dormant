@@ -1817,7 +1817,9 @@ fn run_luma_scan_jobs(jobs: Vec<LumaScanJob>, token: &CancellationToken) {
 
 #[cfg(feature = "render")]
 fn run_luma_scan_job(job: LumaScanJob, token: &CancellationToken) {
-    let result = job.cache.scan_path(&job.path);
+    let result = job
+        .cache
+        .scan_path_with_copies(&job.path, job.screen_copies.as_ref());
     if token.is_cancelled() {
         return;
     }
@@ -6526,6 +6528,15 @@ fn build_render_sinks_with_context(
         {
             dc.screensaver.as_ref().map(|ss| {
                 let items = playlist::build_playlist(&ss.source, Some(context.seed));
+                let screen_copies =
+                    if ss.prescale_images && ss.scale_mode.as_deref() != Some("center") {
+                        dc.output
+                            .as_deref()
+                            .and_then(dormant_displays::connector_panel::largest_mode)
+                            .and_then(dormant_render::prescale::ScreenCopies::for_output)
+                    } else {
+                        None
+                    };
                 for item in &items {
                     if let Some(tag) = item.wear_tag {
                         if let Ok(mut catalog) = context.luma_catalog.write() {
@@ -6543,6 +6554,7 @@ fn build_render_sinks_with_context(
                                 path,
                                 cache: context.luma_cache.clone(),
                                 catalog: context.luma_catalog.clone(),
+                                screen_copies: screen_copies.clone(),
                             });
                         }
                     }
@@ -6589,6 +6601,7 @@ fn build_render_sinks_with_context(
                     transition_duration,
                     heat_snapshots: context.heat_snapshots.clone(),
                     luma_catalog: context.luma_catalog.clone(),
+                    screen_copies,
                     seed: context.seed,
                     wear_temperature: ss.wear_temperature,
                     shift_heat_bias: ss.shift_heat_bias,
@@ -6757,10 +6770,15 @@ fn spawn_generation(
     let mut producer_handles = Vec::new();
 
     #[cfg(feature = "render")]
-    if !assembly.scan_jobs.is_empty() {
+    if !assembly.render_sinks.is_empty() {
         let token = producer_token.clone();
         let jobs = assembly.scan_jobs;
         producer_handles.push(tokio::task::spawn_blocking(move || {
+            if !token.is_cancelled()
+                && let Err(error) = dormant_render::prescale::prune_screen_copies()
+            {
+                tracing::debug!(event = "screensaver_prescale_prune_failed", %error);
+            }
             run_luma_scan_jobs(jobs, &token);
         }));
     }
@@ -7667,6 +7685,7 @@ mod render_tests {
         display.screensaver = Some(ScreensaverConfig {
             trigger: "vacancy".into(),
             audio: false,
+            prescale_images: true,
             source: vec![ScreensaverSource {
                 path: Some(path.to_string_lossy().into_owned()),
                 urls: Vec::new(),
@@ -8010,6 +8029,7 @@ mod render_tests {
                     path,
                     cache: cache.clone(),
                     catalog: catalog.clone(),
+                    screen_copies: None,
                 }
             })
             .collect();
@@ -8078,6 +8098,7 @@ mod render_tests {
             path: "/missing/still.png".into(),
             cache: Arc::new(LumaCache::new()),
             catalog: catalog.clone(),
+            screen_copies: None,
         };
         let token = CancellationToken::new();
         run_luma_scan_job(job, &token);
@@ -8627,6 +8648,7 @@ mod render_tests {
                     screensaver: Some(ScreensaverConfig {
                         trigger: "vacancy".into(),
                         audio: false,
+                        prescale_images: true,
                         source: vec![ScreensaverSource {
                             path: Some("/tmp/img.png".into()),
                             urls: Vec::new(),
@@ -8797,6 +8819,7 @@ mod render_tests {
                     screensaver: Some(ScreensaverConfig {
                         trigger: "vacancy".into(),
                         audio: false,
+                        prescale_images: true,
                         source: vec![ScreensaverSource {
                             path: Some("/tmp/img.png".into()),
                             urls: Vec::new(),
@@ -8897,6 +8920,7 @@ mod render_tests {
                     screensaver: Some(ScreensaverConfig {
                         trigger: "vacancy".into(),
                         audio: false,
+                        prescale_images: true,
                         source: vec![ScreensaverSource {
                             path: Some("/tmp/img.png".into()),
                             urls: Vec::new(),
@@ -9004,6 +9028,7 @@ mod render_tests {
                     screensaver: Some(ScreensaverConfig {
                         trigger: "vacancy".into(),
                         audio: false,
+                        prescale_images: true,
                         source: vec![ScreensaverSource {
                             path: Some("/tmp/img.png".into()),
                             urls: Vec::new(),
@@ -9102,6 +9127,7 @@ mod render_tests {
                     screensaver: Some(ScreensaverConfig {
                         trigger: "vacancy".into(),
                         audio: false,
+                        prescale_images: true,
                         source: vec![ScreensaverSource {
                             path: Some("/tmp/img.png".into()),
                             urls: Vec::new(),

@@ -350,6 +350,7 @@ mod dispatch_gate_tests {
         ScreensaverConfig {
             trigger: "vacancy".into(),
             audio: false,
+            prescale_images: true,
             source: Vec::new(),
             scale_mode: None,
             transition: None,

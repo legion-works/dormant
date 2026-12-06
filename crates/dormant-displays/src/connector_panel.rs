@@ -17,6 +17,46 @@ pub fn read_at(_root: &std::path::Path, _connector: &str) -> Option<String> {
 #[must_use]
 #[cfg(target_os = "linux")]
 pub fn read_at(root: &std::path::Path, connector: &str) -> Option<String> {
+    let edid = std::fs::read(connected_at(root, connector)?.join("edid")).ok()?;
+    let identity = crate::vcp_ops::parse_edid_identity(&edid)?;
+    crate::vcp_ops::VcpDisplayInfo {
+        ident_string: String::new(),
+        manufacturer: identity.manufacturer,
+        model: identity.model,
+        serial: identity.serial,
+    }
+    .claim_identity()
+}
+
+/// Read the largest listed mode on a uniquely connected Linux DRM connector.
+#[must_use]
+pub fn largest_mode(connector: &str) -> Option<(u32, u32)> {
+    #[cfg(target_os = "linux")]
+    {
+        largest_mode_at(std::path::Path::new("/sys/class/drm"), connector)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = connector;
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn largest_mode_at(root: &std::path::Path, connector: &str) -> Option<(u32, u32)> {
+    std::fs::read_to_string(connected_at(root, connector)?.join("modes"))
+        .ok()?
+        .lines()
+        .filter_map(|line| {
+            let (width, height) = line.trim().split_once('x')?;
+            let mode = (width.parse::<u32>().ok()?, height.parse::<u32>().ok()?);
+            (mode.0 != 0 && mode.1 != 0).then_some(mode)
+        })
+        .max_by_key(|&(width, height)| (u64::from(width) * u64::from(height), width, height))
+}
+
+#[cfg(target_os = "linux")]
+fn connected_at(root: &std::path::Path, connector: &str) -> Option<std::path::PathBuf> {
     let mut connected = None;
     for entry in std::fs::read_dir(root).ok()? {
         let entry = entry.ok()?;
@@ -47,15 +87,7 @@ pub fn read_at(root: &std::path::Path, connector: &str) -> Option<String> {
             return None;
         }
     }
-    let edid = std::fs::read(connected?.join("edid")).ok()?;
-    let identity = crate::vcp_ops::parse_edid_identity(&edid)?;
-    crate::vcp_ops::VcpDisplayInfo {
-        ident_string: String::new(),
-        manufacturer: identity.manufacturer,
-        model: identity.model,
-        serial: identity.serial,
-    }
-    .claim_identity()
+    connected
 }
 
 /// Object-safe identity read without blocking the caller's async executor.
@@ -85,7 +117,7 @@ impl ConnectorPanelReader for SystemConnectorPanelReader {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::read_at;
+    use super::{largest_mode_at, read_at};
 
     fn fixture(root: &std::path::Path, card: &str, status: &str, edid: &[u8]) {
         let path = root.join(format!("{card}-HDMI-A-1"));
@@ -125,6 +157,17 @@ mod tests {
     fn absent_connector_is_unknown() {
         let root = tempfile::tempdir().unwrap();
         assert_eq!(read_at(root.path(), "HDMI-A-1"), None);
+    }
+
+    #[test]
+    fn modes_use_largest_area_and_ignore_invalid_lines() {
+        let root = tempfile::tempdir().unwrap();
+        fixture(root.path(), "card1", "connected\n", &[]);
+        let modes = root.path().join("card1-HDMI-A-1/modes");
+        std::fs::write(modes, "1920x1080\ninvalid\n3840x2160\n2560x1440\n0x9999\n").unwrap();
+        assert_eq!(largest_mode_at(root.path(), "HDMI-A-1"), Some((3840, 2160)));
+        fixture(root.path(), "card2", "connected\n", &[]);
+        assert_eq!(largest_mode_at(root.path(), "HDMI-A-1"), None);
     }
 
     #[test]

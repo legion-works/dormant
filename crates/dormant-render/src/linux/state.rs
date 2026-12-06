@@ -121,6 +121,7 @@ fn new_ordered_mpv_player(
     height: u32,
     write_fd: OwnedFd,
     luma_catalog: Option<crate::luma::LumaCatalog>,
+    screen_copies: Option<&crate::prescale::ScreenCopies>,
 ) -> Result<MpvPlayer, crate::screensaver::MpvError> {
     MpvPlayer::new_with_catalog(
         items.into_vec(),
@@ -131,6 +132,7 @@ fn new_ordered_mpv_player(
         height,
         write_fd,
         luma_catalog,
+        screen_copies,
     )
 }
 
@@ -1963,6 +1965,10 @@ impl WaylandState {
             height,
             write_fd,
             Some(settings.luma_catalog.clone()),
+            settings
+                .screen_copies
+                .as_ref()
+                .filter(|copies| copies.covers(configured_size)),
         );
         let player = match player_result {
             Ok(p) => p,

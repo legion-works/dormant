@@ -326,7 +326,11 @@ fn main() -> ExitCode {
             // global `--socket` flag), so we dispatch it directly from
             // here instead of round-tripping through `cmd_doctor::run`.
             // Every other subcommand flows through the regular `run` path.
-            if let Some(cmd_doctor::DoctorSubcommand::Exercise { display }) = subcommand.as_ref() {
+            if let Some(cmd_doctor::DoctorSubcommand::Exercise {
+                display,
+                force_unobserved,
+            }) = subcommand.as_ref()
+            {
                 let display = display.clone();
                 let rt = match tokio::runtime::Runtime::new() {
                     Ok(rt) => rt,
@@ -336,7 +340,7 @@ fn main() -> ExitCode {
                     }
                 };
                 let result = rt.block_on(async {
-                    cmd_doctor::run_exercise_with_socket(&socket_path, &display)
+                    cmd_doctor::run_exercise_with_socket(&socket_path, &display, *force_unobserved)
                 });
                 return match result {
                     Ok(cmd_doctor::DoctorOutcome::AllOk) => ExitCode::SUCCESS,

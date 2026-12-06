@@ -418,6 +418,8 @@ pub enum ControlMsg {
     Exercise {
         /// The display to exercise.
         display: DisplayId,
+        /// Let the test run before the first input observation on a shared display.
+        force_unobserved: bool,
         /// One-shot reply channel for the exercise report.
         reply: oneshot::Sender<ExerciseReport>,
     },
@@ -425,6 +427,8 @@ pub enum ControlMsg {
     ExerciseAccepted {
         /// Lease identity accepted by the daemon registry.
         operation: AcceptedOperation,
+        /// Let the test run before the first input observation on a shared display.
+        force_unobserved: bool,
         /// One-shot reply channel for the exercise report.
         reply: oneshot::Sender<ExerciseReport>,
     },
@@ -1878,8 +1882,16 @@ impl RulesEngine {
             ControlMsg::EmergencyWakeAccepted { operation, reply } => {
                 self.handle_emergency_wake(reply, Some(operation));
             }
-            ControlMsg::Exercise { display, reply } => self.handle_exercise(display, reply, None),
-            ControlMsg::ExerciseAccepted { operation, reply } => {
+            ControlMsg::Exercise {
+                display,
+                force_unobserved,
+                reply,
+            } => self.handle_exercise(display, force_unobserved, reply, None),
+            ControlMsg::ExerciseAccepted {
+                operation,
+                force_unobserved,
+                reply,
+            } => {
                 let OperationKind::Exercise(ref display) = operation.kind else {
                     let _ = reply.send(ExerciseReport {
                         display: DisplayId("unknown".into()),
@@ -1891,7 +1903,7 @@ impl RulesEngine {
                     });
                     return;
                 };
-                self.handle_exercise(display.clone(), reply, Some(operation));
+                self.handle_exercise(display.clone(), force_unobserved, reply, Some(operation));
             }
             ControlMsg::GenerationBarrier(ack) => {
                 let _ = ack.send(());
@@ -2179,6 +2191,7 @@ impl RulesEngine {
     fn handle_exercise(
         &mut self,
         target: DisplayId,
+        force_unobserved: bool,
         reply: oneshot::Sender<ExerciseReport>,
         accepted: Option<AcceptedOperation>,
     ) {
@@ -2225,6 +2238,33 @@ impl RulesEngine {
         let operation = acquired_operation;
         let operation_id = operation.id;
         let accepted_generation = operation.generation;
+        if !force_unobserved
+            && self
+                .coordination
+                .as_ref()
+                .is_some_and(|coordination| coordination.is_unobserved_shared(&target))
+        {
+            let _ = reply.send(ExerciseReport {
+                display: target,
+                pre_phase: "rejected".into(),
+                operation_id: Some(operation_id),
+                generation: Some(accepted_generation),
+                paused_rules: Vec::new(),
+                steps: vec![ExerciseStep {
+                    command: "reject".into(),
+                    blank_mode: None,
+                    returned_ok: false,
+                    state_before: None,
+                    state_after: None,
+                    verdict: ExerciseVerdict::Failed,
+                    error: Some(
+                        "Exercise refused: shared display input is unobserved. Use --force-unobserved to override."
+                            .into(),
+                    ),
+                }],
+            });
+            return;
+        }
         // Snapshot the rules bound to this display so the spawned task can
         // un-pause them without holding a borrow on `self`.
         let rules_for_target: Vec<RuleId> = self
@@ -4176,7 +4216,7 @@ mod tests {
         );
         engine.cfg.displays[0].blank_mode = BlankMode::BrightnessZero;
         let (reply, result) = oneshot::channel();
-        engine.handle_exercise(display, reply, None);
+        engine.handle_exercise(display, false, reply, None);
         let report = result.await.expect("exercise reply");
         assert_eq!(
             report
@@ -5725,6 +5765,92 @@ mod tests {
                 .expect("wake reports a result");
             assert!(matches!(result, InternalResult::Wake { .. }));
             assert!(matches!(sink.log().as_slice(), [(_, SinkCmd::Wake)]));
+        }
+    }
+
+    fn exercise_display_engine(
+        shared: bool,
+    ) -> (
+        RulesEngine,
+        DisplayId,
+        Arc<RecordingSink>,
+        CoordinationHandle,
+    ) {
+        let display = DisplayId("mon".into());
+        let coordination = CoordinationHandle::new(shared.then_some(display.clone()));
+        let sink = Arc::new(RecordingSink::new());
+        let executor: Arc<dyn CommandSink> = sink.clone();
+        let engine = manual_display_engine(
+            display.clone(),
+            HashMap::from([(display.clone(), executor)]),
+            Arc::new(crate::coordination::CoordinationGate::new(
+                coordination.clone(),
+            )),
+        )
+        .with_coordination_handle(coordination.clone());
+        (engine, display, sink, coordination)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exercise_refuses_unobserved_shared_display_without_blanking() {
+        let (mut engine, display, sink, _) = exercise_display_engine(true);
+        let (reply, report) = oneshot::channel();
+        engine.handle_control(ControlMsg::Exercise {
+            display: display.clone(),
+            force_unobserved: false,
+            reply,
+        });
+        let report = tokio::time::timeout(Duration::from_secs(10), report)
+            .await
+            .expect("exercise must reply")
+            .expect("exercise report");
+        assert_eq!(report.display, display);
+        assert!(
+            matches!(report.steps.as_slice(), [step]
+                if matches!(step.verdict, ExerciseVerdict::Failed)
+                    && step.error.as_deref().is_some_and(|error|
+                        error.contains("shared display input is unobserved")
+                            && error.contains("--force-unobserved"))),
+            "exercise must report why an unobserved shared display was refused: {:?}",
+            report.steps
+        );
+        assert!(sink.log().is_empty(), "exercise must not touch the display");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exercise_blanks_when_forced_private_or_observed_owned() {
+        for (shared, observed_owned, force_unobserved) in [
+            (true, false, true),
+            (false, false, false),
+            (true, true, false),
+        ] {
+            let (mut engine, display, sink, coordination) = exercise_display_engine(shared);
+            if observed_owned {
+                assert_eq!(
+                    coordination.record_success(&display, 0x11, 0x11, None),
+                    Some(false)
+                );
+            }
+            let (reply, report) = oneshot::channel();
+            engine.handle_control(ControlMsg::Exercise {
+                display: display.clone(),
+                force_unobserved,
+                reply,
+            });
+            let report = tokio::time::timeout(Duration::from_secs(10), report)
+                .await
+                .expect("exercise must reply")
+                .expect("exercise report");
+            assert_eq!(report.display, display);
+            assert!(report.steps.iter().any(|step| step.command == "blank"));
+            assert!(matches!(
+                sink.log().as_slice(),
+                [
+                    (_, SinkCmd::Blank(BlankMode::PowerOff)),
+                    (_, SinkCmd::Wake),
+                    (_, SinkCmd::Wake)
+                ]
+            ));
         }
     }
 

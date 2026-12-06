@@ -23,7 +23,7 @@ use dormant_core::observation::ReloadSource;
 use dormant_core::reload::ReloadRequester;
 use dormant_core::rules::{ControlMsg, DaemonEvent};
 use dormant_doctor::DoctorService;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 #[cfg(unix)]
 use tokio::net::UnixListener;
 #[cfg(windows)]
@@ -487,9 +487,8 @@ async fn run_pipe(
     }
 }
 
-/// Handle one client connection: read line-delimited JSON, dispatch, write
-/// responses.  Lines are capped at [`MAX_LINE_BYTES`]; an oversized line, like
-/// any other read error, closes the connection without a response.
+/// Dispatch requests and write responses for one client connection.
+/// If a request line has more than [`MAX_LINE_BYTES`] bytes, reply with an error and close.
 #[allow(
     clippy::too_many_lines,
     reason = "IPC variants deliberately remain visible in one exhaustive dispatch match."
@@ -519,6 +518,11 @@ async fn handle_connection<S>(
             Ok(None) => return, // clean disconnect
             Err(e) => {
                 tracing::warn!(event = "ipc_read_error", error = %e);
+                if e.is::<RequestTooLarge>() {
+                    let resp =
+                        IpcResponse::error(format!("request exceeds {MAX_LINE_BYTES} bytes"));
+                    let _ = write_json(&mut writer, &resp).await;
+                }
                 return;
             }
         };
@@ -580,8 +584,11 @@ async fn handle_connection<S>(
                 let resp = handle_emergency_wake(&ctl_tx).await;
                 let _ = write_json(&mut writer, &resp).await;
             }
-            IpcRequest::Exercise { display } => {
-                let resp = handle_exercise(&ctl_tx, &display).await;
+            IpcRequest::Exercise {
+                display,
+                force_unobserved,
+            } => {
+                let resp = handle_exercise(&ctl_tx, &display, force_unobserved).await;
                 let _ = write_json(&mut writer, &resp).await;
             }
             IpcRequest::SwitchToLocal { display, force } => {
@@ -1030,7 +1037,11 @@ const EXERCISE_IPC_TIMEOUT: Duration = Duration::from_secs(20);
 /// forward a `Resume` (that would strand the pause if this caller
 /// timed out or disconnected); the resume fires from the engine's
 /// internal results channel as soon as the spawned sequence completes.
-async fn handle_exercise(ctl_tx: &mpsc::Sender<ControlMsg>, display: &str) -> IpcResponse {
+async fn handle_exercise(
+    ctl_tx: &mpsc::Sender<ControlMsg>,
+    display: &str,
+    force_unobserved: bool,
+) -> IpcResponse {
     match validate_display_name(ctl_tx, display).await {
         DisplayCheck::Known => {}
         DisplayCheck::Unknown(error) | DisplayCheck::Unavailable(error) => return error,
@@ -1039,6 +1050,7 @@ async fn handle_exercise(ctl_tx: &mpsc::Sender<ControlMsg>, display: &str) -> Ip
     let (tx, rx) = oneshot::channel();
     let msg = ControlMsg::Exercise {
         display: dormant_core::types::DisplayId(display.to_string()),
+        force_unobserved,
         reply: tx,
     };
     if ctl_tx.send(msg).await.is_err() {
@@ -1213,44 +1225,47 @@ async fn validate_display_name(ctl_tx: &mpsc::Sender<ControlMsg>, display: &str)
     DisplayCheck::Known
 }
 
-/// Read one line from the buffered reader, capping at [`MAX_LINE_BYTES`].
-///
-/// Returns `Ok(None)` on EOF, `Ok(Some(line))` on success, or an error if the
-/// line content (excluding the trailing newline) exceeds the cap.
+#[derive(Debug)]
+struct RequestTooLarge;
+
+impl std::fmt::Display for RequestTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "line exceeds maximum length of {MAX_LINE_BYTES} bytes")
+    }
+}
+
+impl std::error::Error for RequestTooLarge {}
+
+/// Read one line. Count only the bytes before the newline against [`MAX_LINE_BYTES`].
 async fn read_line_bounded<R>(reader: &mut BufReader<R>) -> Result<Option<String>>
 where
     R: AsyncRead + Unpin,
 {
     let mut buf = Vec::with_capacity(4096);
     loop {
-        // Check if we already have a complete line in buf (from a prior read).
-        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            if pos > MAX_LINE_BYTES {
-                // Remove the oversized line from the buffer. The caller closes
-                // the connection on this error.
-                buf.drain(..=pos);
-                anyhow::bail!("line exceeds maximum length of {MAX_LINE_BYTES} bytes");
-            }
-            let line: Vec<u8> = buf.drain(..pos).collect();
-            let _ = buf.drain(..1); // remove the \n
-            let s =
-                String::from_utf8(line).map_err(|_| anyhow::anyhow!("invalid UTF-8 in request"))?;
-            return Ok(Some(s));
-        }
-
-        if buf.len() > MAX_LINE_BYTES {
-            anyhow::bail!("line exceeds maximum length of {MAX_LINE_BYTES} bytes");
-        }
-
-        if reader.read_buf(&mut buf).await? == 0 {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
             if buf.is_empty() {
                 return Ok(None);
             }
-            let s =
-                String::from_utf8(buf).map_err(|_| anyhow::anyhow!("invalid UTF-8 in request"))?;
-            return Ok(Some(s));
+            break;
+        }
+
+        let newline = chunk.iter().position(|&b| b == b'\n');
+        let end = newline.unwrap_or(chunk.len());
+        if end > MAX_LINE_BYTES - buf.len() {
+            return Err(RequestTooLarge.into());
+        }
+
+        buf.extend_from_slice(&chunk[..end]);
+        reader.consume(end + usize::from(newline.is_some()));
+        if newline.is_some() {
+            break;
         }
     }
+
+    let line = String::from_utf8(buf).map_err(|_| anyhow::anyhow!("invalid UTF-8 in request"))?;
+    Ok(Some(line))
 }
 
 /// Serialize a value as a JSON line and write it to the stream.
@@ -2091,14 +2106,7 @@ mod tests {
         assert!(!path.exists(), "shutdown must unlink the socket");
     }
 
-    /// The connection handler is transport-generic: driving it over a
-    /// `tokio::io::duplex` pair (not a `UnixStream`) proves the bound is real
-    /// and is the seam the Windows named-pipe transport reuses.
-    #[tokio::test]
-    async fn handle_connection_is_transport_generic_over_duplex() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-        let (mut client, server) = tokio::io::duplex(4096);
+    fn spawn_duplex_handler(server: tokio::io::DuplexStream) -> tokio::task::JoinHandle<()> {
         let (ctl_tx, _cancel) = fake_engine();
         let (reload_tx, _reload_rx) = mpsc::channel::<dormant_core::reload::ReloadRequest>(8);
         let doctor = fake_doctor(ctl_tx.clone());
@@ -2112,14 +2120,25 @@ mod tests {
             consent_gate: ConsentGate::default(),
         };
 
-        let handler = tokio::spawn(super::handle_connection(
+        tokio::spawn(super::handle_connection(
             server,
             ctl_tx,
             dormant_core::reload::ReloadRequester::new(reload_tx),
             doctor,
             ds,
             wear_sampling,
-        ));
+        ))
+    }
+
+    /// The connection handler is transport-generic: driving it over a
+    /// `tokio::io::duplex` pair (not a `UnixStream`) proves the bound is real
+    /// and is the seam the Windows named-pipe transport reuses.
+    #[tokio::test]
+    async fn handle_connection_is_transport_generic_over_duplex() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (mut client, server) = tokio::io::duplex(4096);
+        let handler = spawn_duplex_handler(server);
 
         client
             .write_all(b"{\"req\":\"status\"}\n")
@@ -2149,6 +2168,35 @@ mod tests {
 
         drop(client);
         handler.await.expect("handler task completes on disconnect");
+    }
+
+    #[tokio::test]
+    async fn oversized_request_replies_with_error_then_closes() {
+        use dormant_core::ipc_proto::IpcResponse;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let mut request = vec![b'x'; 1_048_577];
+        request.push(b'\n');
+        let (mut client, server) = tokio::io::duplex(request.len());
+        client.write_all(&request).await.expect("write request");
+        let handler = spawn_duplex_handler(server);
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut reader = BufReader::new(client);
+            let mut line = String::new();
+            let bytes = reader.read_line(&mut line).await.expect("read response");
+            assert_ne!(bytes, 0, "oversized request must get an error before EOF");
+            let response: IpcResponse = serde_json::from_str(&line).expect("valid error JSON");
+            assert!(!response.ok);
+            assert_eq!(
+                response.error.as_deref(),
+                Some("request exceeds 1048576 bytes")
+            );
+            assert_eq!(reader.read_line(&mut line).await.expect("read EOF"), 0);
+            handler.await.expect("handler task completes");
+        })
+        .await
+        .expect("handler must reply and close within 10s");
     }
 
     #[tokio::test]
@@ -2517,7 +2565,8 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn handle_exercise_rejects_when_snapshot_does_not_arrive() {
             let (ctl_tx, ctl_rx) = mpsc::channel(8);
-            let handler = tokio::spawn(async move { handle_exercise(&ctl_tx, "missing").await });
+            let handler =
+                tokio::spawn(async move { handle_exercise(&ctl_tx, "missing", false).await });
             assert_missing_snapshot_rejects(ctl_rx, handler).await;
         }
 
@@ -2563,16 +2612,24 @@ mod tests {
                 Some("exercise: timed out"),
             ] {
                 let (ctl_tx, mut ctl_rx) = mpsc::channel(2);
-                let handler = tokio::spawn(async move { handle_exercise(&ctl_tx, "main").await });
+                let force = expected_error.is_none();
+                let handler =
+                    tokio::spawn(async move { handle_exercise(&ctl_tx, "main", force).await });
                 let Some(ControlMsg::Snapshot(reply)) = ctl_rx.recv().await else {
                     panic!("exercise must request a snapshot before dispatch");
                 };
                 reply.send(single_display_snapshot("main")).unwrap();
                 let start = Instant::now();
-                let Some(ControlMsg::Exercise { display, reply }) = ctl_rx.recv().await else {
+                let Some(ControlMsg::Exercise {
+                    display,
+                    force_unobserved,
+                    reply,
+                }) = ctl_rx.recv().await
+                else {
                     panic!("exercise must dispatch its control request");
                 };
                 assert_eq!(display, expected.display);
+                assert_eq!(force_unobserved, force);
 
                 let pending_reply = match expected_error {
                     None => {

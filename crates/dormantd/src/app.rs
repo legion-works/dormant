@@ -5849,7 +5849,15 @@ fn stamp_control_operation(
     };
     std::mem::forget(lease);
     match message {
-        ControlMsg::Exercise { reply, .. } => ControlMsg::ExerciseAccepted { operation, reply },
+        ControlMsg::Exercise {
+            force_unobserved,
+            reply,
+            ..
+        } => ControlMsg::ExerciseAccepted {
+            operation,
+            force_unobserved,
+            reply,
+        },
         ControlMsg::EmergencyWake { reply } => {
             ControlMsg::EmergencyWakeAccepted { operation, reply }
         }

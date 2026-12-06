@@ -782,7 +782,11 @@ mod tests {
                             wear_sampling_status: None,
                         });
                     }
-                    ControlMsg::Exercise { display, reply } => {
+                    ControlMsg::Exercise {
+                        display,
+                        force_unobserved: false,
+                        reply,
+                    } => {
                         let _ = reply.send(ExerciseReport {
                             operation_id: None,
                             generation: None,

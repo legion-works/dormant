@@ -632,7 +632,13 @@ mod tests {
             (IpcRequest::Reload, 10),
             (IpcRequest::Doctor, 10),
             (IpcRequest::EmergencyWake, 10),
-            (IpcRequest::Exercise { display: display() }, 25),
+            (
+                IpcRequest::Exercise {
+                    display: display(),
+                    force_unobserved: false,
+                },
+                25,
+            ),
             (
                 IpcRequest::SwitchToLocal {
                     display: display(),

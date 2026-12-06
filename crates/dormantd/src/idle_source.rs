@@ -45,6 +45,8 @@ pub struct ActivityRule {
     pub blank_when_idle: bool,
 }
 
+pub(crate) const INPUT_LOCK_ACTIVITY_RULE: &str = "#input-lock";
+
 // ── IdleSource trait ───────────────────────────────────────────────────────────
 
 /// An idle source detecting user activity/inactivity.
@@ -740,7 +742,15 @@ async fn publish_wayland_event(
     {
         let now = Instant::now();
         let last_activity = if matches!(event, WaylandIdleEvent::Idled(_)) {
-            now.checked_sub(Duration::from_millis(u64::from(timeout_ms)))
+            if rules
+                .iter()
+                .any(|rule| rule.rule.0 == INPUT_LOCK_ACTIVITY_RULE)
+            {
+                // Keep the last resume even if the watch receiver missed the edge.
+                tx.borrow().last_activity
+            } else {
+                now.checked_sub(Duration::from_millis(u64::from(timeout_ms)))
+            }
         } else {
             Some(now)
         };
@@ -785,6 +795,9 @@ async fn wayland_run(
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let shortest_timeout = timeouts.first().copied();
+    let raw_input_required = rules
+        .iter()
+        .any(|rule| rule.rule.0 == INPUT_LOCK_ACTIVITY_RULE);
     let mut warned_offline = false;
 
     // Outer reconnect loop: if the Wayland connection drops, wait and reconnect
@@ -834,6 +847,9 @@ async fn wayland_run(
             // v1 `get_idle_notification` (inhibitor-respecting) remains the
             // fallback on compositors without v2.
             let input = notifier.version() >= 2;
+            if raw_input_required && !input {
+                return Err("input lock needs Wayland raw input idle notifications".into());
+            }
             for timeout in timeouts {
                 if input {
                     notifier.get_input_idle_notification(timeout, &seat, &qh, timeout);

@@ -1203,6 +1203,8 @@ fn response_timeout(request: &IpcRequest) -> Duration {
         | IpcRequest::Resume { .. }
         | IpcRequest::Blank { .. }
         | IpcRequest::Wake { .. }
+        | IpcRequest::Lock { .. }
+        | IpcRequest::Unlock { .. }
         | IpcRequest::Events
         | IpcRequest::Reload
         | IpcRequest::Doctor

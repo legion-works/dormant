@@ -155,6 +155,9 @@ fn render_table_with_sampling(
             "Activity follow: {}",
             if kvm.activity_following { "on" } else { "off" }
         );
+        for (display, code) in &kvm.input_locks {
+            let _ = writeln!(out, "{display}: locked to input {code} (0x{code:02x})");
+        }
         let _ = writeln!(
             out,
             "Claim hotkey: {}",
@@ -543,6 +546,7 @@ mod tests {
             switch_capable_displays: vec![dormant_core::types::DisplayId("main_monitor".into())],
             activity_following: true,
             push_capable_displays: vec![],
+            ..dormant_core::rules::KvmStatus::default()
         });
         let rendered = render_table(&snap);
         assert!(rendered.contains("peer"));

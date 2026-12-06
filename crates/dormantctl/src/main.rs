@@ -132,6 +132,18 @@ enum Command {
         /// Display id to wake.
         display: String,
     },
+    /// Lock a shared display to an input read code, or use its configured default.
+    Lock {
+        /// Shared display ID.
+        display: String,
+        /// Decimal DDC/CI input read code.
+        code: Option<u8>,
+    },
+    /// Remove the input lock from a shared display.
+    Unlock {
+        /// Shared display ID.
+        display: String,
+    },
     /// Write the local input code to pull a shared display to this
     /// machine.  Use `--to-peer` to push the display away by writing
     /// the peer input code (requires `shared_peer_input_write_code`).
@@ -267,6 +279,12 @@ fn main() -> ExitCode {
             cmd_blank::run_blank(&socket_path, &display, hard, yes)
         }
         Command::Wake { display } => cmd_blank::run_wake(&socket_path, &display),
+        Command::Lock { display, code } => {
+            send_input_lock(&socket_path, &IpcRequest::Lock { display, code })
+        }
+        Command::Unlock { display } => {
+            send_input_lock(&socket_path, &IpcRequest::Unlock { display })
+        }
         Command::Switch {
             display,
             to_peer,
@@ -484,6 +502,21 @@ fn main() -> ExitCode {
             }
         }
     }
+}
+
+fn send_input_lock(socket: &std::path::Path, request: &IpcRequest) -> anyhow::Result<()> {
+    let response = dormantctl::client::send_request(socket, request)?;
+    if !response.ok {
+        anyhow::bail!(
+            "{}",
+            response
+                .error
+                .as_deref()
+                .unwrap_or("input lock request failed")
+        );
+    }
+    println!("ok");
+    Ok(())
 }
 
 #[cfg(test)]

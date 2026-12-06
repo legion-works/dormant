@@ -193,6 +193,8 @@ fn fake_direct_switch_with(
             shared_input_write_code: None,
             shared_peer_input_write_code: peer_code,
             shared_peer_input_code: peer_code,
+            input_lock: None,
+            input_lock_topic: None,
             hooks: dormant_core::config::schema::HookSlots::default(),
             blank_mode: None,
             degraded_mode: None,

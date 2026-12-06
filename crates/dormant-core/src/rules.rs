@@ -321,6 +321,8 @@ pub enum ControlMsg {
     /// issues a controller blank, but always at the configured
     /// `primary_blank_mode` rather than the operator override.
     SoftBlank(DisplayId),
+    /// Soft-blank an unrequested arrival without waking on ownership gain.
+    InputLockRefuseArrival(DisplayId),
     /// Request a current snapshot of engine state.
     Snapshot(oneshot::Sender<StateSnapshot>),
     /// Subscribe to [`DaemonEvent`]s from this point forward.
@@ -362,6 +364,8 @@ pub enum ControlMsg {
     /// every successful generation install (fresh and reload)
     /// from the post-probe claim-capable display set.
     SetKvmStatus(KvmStatus),
+    /// Update the effective input locks and notify snapshot consumers.
+    SetInputLocks(std::collections::BTreeMap<DisplayId, u8>),
     /// Input-wake event from the render surface — route to the display
     /// machine's [`Input::InputWake`].
     InputWake(DisplayId),
@@ -625,6 +629,8 @@ pub enum DaemonEvent {
     },
     /// Configuration has been (re)loaded.
     ConfigReloaded,
+    /// A display input lock changed. Fetch status for the current values.
+    InputLockChanged,
     /// A wake command failed and a retry was scheduled.
     WakeRetry {
         /// The display whose wake failed.
@@ -981,6 +987,12 @@ pub struct KvmStatus {
     /// with `shared_peer_input_write_code` configured.
     #[serde(default)]
     pub push_capable_displays: Vec<crate::types::DisplayId>,
+    /// Effective locks, keyed by display ID. An absent entry is unlocked.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub input_locks: std::collections::BTreeMap<DisplayId, u8>,
+    /// Default lock code if the operator does not supply one.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub input_lock_defaults: std::collections::BTreeMap<DisplayId, u8>,
 }
 
 // ── Per-runtime configuration shapes ─────────────────────────────────────────
@@ -1842,6 +1854,25 @@ impl RulesEngine {
 
     // ── Internal: control messages ─────────────────────────────────────────
 
+    fn refuse_input_lock_arrival(&mut self, display: &DisplayId) {
+        if self
+            .coordination
+            .as_ref()
+            .is_some_and(|state| state.accept_refused_gain(display))
+        {
+            self.last_owned.insert(display.clone(), true);
+            self.step_machine(display, Input::InputLockRefuseArrival, Tick::now());
+        }
+    }
+
+    fn set_input_locks(&mut self, locks: std::collections::BTreeMap<DisplayId, u8>) {
+        let kvm = self.kvm.get_or_insert_with(KvmStatus::default);
+        if kvm.input_locks != locks {
+            kvm.input_locks = locks;
+            let _ = self.event_tx.send(DaemonEvent::InputLockChanged);
+        }
+    }
+
     fn handle_control(&mut self, msg: ControlMsg) {
         match msg {
             ControlMsg::Pause { rule, until } => self.handle_pause(rule.as_ref(), until),
@@ -1849,6 +1880,8 @@ impl RulesEngine {
             ControlMsg::ForceBlank(d) => self.step_one(&d, Input::ForceBlank),
             ControlMsg::ForceWake(d) => self.step_one(&d, Input::ForceWake),
             ControlMsg::SoftBlank(d) => self.step_one(&d, Input::SoftBlank),
+            ControlMsg::InputLockRefuseArrival(display) => self.refuse_input_lock_arrival(&display),
+            ControlMsg::SetInputLocks(locks) => self.set_input_locks(locks),
             ControlMsg::InputWake(d) => {
                 // Issue #125: if every zone that drives this display is
                 // vacant and the effective `input_wake_hold` for the
@@ -4819,6 +4852,7 @@ mod tests {
             switch_capable_displays: vec![DisplayId("mon".into())],
             activity_following: true,
             push_capable_displays: vec![],
+            ..KvmStatus::default()
         };
         engine.handle_control(ControlMsg::SetKvmStatus(status));
         let snap = snapshot_of(&mut engine);

@@ -32,6 +32,12 @@ function dc(overrides: Partial<DisplayConfig> = {}): DisplayConfig {
 }
 
 describe("OwnershipPair", () => {
+  it("shows the effective input lock, not the configured startup value", () => {
+    const runtime = { inputLock: 16 };
+    render(<OwnershipPair displayId="test" snap={snap()} config={dc()} size="full" {...runtime} />);
+    expect(screen.queryByText("Locked to input 0x10 (16)"), "the effective input lock must be visible").toBeInTheDocument();
+  });
+
   it("renders observed_input_code in hex with decimal echo (full size)", () => {
     render(<OwnershipPair displayId="test" snap={snap()} config={dc()} size="full" />);
     // The observed code appears as "observed 0x0f (15)" in the header.

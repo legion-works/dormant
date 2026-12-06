@@ -95,6 +95,7 @@ flap_settle = "60s"  # quiet time — no change in the panel's reported input �
 # activity_follow = false         # when true, a local activity edge pulls a shared display to this machine
 # arm_after = "7s"                # grace window after a local arm before the pull commits
 # cooldown = "3s"                 # minimum interval between successive activity-driven pulls
+# input_lock_retry = "10s"        # minimum time between attempts to reclaim a locked input
 
 # ── Audio- and call-aware blanking (PipeWire) ───────────────────────────────
 #
@@ -369,6 +370,8 @@ input_wake_hold = "300s"
 # output = "HDMI-A-1"           # connector on this host
 # output_panel = "AG326UZD"     # optional EDID identity substring; protects a shared port used by different panels
 # shared_input_code = 0x0f       # doctor prints the active input in hex
+# input_lock = 15                # a configured local or peer read code
+# input_lock_topic = "dormant/kvm/oled/input-lock" # same retained topic on both machines
 # shared_input_write_code = 0x15 # only needed when panel write differs from read
 # # macOS hosts: a power_off blank on a shared DDC/CI panel can be
 # # unrecoverable (USB-C link and hub drop on standby). Either soften

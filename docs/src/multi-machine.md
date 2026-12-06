@@ -184,6 +184,36 @@ To write and run the hooks again, use `dormantctl switch <display> --force`.
 pair. When the peer READ alias is absent, the push verification degrades to
 "changed away from my code" and the daemon logs `kvm_push_verification_degraded`.
 
+## Lock a display to one input
+
+Set `input_lock = 15` under the shared display on each machine. Use the code
+the panel reports, not the write code. The code must match `shared_input_code`
+or `shared_peer_input_code`.
+
+The machine on the locked input takes the panel back only after it confirms a
+move away and detects new local input. It does not take the panel back while
+the panel is contested or when the activity source is unavailable. Set
+`input_lock_retry` under `[coordination]` to change the minimum time between
+attempts (default `10s`). On Wayland, the compositor must support raw input idle
+notifications. The source needs a short pause before it can detect new input.
+
+The other machine does not run its observed-gain hook or wake the display when
+the panel moves to it without an explicit pull. It uses the first soft stage
+without advancing to power-off. New local input can still wake the display.
+To switch to an input other than the locked input, pull from the machine that
+uses that input. A push to that input is not permitted.
+
+Use `dormantctl lock <display> [<code>]`, `dormantctl unlock <display>`, or the
+tray toggle. Without a code, `lock` uses `input_lock` or the local read code.
+Use `dormantctl status` or the web Switching view to see the active lock.
+
+For a shared lock, set the same `input_lock_topic` on both machines. The daemon
+uses the broker settings for MQTT hooks: the MQTT sensor broker first, then the
+state publisher broker. Restrict write access to the topic to the two daemons.
+The retained payload is a decimal read code or `none`. After a restart, a
+received retained value overrides the stored value, which overrides the config.
+If the broker is unavailable, the daemon uses the last known value.
+
 ## Ownership — an observation, not authority
 
 Each machine reads its own VCP `0x60` every `poll_interval` (default `2s`).

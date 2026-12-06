@@ -93,9 +93,22 @@ pub fn plan_action(
                 DispatchPlan::Ignore
             }
         }
+        Action::LockInput(display, code) if display_in_snapshot(display, snapshot) => {
+            DispatchPlan::Ipc(vec![IpcRequest::Lock {
+                display: display.clone(),
+                code: Some(*code),
+            }])
+        }
+        Action::UnlockInput(display) if display_in_snapshot(display, snapshot) => {
+            DispatchPlan::Ipc(vec![IpcRequest::Unlock {
+                display: display.clone(),
+            }])
+        }
         Action::OpenWebUi { port } => DispatchPlan::OpenWeb(*port),
         Action::Quit => DispatchPlan::Quit,
-        Action::Separator => DispatchPlan::Ignore,
+        Action::Separator | Action::LockInput(_, _) | Action::UnlockInput(_) => {
+            DispatchPlan::Ignore
+        }
     }
 }
 

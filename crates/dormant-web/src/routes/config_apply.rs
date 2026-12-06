@@ -2570,6 +2570,8 @@ shared_input_write_code = 0x15
                 shared_input_code: Some(0x0f),
                 shared_input_write_code: Some(0x15),
                 shared_peer_input_code: None,
+                input_lock: None,
+                input_lock_topic: None,
                 shared_peer_input_write_code: None,
                 hooks: dormant_core::config::schema::HookSlots::default(),
                 blank_mode: Some(dormant_core::types::BlankMode::PowerOff),

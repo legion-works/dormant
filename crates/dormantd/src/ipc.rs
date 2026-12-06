@@ -656,6 +656,24 @@ async fn handle_connection<S>(
                 let resp = handle_switch_peer(&direct_switch, &display, force, peer_pid).await;
                 let _ = write_json(&mut writer, &resp).await;
             }
+            IpcRequest::Lock { display, code } => {
+                let resp = handle_input_lock(
+                    &direct_switch,
+                    display,
+                    crate::input_lock::LockRequest::Lock(code),
+                )
+                .await;
+                let _ = write_json(&mut writer, &resp).await;
+            }
+            IpcRequest::Unlock { display } => {
+                let resp = handle_input_lock(
+                    &direct_switch,
+                    display,
+                    crate::input_lock::LockRequest::Unlock,
+                )
+                .await;
+                let _ = write_json(&mut writer, &resp).await;
+            }
             IpcRequest::WearSamplingEnable => {
                 let resp = handle_wear_enable_unit(
                     &sampler_registry,
@@ -1252,12 +1270,29 @@ fn log_switch_request(
 /// the rest map to a specific error string and `ok = false`.  The
 /// `switch_outcome` field is the canonical string the CLI greps; the
 /// legacy `error` field stays unchanged for backward-compatible tooling.
+async fn handle_input_lock(
+    handle: &DirectSwitchHandle,
+    display: String,
+    request: crate::input_lock::LockRequest,
+) -> IpcResponse {
+    match handle
+        .set_input_lock(&dormant_core::types::DisplayId(display), request)
+        .await
+    {
+        Ok(()) => IpcResponse::ok(None),
+        Err(error) => IpcResponse::error(error),
+    }
+}
+
 fn switch_outcome_to_response(
     outcome: crate::direct_switch::SwitchOutcome,
     display: &str,
 ) -> IpcResponse {
     let label = switch_outcome_label(&outcome);
     match outcome {
+        crate::direct_switch::SwitchOutcome::Locked { error } => {
+            IpcResponse::switch(label, false, Some(error))
+        }
         crate::direct_switch::SwitchOutcome::Switched
         | crate::direct_switch::SwitchOutcome::AlreadyLocal
         | crate::direct_switch::SwitchOutcome::AlreadyPeer => {

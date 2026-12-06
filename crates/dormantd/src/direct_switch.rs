@@ -29,6 +29,7 @@ use crate::hooks::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwitchReason {
     Activity,
+    InputLock,
     Hotkey,
     Cli,
     Web,
@@ -43,6 +44,7 @@ impl SwitchReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Activity => "activity_follow",
+            Self::InputLock => "input_lock",
             Self::Hotkey => "hotkey",
             Self::Cli => "cli",
             Self::Web => "web",
@@ -60,6 +62,11 @@ pub enum SwitchOutcome {
     Switched,
     /// Push was attempted but peer codes are not configured.
     NotConfigured,
+    /// An input lock forbids the automatic pull or peer push.
+    Locked {
+        /// Operator-facing reason.
+        error: String,
+    },
     /// Hook execution aborted before the write could proceed.
     HookAborted {
         /// Reason the hook runner gave for aborting.
@@ -98,6 +105,7 @@ pub fn switch_outcome_label(outcome: &SwitchOutcome) -> &'static str {
     match outcome {
         SwitchOutcome::Switched => "switched",
         SwitchOutcome::NotConfigured => "not_configured",
+        SwitchOutcome::Locked { .. } => "input_locked",
         SwitchOutcome::HookAborted { .. } => "hook_aborted",
         SwitchOutcome::WriteFailed { .. } => "write_failed",
         SwitchOutcome::Unsupported => "unsupported",
@@ -210,6 +218,7 @@ pub struct DirectSwitchHandle {
     /// cooldown gating.  Tokio `Instant` so that paused-time tests see
     /// deterministic cooldown expiry.
     last_activity_pull: std::sync::Mutex<HashMap<DisplayId, tokio::time::Instant>>,
+    pub(crate) input_locks: Arc<crate::input_lock::InputLocks>,
 }
 
 impl DirectSwitchHandle {
@@ -230,12 +239,33 @@ impl DirectSwitchHandle {
             front_ctl_tx,
             coordination,
             last_activity_pull: std::sync::Mutex::new(HashMap::new()),
+            input_locks: Arc::default(),
         }
     }
 
     /// Replace the MQTT hook publisher after an accepted configuration reload.
     pub(crate) fn reconfigure_hooks(&self, publisher: Arc<MqttPublisher>) {
         self.hooks.reconfigure(publisher);
+    }
+
+    pub(crate) fn set_lock_activity_source(&self, rx: crate::idle_observation::IdleObservationRx) {
+        self.input_locks.set_activity_source(rx);
+    }
+
+    pub(crate) async fn set_input_lock(
+        &self,
+        display: &DisplayId,
+        request: crate::input_lock::LockRequest,
+    ) -> Result<(), String> {
+        let cfg = self.config.borrow().clone();
+        self.input_locks.set(&cfg, display, request)?;
+        let _ = self
+            .front_ctl_tx
+            .send(dormant_core::rules::ControlMsg::SetInputLocks(
+                self.input_locks.snapshot(&cfg),
+            ))
+            .await;
+        Ok(())
     }
 
     /// Pull the display to this machine — write the local input code.
@@ -283,6 +313,19 @@ impl DirectSwitchHandle {
             return SwitchOutcome::Unsupported;
         };
 
+        let locked = self.input_locks.code(&self.config.borrow(), &display);
+        if let Some(code) = locked
+            && reason == SwitchReason::Activity
+        {
+            return input_locked(&display, code);
+        }
+        if reason == SwitchReason::InputLock && locked != Some(local_code) {
+            return SwitchOutcome::Unsupported;
+        }
+
+        let _operator_pull = (!matches!(reason, SwitchReason::Activity | SwitchReason::InputLock))
+            .then(|| self.input_locks.begin_operator_pull(&display));
+
         if !force
             && Self::input_already_selected(
                 &display,
@@ -300,6 +343,7 @@ impl DirectSwitchHandle {
                 "pull suppressed: panel already on local input"
             );
             if reason != SwitchReason::Activity {
+                self.input_locks.clear_refusal(&display);
                 self.send_input_wake(&display, reason).await;
             }
             return SwitchOutcome::AlreadyLocal;
@@ -392,6 +436,7 @@ impl DirectSwitchHandle {
                 // adds visible latency on the acquiring side (issue #139).
                 if let Some(ref coord) = self.coordination {
                     coord.mark_owned_immediate(&display, local_code);
+                    self.input_locks.clear_refusal(&display);
                     // Feed ownership immediately to the rules engine so the
                     // state machine wakes the display without waiting for the
                     // next debounced poll confirmation.
@@ -463,6 +508,12 @@ impl DirectSwitchHandle {
             Ok(pair) => pair,
             Err(outcome) => return outcome,
         };
+
+        if let Some(code) = self.input_locks.code(&self.config.borrow(), &display)
+            && dc.shared_peer_input_code != Some(code)
+        {
+            return input_locked(&display, code);
+        }
 
         let Some(executor) = self.resolve_executor(&display) else {
             return SwitchOutcome::Unsupported;
@@ -930,6 +981,14 @@ impl DirectSwitchHandle {
 /// Shared by `pull` and `push` so the two paths cannot drift. Only ever powers
 /// the panel on. A failed or timed-out check is logged and the switch
 /// continues: a switch must not be lost because the wake check could not run.
+fn input_locked(display: &DisplayId, code: u8) -> SwitchOutcome {
+    SwitchOutcome::Locked {
+        error: format!(
+            "display {display} is locked to input {code}; unlock it or switch from the other machine"
+        ),
+    }
+}
+
 async fn power_on_if_standby(executor: &dyn CommandSink, display: &DisplayId) {
     let display_name = &display.0;
     match tokio::time::timeout(Duration::from_secs(2), executor.ensure_powered_on()).await {
@@ -1406,6 +1465,8 @@ mod tests {
                 let (tx, _rx) = mpsc::channel(16);
                 let dc = cs::DisplayConfig {
                     shared_peer_input_code: Some(PEER_READ),
+                    input_lock: None,
+                    input_lock_topic: None,
                     shared_peer_input_write_code: Some(PEER_WRITE),
                     ..display_config()
                 };
@@ -1714,6 +1775,8 @@ mod tests {
             shared_input_write_code: Some(LOCAL_WRITE),
             shared_peer_input_write_code: None,
             shared_peer_input_code: None,
+            input_lock: None,
+            input_lock_topic: None,
             hooks: cs::HookSlots::default(),
             blank_mode: None,
             degraded_mode: None,
@@ -1832,6 +1895,7 @@ mod tests {
             front_ctl_tx,
             coordination: None,
             last_activity_pull: Mutex::new(HashMap::new()),
+            input_locks: Arc::default(),
         }
     }
 
@@ -2319,12 +2383,15 @@ mod tests {
             front_ctl_tx,
             coordination,
             last_activity_pull: Mutex::new(HashMap::new()),
+            input_locks: Arc::default(),
         }
     }
 
     fn idempotency_display_config() -> cs::DisplayConfig {
         cs::DisplayConfig {
             shared_peer_input_code: Some(PEER_READ),
+            input_lock: None,
+            input_lock_topic: None,
             shared_peer_input_write_code: Some(PEER_WRITE),
             hooks: cs::HookSlots {
                 before_acquire: vec![cs::HookAction {
@@ -3178,6 +3245,7 @@ mod tests {
             front_ctl_tx,
             coordination: None,
             last_activity_pull: Mutex::new(HashMap::new()),
+            input_locks: Arc::default(),
         }
     }
 
@@ -3194,6 +3262,8 @@ mod tests {
             shared_input_code: Some(local_read),
             shared_input_write_code: Some(local_write),
             shared_peer_input_code: peer_read,
+            input_lock: None,
+            input_lock_topic: None,
             shared_peer_input_write_code: peer_write,
             hooks: cs::HookSlots {
                 before_acquire: vec![cs::HookAction {

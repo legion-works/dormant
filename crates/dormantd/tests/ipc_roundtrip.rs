@@ -59,6 +59,10 @@ impl CommandSink for FakeSink {
         *self.last_target.lock().unwrap() = Some(target);
         Ok(())
     }
+
+    async fn read_input_source(&self) -> Result<Option<u8>, String> {
+        Ok(Some(0x10))
+    }
 }
 
 /// Spawn a fake engine control loop that responds to Snapshot with a canned
@@ -168,12 +172,13 @@ async fn send_request(socket_path: &Path, request: &IpcRequest) -> IpcResponse {
 fn fake_direct_switch(
     ctl_tx: mpsc::Sender<ControlMsg>,
 ) -> Arc<dormantd::direct_switch::DirectSwitchHandle> {
-    fake_direct_switch_with(None, ctl_tx)
+    fake_direct_switch_with(None, None, ctl_tx)
 }
 
 /// Build a [`DirectSwitchHandle`] with an optional shared display.
 fn fake_direct_switch_with(
     display_name: Option<&str>,
+    peer_code: Option<u8>,
     ctl_tx: mpsc::Sender<ControlMsg>,
 ) -> Arc<dormantd::direct_switch::DirectSwitchHandle> {
     let mut displays = IndexMap::new();
@@ -186,8 +191,8 @@ fn fake_direct_switch_with(
             scope: DisplayScope::Shared,
             shared_input_code: Some(0x10),
             shared_input_write_code: None,
-            shared_peer_input_write_code: None,
-            shared_peer_input_code: None,
+            shared_peer_input_write_code: peer_code,
+            shared_peer_input_code: peer_code,
             hooks: dormant_core::config::schema::HookSlots::default(),
             blank_mode: None,
             degraded_mode: None,
@@ -240,12 +245,31 @@ fn fake_direct_switch_with(
     drop(config_tx);
     let publisher = Arc::new(dormantd::hooks::MqttPublisher::new(String::new(), None));
     let hook_engine = Arc::new(dormantd::hooks::HookEngine::new(publisher));
+    let coordination = display_name.zip(peer_code).map(|(name, peer)| {
+        use dormant_core::coordination::{CoordinationHandle, InputCodeAliases};
+
+        let display = DisplayId(name.into());
+        let state = CoordinationHandle::new([display.clone()]);
+        let _ = state.record_input_observation(
+            &display,
+            0x10,
+            &InputCodeAliases {
+                local_read: 0x10,
+                local_write: 0x10,
+                peer_read: Some(peer),
+                peer_write: Some(peer),
+            },
+            1,
+            None,
+        );
+        state
+    });
     Arc::new(dormantd::direct_switch::DirectSwitchHandle::new(
         executors_rx,
         config_rx,
         hook_engine,
         ctl_tx,
-        None,
+        coordination,
     ))
 }
 
@@ -756,6 +780,7 @@ async fn switch_to_peer_not_configured_returns_error() {
 /// [`DirectSwitchHandle`] that has a configured shared display.
 async fn setup_server_with_display(
     display: &str,
+    peer_code: Option<u8>,
 ) -> (tempfile::TempDir, std::path::PathBuf, CancellationToken) {
     let dir = tempfile::tempdir().unwrap();
     let socket_path = dir.path().join("dormant.sock");
@@ -764,7 +789,7 @@ async fn setup_server_with_display(
     let (reload_tx, _reload_rx) = mpsc::channel::<dormant_core::reload::ReloadRequest>(8);
     let cancel = CancellationToken::new();
     let doctor = fake_doctor(ctl_tx.clone());
-    let ds = fake_direct_switch_with(Some(display), ctl_tx.clone());
+    let ds = fake_direct_switch_with(Some(display), peer_code, ctl_tx.clone());
 
     let _handle = dormantd::ipc::spawn(
         &socket_path,
@@ -791,7 +816,7 @@ async fn setup_server_with_display(
 
 #[tokio::test]
 async fn switch_to_local_on_configured_shared_display_succeeds() {
-    let (_dir, socket_path, cancel) = setup_server_with_display("desk").await;
+    let (_dir, socket_path, cancel) = setup_server_with_display("desk", None).await;
 
     let resp = send_request(
         &socket_path,
@@ -809,7 +834,7 @@ async fn switch_to_local_on_configured_shared_display_succeeds() {
 
 #[tokio::test]
 async fn switch_to_peer_configured_succeeds() {
-    let (_dir, socket_path, cancel) = setup_server_with_display("desk").await;
+    let (_dir, socket_path, cancel) = setup_server_with_display("desk", None).await;
 
     // setup_server_with_display doesn't configure peer write code,
     // so this should return a specific error.
@@ -828,5 +853,59 @@ async fn switch_to_peer_configured_succeeds() {
         err.contains("desk") && err.contains("not configured"),
         "error should mention not configured: {err}"
     );
+    cancel.cancel();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn switch_requests_log_peer_reason_and_outcome() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let writer = log.reopen().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(move || writer.try_clone().unwrap())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let (_dir, socket_path, cancel) = setup_server_with_display("desk", Some(0x11)).await;
+    let current_pid = format!("peer_pid={}", std::process::id());
+    let executable = std::env::current_exe().unwrap();
+    let peer = format!("peer={:?}", executable.file_name().unwrap());
+    let cases = [
+        (false, true, "desk", "pull", "switched"),
+        (false, false, "desk", "pull", "already_local"),
+        (true, false, "desk", "push", "switched"),
+        (false, false, "missing", "pull", "unsupported"),
+    ];
+    for (push, force, display, _, outcome) in cases {
+        let request = if push {
+            IpcRequest::SwitchToPeer {
+                display: display.into(),
+                force,
+            }
+        } else {
+            IpcRequest::SwitchToLocal {
+                display: display.into(),
+                force,
+            }
+        };
+        let response = send_request(&socket_path, &request).await;
+        assert_eq!(response.ok, display != "missing", "{response:?}");
+        assert_eq!(response.switch_outcome.as_deref(), Some(outcome));
+    }
+    let log = std::fs::read_to_string(log.path()).unwrap();
+    for (_, _, _, direction, outcome) in cases {
+        assert!(
+            log.lines().any(|line| {
+                line.contains("event=\"ipc_switch_request\"")
+                    && line.contains(&format!("direction=\"{direction}\""))
+                    && line.contains(&format!("outcome=\"{outcome}\""))
+                    && line.contains("reason=\"cli\"")
+                    && line.contains(&current_pid)
+                    && line.contains(&peer)
+            }),
+            "switch request must log peer PID, executable, direction, reason, and outcome: {direction} {outcome}\n{log}"
+        );
+    }
     cancel.cancel();
 }

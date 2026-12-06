@@ -368,6 +368,7 @@ fn create_first_pipe_instance(
 /// identical across transports.
 fn spawn_connection<S>(
     stream: S,
+    peer_pid: Option<u32>,
     ctl_tx: &mpsc::Sender<ControlMsg>,
     reload_requester: &ReloadRequester,
     doctor_service: &DoctorService,
@@ -378,12 +379,62 @@ fn spawn_connection<S>(
 {
     tokio::spawn(handle_connection(
         stream,
+        peer_pid,
         ctl_tx.clone(),
         reload_requester.clone(),
         doctor_service.clone(),
         direct_switch.clone(),
         wear_sampling.clone(),
     ));
+}
+
+#[cfg(target_os = "linux")]
+fn unix_peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
+    u32::try_from(stream.peer_cred().ok()?.pid()?).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn unix_peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+
+    let mut pid: libc::pid_t = 0;
+    let mut size = libc::socklen_t::try_from(std::mem::size_of_val(&pid)).ok()?;
+    // SAFETY: The socket is open. The two pointers refer to writable values.
+    let status = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            std::ptr::from_mut(&mut pid).cast(),
+            &raw mut size,
+        )
+    };
+    if status != 0 || pid <= 0 {
+        return None;
+    }
+    u32::try_from(pid).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn peer_executable(pid: u32) -> Option<String> {
+    let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    Some(path.file_name()?.to_string_lossy().into_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn peer_executable(pid: u32) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut bytes = [0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let pid = libc::pid_t::try_from(pid).ok()?;
+    let size = u32::try_from(bytes.len()).ok()?;
+    // SAFETY: The buffer is writable for the number of bytes in size.
+    if unsafe { libc::proc_pidpath(pid, bytes.as_mut_ptr().cast(), size) } <= 0 {
+        return None;
+    }
+    let name = std::ffi::CStr::from_bytes_until_nul(&bytes).ok()?;
+    let path = Path::new(std::ffi::OsStr::from_bytes(name.to_bytes()));
+    Some(path.file_name()?.to_string_lossy().into_owned())
 }
 
 /// The Unix accept loop — runs until cancelled.
@@ -413,7 +464,11 @@ async fn run_unix(
             accept = listener.accept() => {
                 match accept {
                     Ok((stream, addr)) => {
-                        spawn_connection(stream, &ctl_tx, &reload_requester, &doctor_service, &direct_switch, &wear_sampling);
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        let peer_pid = unix_peer_pid(&stream);
+                        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                        let peer_pid = None;
+                        spawn_connection(stream, peer_pid, &ctl_tx, &reload_requester, &doctor_service, &direct_switch, &wear_sampling);
                         let _ = addr; // Unix socket peer address (debug).
                     }
                     Err(e) => {
@@ -466,6 +521,7 @@ async fn run_pipe(
                 let connected_server = server;
                 spawn_connection(
                     connected_server,
+                    None,
                     &ctl_tx,
                     &reload_requester,
                     &doctor_service,
@@ -495,6 +551,7 @@ async fn run_pipe(
 )]
 async fn handle_connection<S>(
     stream: S,
+    peer_pid: Option<u32>,
     ctl_tx: mpsc::Sender<ControlMsg>,
     reload_requester: ReloadRequester,
     doctor_service: DoctorService,
@@ -592,11 +649,11 @@ async fn handle_connection<S>(
                 let _ = write_json(&mut writer, &resp).await;
             }
             IpcRequest::SwitchToLocal { display, force } => {
-                let resp = handle_switch_local(&direct_switch, &display, force).await;
+                let resp = handle_switch_local(&direct_switch, &display, force, peer_pid).await;
                 let _ = write_json(&mut writer, &resp).await;
             }
             IpcRequest::SwitchToPeer { display, force } => {
-                let resp = handle_switch_peer(&direct_switch, &display, force).await;
+                let resp = handle_switch_peer(&direct_switch, &display, force, peer_pid).await;
                 let _ = write_json(&mut writer, &resp).await;
             }
             IpcRequest::WearSamplingEnable => {
@@ -1126,14 +1183,17 @@ async fn handle_switch_local(
     direct_switch: &DirectSwitchHandle,
     display: &str,
     force: bool,
+    peer_pid: Option<u32>,
 ) -> IpcResponse {
+    let reason = SwitchReason::Cli;
     let outcome = direct_switch
         .pull(
             dormant_core::types::DisplayId(display.to_string()),
-            SwitchReason::Cli,
+            reason,
             force,
         )
         .await;
+    log_switch_request(peer_pid, display, "pull", reason, &outcome);
     switch_outcome_to_response(outcome, display)
 }
 
@@ -1142,15 +1202,43 @@ async fn handle_switch_peer(
     direct_switch: &DirectSwitchHandle,
     display: &str,
     force: bool,
+    peer_pid: Option<u32>,
 ) -> IpcResponse {
+    let reason = SwitchReason::Cli;
     let outcome = direct_switch
         .push(
             dormant_core::types::DisplayId(display.to_string()),
-            SwitchReason::Cli,
+            reason,
             force,
         )
         .await;
+    log_switch_request(peer_pid, display, "push", reason, &outcome);
     switch_outcome_to_response(outcome, display)
+}
+
+fn log_switch_request(
+    peer_pid: Option<u32>,
+    display_name: &str,
+    direction: &'static str,
+    reason: SwitchReason,
+    outcome: &crate::direct_switch::SwitchOutcome,
+) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let executable = peer_pid.and_then(peer_executable);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let peer = executable.as_deref().unwrap_or("unknown");
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let peer = "unknown";
+    tracing::info!(
+        event = "ipc_switch_request",
+        display = display_name,
+        direction,
+        reason = reason.as_str(),
+        outcome = switch_outcome_label(outcome),
+        peer_pid,
+        peer,
+        in_process = peer_pid == Some(std::process::id()),
+    );
 }
 
 /// Map a [`SwitchOutcome`] to an [`IpcResponse`], with specific errors for
@@ -2122,6 +2210,7 @@ mod tests {
 
         tokio::spawn(super::handle_connection(
             server,
+            None,
             ctl_tx,
             dormant_core::reload::ReloadRequester::new(reload_tx),
             doctor,

@@ -247,6 +247,8 @@ pub struct ScreensaverSettings {
     pub heat_snapshots: HeatSnapshotHandle,
     /// Process-owned image/video luminance catalog.
     pub luma_catalog: LumaCatalog,
+    /// Optional set of screen-size copies for local still images.
+    pub screen_copies: Option<crate::prescale::ScreenCopies>,
     /// Runtime seed captured once when the render session is assembled.
     pub seed: u64,
     /// Temperature used by wear-even ordering.
@@ -266,6 +268,7 @@ impl Default for ScreensaverSettings {
             transition_duration: Duration::from_secs(1),
             heat_snapshots: Arc::new(RwLock::new(HashMap::new())),
             luma_catalog: Arc::new(RwLock::new(HashMap::new())),
+            screen_copies: None,
             seed: 0,
             wear_temperature: 0.05,
             shift_heat_bias: 0.25,

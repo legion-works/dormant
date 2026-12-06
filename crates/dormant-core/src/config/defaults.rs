@@ -209,6 +209,9 @@ pub const IMAGE_DURATION: Duration = Duration::from_secs(8);
 /// Whether the screensaver overlay should play audio by default.
 pub const SCREENSAVER_AUDIO: bool = false;
 
+/// Make screen-size copies of oversized still images for screensaver playback.
+pub const SCREENSAVER_PRESCALE_IMAGES: bool = true;
+
 /// Default trigger for the screensaver overlay.
 pub const SCREENSAVER_TRIGGER: &str = "vacancy";
 

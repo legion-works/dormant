@@ -4381,6 +4381,7 @@ gracee_period = "60s"
             screensaver: Some(ScreensaverConfig {
                 trigger: "vacancy".into(),
                 audio: false,
+                prescale_images: true,
                 source: vec![ScreensaverSource {
                     path: Some("/tmp/img.png".into()),
                     urls: Vec::new(),
@@ -4799,6 +4800,7 @@ gracee_period = "60s"
             screensaver: Some(ScreensaverConfig {
                 trigger: "vacancy".into(),
                 audio: false,
+                prescale_images: true,
                 source: vec![ScreensaverSource {
                     path: Some("/tmp/img.png".into()),
                     urls: Vec::new(),

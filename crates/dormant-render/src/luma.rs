@@ -13,6 +13,8 @@ use dormant_core::types::DisplayId;
 use image::{GenericImageView, ImageReader};
 use thiserror::Error;
 
+use crate::prescale::{ScreenCopies, SourceStamp};
+
 /// A source-level luminance class for video items.
 #[allow(missing_docs)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +40,8 @@ pub struct LumaScanJob {
     pub cache: Arc<LumaCache>,
     /// Process-owned catalog updated after a successful scan.
     pub catalog: LumaCatalog,
+    /// Optional screen-size cache for the output using this image.
+    pub screen_copies: Option<ScreenCopies>,
 }
 
 /// Convert one normalized sRGB channel to linear light.
@@ -98,6 +102,18 @@ impl LumaCache {
     /// # Panics
     ///
     /// Panics only if another thread poisoned the cache lock.
+    pub fn scan_path(&self, path: &Path) -> Result<LumaGrid, LumaScanError> {
+        self.scan_path_with_copies(path, None)
+    }
+
+    /// Scan source luminance and, when enabled, prepare a copy for playback.
+    ///
+    /// # Errors
+    /// Returns an error if the source cannot be read or sampled. Cache errors
+    /// do not prevent luminance sampling.
+    ///
+    /// # Panics
+    /// Panics only if another thread poisoned the cache lock.
     #[allow(clippy::too_many_lines)]
     #[allow(
         clippy::cast_possible_truncation,
@@ -105,20 +121,35 @@ impl LumaCache {
         clippy::cast_precision_loss,
         reason = "sample coordinates are bounded by decoded image dimensions"
     )]
-    pub fn scan_path(&self, path: &Path) -> Result<LumaGrid, LumaScanError> {
+    pub fn scan_path_with_copies(
+        &self,
+        path: &Path,
+        copies: Option<&ScreenCopies>,
+    ) -> Result<LumaGrid, LumaScanError> {
         let canonical = path.canonicalize().map_err(LumaScanError::Canonicalize)?;
         let modified = std::fs::metadata(&canonical)
             .map_err(LumaScanError::Metadata)?
             .modified()
             .map_err(LumaScanError::Modified)?;
-        if let Some((_, grid)) = self
+        let copy_request = copies.and_then(|copies| {
+            SourceStamp::read(&canonical)
+                .ok()
+                .map(|stamp| (copies, stamp))
+        });
+        let cached = self
             .entries
             .read()
             .expect("luma cache lock")
             .get(&canonical)
             .filter(|(mtime, _)| *mtime == modified)
-        {
-            return Ok(grid.clone());
+            .map(|(_, grid)| grid.clone());
+        if let Some(grid) = cached {
+            if let Some((copies, stamp)) = &copy_request
+                && let Err(error) = copies.prepare_cached_source(&canonical, stamp)
+            {
+                tracing::debug!(event = "screensaver_prescale_failed", path = %canonical.display(), %error);
+            }
+            return Ok(grid);
         }
         let decoded = ImageReader::open(&canonical)
             .map_err(LumaScanError::Open)?
@@ -160,6 +191,11 @@ impl LumaCache {
             }
         }
         let grid = LumaGrid::new(cells).ok_or(LumaScanError::InvalidGrid)?;
+        if let Some((copies, stamp)) = &copy_request
+            && let Err(error) = copies.prepare_version(&canonical, stamp, &decoded)
+        {
+            tracing::debug!(event = "screensaver_prescale_failed", path = %canonical.display(), %error);
+        }
         let mut entries = self.entries.write().expect("luma cache lock");
         entries.retain(|cached_path, _| cached_path != &canonical);
         entries.insert(canonical, (modified, grid.clone()));

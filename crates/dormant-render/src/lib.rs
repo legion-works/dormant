@@ -49,6 +49,7 @@ mod shift;
 
 pub mod luma;
 pub mod playlist;
+pub mod prescale;
 pub mod settings;
 pub mod wear_order;
 

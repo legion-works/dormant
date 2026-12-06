@@ -687,6 +687,7 @@ mod tests {
         let screensaver = ScreensaverConfig {
             trigger: "vacancy".into(),
             audio: false,
+            prescale_images: true,
             source: vec![source],
             scale_mode: None,
             transition: None,
@@ -1136,6 +1137,7 @@ field = "/val"
         let screensaver = ScreensaverConfig {
             trigger: "vacancy".into(),
             audio: false,
+            prescale_images: true,
             source: vec![source],
             scale_mode: None,
             transition: None,

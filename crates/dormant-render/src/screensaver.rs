@@ -291,6 +291,7 @@ impl MpvPlayer {
             wakeup_write,
             None,
             first_frame_deadline,
+            None,
         )
     }
 
@@ -308,6 +309,7 @@ impl MpvPlayer {
         height: u32,
         wakeup_write: std::os::fd::OwnedFd,
         luma_catalog: Option<LumaCatalog>,
+        screen_copies: Option<&crate::prescale::ScreenCopies>,
     ) -> Result<Self, MpvError> {
         Self::new_with_catalog_and_first_frame_deadline(
             items,
@@ -319,6 +321,7 @@ impl MpvPlayer {
             wakeup_write,
             luma_catalog,
             FIRST_FRAME_DEADLINE,
+            screen_copies,
         )
     }
 
@@ -334,6 +337,7 @@ impl MpvPlayer {
         wakeup_write: std::os::fd::OwnedFd,
         luma_catalog: Option<LumaCatalog>,
         first_frame_deadline: Duration,
+        screen_copies: Option<&crate::prescale::ScreenCopies>,
     ) -> Result<Self, MpvError> {
         // ── Scheme allowlist (PRIMARY security control) ───────────
         // Runs BEFORE any mpv interaction so a rejected item never
@@ -513,7 +517,7 @@ impl MpvPlayer {
         // ── Load playlist items (last fallible step) ───────────────
         // `items` was already filtered through `scheme_allowed` above,
         // so every item is by construction inside the allowlist.
-        player.load_items()?;
+        player.load_items(screen_copies)?;
 
         Ok(player)
     }
@@ -542,7 +546,10 @@ impl MpvPlayer {
     /// The 3-arg form (`loadfile <url> <flags> <options>`) is **rejected** on
     /// mpv 0.41 (`"invalid parameter"` in the IPC probe); the index position
     /// is mandatory despite mpv's help text claiming it's optional.
-    fn load_items(&mut self) -> Result<(), MpvError> {
+    fn load_items(
+        &mut self,
+        screen_copies: Option<&crate::prescale::ScreenCopies>,
+    ) -> Result<(), MpvError> {
         let mpv = self
             .mpv
             .as_mut()
@@ -550,13 +557,17 @@ impl MpvPlayer {
 
         for (i, item) in self.items.iter().enumerate() {
             let flags = if i == 0 { "replace" } else { "append-play" };
+            let uri = screen_copies
+                .map_or(std::borrow::Cow::Borrowed(item.uri.as_str()), |copies| {
+                    crate::prescale::playback_uri(item, copies)
+                });
 
             match item.image_duration {
                 Some(dur) => {
                     let opt = format!("image-display-duration={}", dur.as_secs_f64());
-                    mpv.command("loadfile", &[item.uri.as_str(), flags, "-1", &opt])
+                    mpv.command("loadfile", &[uri.as_ref(), flags, "-1", &opt])
                 }
-                None => mpv.command("loadfile", &[item.uri.as_str(), flags, "-1", ""]),
+                None => mpv.command("loadfile", &[uri.as_ref(), flags, "-1", ""]),
             }
             .map_err(|e| MpvError::Init(format!("loadfile '{}': {e}", item.uri)))?;
         }
@@ -753,7 +764,7 @@ fn resolve_loaded_item(items: &[PlaylistItem], playlist_pos: i64) -> Option<&str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::FromRawFd;
+    use std::os::fd::{FromRawFd, OwnedFd};
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -772,6 +783,77 @@ mod tests {
         assert_eq!(resolve_loaded_item(&items, 1), Some("second.png"));
         assert_eq!(resolve_loaded_item(&items, -1), None);
         assert_eq!(resolve_loaded_item(&items, 9), None);
+    }
+
+    #[test]
+    fn cached_png_preserves_dark_and_saturated_colors_in_mpv() {
+        let dir = tempfile::tempdir().unwrap();
+        let copies = crate::prescale::ScreenCopies::at(dir.path().join("cache"), (64, 64));
+        let luma = crate::luma::LumaCache::new();
+        for (name, left, right) in [
+            ("range.png", [4, 12, 24], [240, 249, 255]),
+            ("chroma.png", [240, 16, 44], [30, 215, 185]),
+        ] {
+            let path = dir.path().join(name);
+            let image = image::RgbImage::from_fn(128, 128, |x, _| {
+                image::Rgb(if x < 64 { left } else { right })
+            });
+            image.save(&path).unwrap();
+            let original_luma = crate::luma::LumaCache::new().scan_path(&path).unwrap();
+            let cached_luma = luma.scan_path_with_copies(&path, Some(&copies)).unwrap();
+            assert_eq!(cached_luma, original_luma);
+            let actual = render_cached_color_fixture(&path, &copies);
+            for (x, expected) in [(16, left), (48, right)] {
+                let start = (32 * 64 + x) * 4;
+                let bgr = &actual[start..start + 3];
+                for (&got, want) in bgr.iter().zip(expected.into_iter().rev()) {
+                    assert!(got.abs_diff(want) <= 2, "{name}: rendered {bgr:?} at x={x}");
+                }
+            }
+        }
+    }
+
+    fn render_cached_color_fixture(path: &Path, copies: &crate::prescale::ScreenCopies) -> Vec<u8> {
+        let (read, write) = make_pipe().unwrap();
+        // SAFETY: make_pipe created both descriptors and transfers ownership.
+        let (read, write) = unsafe { (OwnedFd::from_raw_fd(read), OwnedFd::from_raw_fd(write)) };
+        let item = PlaylistItem {
+            uri: path.to_str().unwrap().into(),
+            ..PlaylistItem::default()
+        };
+        let mut player = MpvPlayer::new_with_catalog_and_first_frame_deadline(
+            vec![item],
+            Duration::from_secs(10),
+            false,
+            ScaleMode::Fit,
+            64,
+            64,
+            write,
+            None,
+            FRAME_PUMP_TIMEOUT,
+            Some(copies),
+        )
+        .unwrap();
+        let mut buf = vec![0; 64 * 64 * 4];
+        let mut probe = libc::pollfd {
+            fd: read.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            if player.render_frame_into(&mut buf).unwrap() && buf.iter().any(|&byte| byte != 0) {
+                let expected = copies.lookup(path).unwrap();
+                let loaded: String = player.mpv.as_ref().unwrap().get_property("path").unwrap();
+                assert_eq!(Path::new(&loaded), expected);
+                return buf;
+            }
+            let mut signal = [0u8; 64];
+            // SAFETY: probe and signal are live buffers; the read fd is non-blocking.
+            unsafe {
+                libc::poll(&raw mut probe, 1, 100);
+                libc::read(read.as_raw_fd(), signal.as_mut_ptr().cast(), signal.len());
+            }
+        }
     }
 
     /// Create a non-blocking `CLOEXEC` pipe.  Returns `(read_fd, write_fd)`.

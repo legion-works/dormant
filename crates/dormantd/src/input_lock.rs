@@ -349,14 +349,21 @@ impl InputLocks {
     }
 
     fn receive(&self, cfg: &Config, topic: &str, payload: &[u8], retained: bool) -> bool {
-        let Ok(payload) = std::str::from_utf8(payload) else {
-            return false;
+        let code = match std::str::from_utf8(payload) {
+            Ok("none") => Some(None),
+            Ok(text) => text.parse::<u8>().ok().map(Some),
+            Err(_) => None,
         };
-        let code = if payload == "none" {
-            None
-        } else if let Ok(code) = payload.parse::<u8>() {
-            Some(code)
-        } else {
+        let Some(code) = code else {
+            let mut preview = String::new();
+            for byte in payload {
+                let escaped = std::ascii::escape_default(*byte);
+                if preview.len() + escaped.len() > 32 {
+                    break;
+                }
+                preview.extend(escaped.map(char::from));
+            }
+            tracing::warn!(event = "input_lock_payload_invalid", %topic, payload_preview = %preview);
             return false;
         };
         let mut values = self.values();
@@ -496,10 +503,36 @@ async fn mqtt_session(
 }
 
 #[cfg(test)]
+mod mqtt_integration;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+
+    struct LogWriter(mpsc::UnboundedSender<String>);
+
+    impl io::Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let _ = self.0.send(String::from_utf8_lossy(bytes).into_owned());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    pub(super) fn log_capture() -> (impl tracing::Subscriber, mpsc::UnboundedReceiver<String>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || LogWriter(tx.clone()))
+            .finish();
+        (subscriber, rx)
+    }
 
     fn config() -> Config {
         serde_json::from_value(serde_json::json!({
@@ -510,6 +543,46 @@ mod tests {
             } }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn malformed_mqtt_payload_is_logged_and_preserves_the_lock() {
+        let cfg = config();
+        let display = DisplayId("panel".into());
+        let locks = InputLocks::default();
+        assert!(locks.receive(&cfg, "kvm/lock", b"16", true));
+        let (subscriber, mut logs) = log_capture();
+        tracing::subscriber::with_default(subscriber, || {
+            for payload in [b"invalid".as_slice(), &[0xff; 40]] {
+                assert!(!locks.receive(&cfg, "kvm/lock", payload, false));
+                assert_eq!(locks.code(&cfg, &display), Some(16));
+                let log = logs
+                    .try_recv()
+                    .expect("malformed lock payload must be logged");
+                assert!(
+                    log.contains("WARN") && log.contains("input_lock_payload_invalid"),
+                    "{log}"
+                );
+                assert!(log.contains("topic=kvm/lock"), "{log}");
+                let preview = log.split_once("payload_preview=").unwrap().1.trim_end();
+                assert!(
+                    preview.len() <= 32,
+                    "preview must have at most 32 bytes: {log}"
+                );
+                assert_eq!(
+                    preview,
+                    if payload[0] == 0xff {
+                        r"\xff\xff\xff\xff\xff\xff\xff\xff"
+                    } else {
+                        "invalid"
+                    }
+                );
+                assert!(
+                    logs.try_recv().is_err(),
+                    "malformed payload must emit one warning"
+                );
+            }
+        });
     }
 
     async fn packet(stream: &mut TcpStream, kind: u8) -> Vec<u8> {

@@ -861,8 +861,8 @@ pub struct StageInfo {
 )]
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct DisplaySnapshot {
-    /// Literal phase name (`"active"`, `"grace"`, `"blanking"`, `"blank_deferred"`, `"blanked"`,
-    /// `"waking"`).
+    /// Literal phase name (`"active"`, `"grace"`, `"render_pending"`, `"staged"`, `"blanking"`,
+    /// `"blank_deferred"`, `"blanked"`, `"waking"`).
     pub phase: String,
     /// Whether the user-activity inhibitor is engaged.
     pub inhibited: bool,

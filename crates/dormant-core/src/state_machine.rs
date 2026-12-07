@@ -1609,7 +1609,7 @@ impl DisplayStateMachine {
                     }
                     // A zero grace period must not spin on an unavailable controller.
                     let interval = if self.timings.grace_period.is_zero() {
-                        Duration::from_secs(1)
+                        crate::config::defaults::BLANK_DEFERRED_RETRY_MIN
                     } else {
                         self.timings.grace_period
                     };

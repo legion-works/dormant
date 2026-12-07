@@ -1,24 +1,32 @@
-//! Persistent shared-display input locks and retained MQTT synchronization.
+//! Persistent shared-display input locks and local input policy.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::{Mutex, MutexGuard};
 
-use dormant_core::config::{Config, Credentials, DisplayScope};
-use dormant_core::rules::ControlMsg;
+use dormant_core::config::defaults::INPUT_LOCK_ACTIVITY_POLL_INTERVAL;
+use dormant_core::config::{Config, DisplayScope};
 use dormant_core::types::DisplayId;
-use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::idle_observation::IdleObservationRx;
 
+#[path = "input_lock_mqtt.rs"]
+mod input_lock_mqtt;
+
+/// MQTT worker entry point for the daemon.
+pub(crate) use input_lock_mqtt::sync_mqtt;
+
+#[cfg(test)]
+#[path = "input_lock_mqtt/mqtt_integration.rs"]
+mod mqtt_integration;
+
 const FILE: &str = "input-locks.json";
-const ACTIVITY_POLL: Duration = Duration::from_secs(1);
 type Overrides = BTreeMap<String, Option<u8>>;
 
+/// Start an idle source for the input lock without sending rule updates.
 pub(crate) fn spawn_activity_source(
     cfg: &Config,
     guard: crate::macos_idle::MacosIdleGuardConfig,
@@ -29,10 +37,10 @@ pub(crate) fn spawn_activity_source(
         cfg.daemon.idle_source,
         vec![crate::idle_source::ActivityRule {
             rule: dormant_core::types::RuleId(crate::idle_source::INPUT_LOCK_ACTIVITY_RULE.into()),
-            idle_threshold: ACTIVITY_POLL,
+            idle_threshold: INPUT_LOCK_ACTIVITY_POLL_INTERVAL,
             blank_when_idle: false,
         }],
-        ACTIVITY_POLL,
+        INPUT_LOCK_ACTIVITY_POLL_INTERVAL,
         cfg.daemon.idle_time_unit,
         guard,
         Some(tx),
@@ -52,6 +60,7 @@ struct Values {
     pending: BTreeMap<String, (String, Option<u8>)>,
 }
 
+/// Store lock values and local observations for shared displays.
 #[derive(Default)]
 pub(crate) struct InputLocks {
     dir: Option<PathBuf>,
@@ -74,12 +83,16 @@ struct Observation {
     logged_no_source: bool,
 }
 
+/// An operator request to set or remove a display input lock.
 #[derive(Clone, Copy)]
 pub(crate) enum LockRequest {
+    /// Use the specified code or the configured default.
     Lock(Option<u8>),
+    /// Remove the lock and ignore the configured lock code.
     Unlock,
 }
 
+/// Stop lock checks for this operator pull until the guard drops.
 pub(crate) struct OperatorPull<'a> {
     locks: &'a InputLocks,
     display: DisplayId,
@@ -98,6 +111,7 @@ impl Drop for OperatorPull<'_> {
 }
 
 impl InputLocks {
+    /// Load saved overrides. Use configuration defaults if none can be read.
     pub(crate) fn load(dir: &Path) -> Self {
         let overrides = match std::fs::read(dir.join(FILE)) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other),
@@ -124,6 +138,7 @@ impl InputLocks {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Use an applicable saved override before the configured lock code.
     pub(crate) fn code(&self, cfg: &Config, display: &DisplayId) -> Option<u8> {
         let dc = cfg.displays.get(&display.0)?;
         self.values()
@@ -140,6 +155,7 @@ impl InputLocks {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Stop lock checks while the guard is active.
     pub(crate) fn begin_operator_pull(&self, display: &DisplayId) -> OperatorPull<'_> {
         *self.pulls().entry(display.clone()).or_default() += 1;
         OperatorPull {
@@ -148,10 +164,12 @@ impl InputLocks {
         }
     }
 
+    /// Check if an operator pull is active.
     pub(crate) fn operator_pull_active(&self, display: &DisplayId) -> bool {
         self.pulls().contains_key(display)
     }
 
+    /// Record input from the render surface for the next reclaim check.
     #[cfg(feature = "render")]
     pub(crate) fn record_input_wake(&self, display: &DisplayId) {
         self.wakes
@@ -160,6 +178,7 @@ impl InputLocks {
             .insert(display.clone(), Instant::now());
     }
 
+    /// Get the last input wake from this display's render surface.
     pub(crate) fn last_input_wake(&self, display: &DisplayId) -> Option<Instant> {
         self.wakes
             .lock()
@@ -174,6 +193,7 @@ impl InputLocks {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Clear the loss check. Do not use the same input again.
     pub(crate) fn clear_loss(&self, display: &DisplayId) {
         if let Some(entry) = self.observations().get_mut(display) {
             entry.off_code = None;
@@ -183,12 +203,14 @@ impl InputLocks {
         }
     }
 
+    /// Cancel the wait for input after a refusal.
     pub(crate) fn clear_refusal(&self, display: &DisplayId) {
         if let Some(entry) = self.observations().get_mut(display) {
             entry.refused = None;
         }
     }
 
+    /// Start the wait for new input before a refused arrival can wake.
     pub(crate) fn refuse_arrival(&self, display: &DisplayId, now: Instant) {
         self.observations()
             .entry(display.clone())
@@ -196,6 +218,7 @@ impl InputLocks {
             .refused = Some(now);
     }
 
+    /// Request one wake if local input occurred after the refusal.
     pub(crate) fn wake_after_refusal(&self, display: &DisplayId, now: Instant) -> bool {
         let Some(activity) = self
             .activity()
@@ -217,6 +240,7 @@ impl InputLocks {
         false
     }
 
+    /// Let this host reclaim the display after loss and new input. Use that input one time.
     pub(crate) fn should_reclaim(
         &self,
         cfg: &Config,
@@ -265,6 +289,7 @@ impl InputLocks {
         false
     }
 
+    /// Get the lock codes in use. Do not include unlocked displays.
     pub(crate) fn snapshot(&self, cfg: &Config) -> BTreeMap<DisplayId, u8> {
         cfg.displays
             .keys()
@@ -275,6 +300,7 @@ impl InputLocks {
             .collect()
     }
 
+    /// Get the codes an operator can lock to without specifying a code.
     pub(crate) fn defaults(cfg: &Config) -> BTreeMap<DisplayId, u8> {
         cfg.displays
             .iter()
@@ -287,6 +313,7 @@ impl InputLocks {
             .collect()
     }
 
+    /// Replace the source for local idle observations.
     pub(crate) fn set_activity_source(&self, rx: IdleObservationRx) {
         *self
             .activity
@@ -294,6 +321,7 @@ impl InputLocks {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rx);
     }
 
+    /// Get the last observation if the source channel is open.
     pub(crate) fn activity(&self) -> Option<crate::idle_observation::IdleObservation> {
         self.activity
             .lock()
@@ -303,6 +331,7 @@ impl InputLocks {
             .map(|rx| rx.borrow().clone())
     }
 
+    /// Save an operator request before it changes the live or published lock.
     pub(crate) fn set(
         &self,
         cfg: &Config,
@@ -346,330 +375,5 @@ impl InputLocks {
         self.dir.as_ref().map_or(Ok(()), |dir| {
             crate::boot_guard::write_atomic_json(dir, FILE, values)
         })
-    }
-
-    fn receive(&self, cfg: &Config, topic: &str, payload: &[u8], retained: bool) -> bool {
-        let code = match std::str::from_utf8(payload) {
-            Ok("none") => Some(None),
-            Ok(text) => text.parse::<u8>().ok().map(Some),
-            Err(_) => None,
-        };
-        let Some(code) = code else {
-            let mut preview = String::new();
-            for byte in payload {
-                let escaped = std::ascii::escape_default(*byte);
-                if preview.len() + escaped.len() > 32 {
-                    break;
-                }
-                preview.extend(escaped.map(char::from));
-            }
-            tracing::warn!(event = "input_lock_payload_invalid", %topic, payload_preview = %preview);
-            return false;
-        };
-        let mut values = self.values();
-        if let Some((_, pending)) = values.pending.get(topic) {
-            if *pending == code && !retained {
-                values.pending.remove(topic);
-            }
-            return false;
-        }
-        let mut changed = false;
-        for (name, dc) in &cfg.displays {
-            if dc.input_lock_topic.as_deref() == Some(topic)
-                && code.is_none_or(|value| dc.accepts_input_lock(value))
-                && values.overrides.get(name) != Some(&code)
-            {
-                values.overrides.insert(name.clone(), code);
-                changed = true;
-            }
-        }
-        if changed && let Err(error) = self.persist(&values.overrides) {
-            tracing::warn!(event = "input_lock_save_failed", %error);
-        }
-        changed
-    }
-}
-
-pub(crate) async fn sync_mqtt(
-    locks: Arc<InputLocks>,
-    mut config: watch::Receiver<Arc<Config>>,
-    mut creds: watch::Receiver<Arc<Credentials>>,
-    ctl: mpsc::Sender<ControlMsg>,
-    cancel: CancellationToken,
-) {
-    loop {
-        let cfg = config.borrow_and_update().clone();
-        let creds_value = creds.borrow_and_update().clone();
-        let sync = async {
-            let topics: Vec<_> = cfg
-                .displays
-                .values()
-                .filter_map(|dc| dc.input_lock_topic.as_deref())
-                .collect();
-            if topics.is_empty() {
-                std::future::pending::<()>().await;
-                return;
-            }
-            let Some((url, auth)) = crate::app::hook_mqtt_config(&cfg, &creds_value) else {
-                return;
-            };
-            let Ok((host, port)) = dormant_core::mqtt::parse_broker_url(&url) else {
-                return;
-            };
-            let client_id = format!(
-                "dormant-lock-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos()
-            );
-            let mut opts = MqttOptions::new(client_id, host, port);
-            if let Some(auth) = auth {
-                opts.set_credentials(auth.username, auth.password);
-            }
-            loop {
-                if let Err(error) = mqtt_session(&locks, &cfg, &topics, &ctl, opts.clone()).await {
-                    tracing::warn!(event = "input_lock_mqtt_unavailable", %error, "keeping the last known input lock");
-                }
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-        };
-        tokio::select! {
-            () = cancel.cancelled() => return,
-            result = config.changed() => if result.is_err() { return; },
-            result = creds.changed() => if result.is_err() { return; },
-            () = sync => tokio::select! {
-                () = cancel.cancelled() => return,
-                () = tokio::time::sleep(Duration::from_secs(5)) => {},
-            },
-        }
-    }
-}
-
-async fn mqtt_session(
-    locks: &InputLocks,
-    cfg: &Config,
-    topics: &[&str],
-    ctl: &mpsc::Sender<ControlMsg>,
-    options: MqttOptions,
-) -> anyhow::Result<()> {
-    let (client, mut events) = AsyncClient::new(options, topics.len().saturating_mul(2).max(2));
-    let mut sent = BTreeMap::new();
-    let mut connected = false;
-    loop {
-        if connected {
-            let values = locks.values();
-            sent.retain(|topic, _| values.pending.contains_key(topic));
-            for (topic, (display, code)) in &values.pending {
-                if cfg
-                    .displays
-                    .get(display)
-                    .is_none_or(|dc| dc.input_lock_topic.as_ref() != Some(topic))
-                    || sent.get(topic) == Some(code)
-                {
-                    continue;
-                }
-                let payload = code.map_or_else(|| "none".to_owned(), |value| value.to_string());
-                if client
-                    .try_publish(topic, QoS::AtLeastOnce, true, payload)
-                    .is_ok()
-                {
-                    sent.insert(topic.clone(), *code);
-                }
-            }
-        }
-        tokio::select! {
-            () = locks.outgoing.notified() => {},
-            event = events.poll() => match event? {
-                Event::Incoming(Packet::ConnAck(_)) => {
-                    for topic in topics {
-                        client.try_subscribe(*topic, QoS::AtLeastOnce)?;
-                    }
-                    connected = true;
-                }
-                Event::Incoming(Packet::SubAck(ack)) if ack.return_codes.contains(&rumqttc::SubscribeReasonCode::Failure) => {
-                    anyhow::bail!("broker refused input lock subscription");
-                }
-                Event::Incoming(Packet::Publish(packet))
-                    if topics.contains(&packet.topic.as_str())
-                        && locks.receive(cfg, &packet.topic, &packet.payload, packet.retain) => {
-                    let _ = ctl.send(ControlMsg::SetInputLocks(locks.snapshot(cfg))).await;
-                }
-                _ => {}
-            },
-        }
-    }
-}
-
-#[cfg(test)]
-mod mqtt_integration;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
-
-    struct LogWriter(mpsc::UnboundedSender<String>);
-
-    impl io::Write for LogWriter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            let _ = self.0.send(String::from_utf8_lossy(bytes).into_owned());
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    pub(super) fn log_capture() -> (impl tracing::Subscriber, mpsc::UnboundedReceiver<String>) {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || LogWriter(tx.clone()))
-            .finish();
-        (subscriber, rx)
-    }
-
-    fn config() -> Config {
-        serde_json::from_value(serde_json::json!({
-            "config_version": 1,
-            "displays": { "panel": {
-                "scope": "shared", "controllers": ["ddcci"], "shared_input_code": 15,
-                "shared_peer_input_code": 16, "input_lock": 15, "input_lock_topic": "kvm/lock"
-            } }
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn malformed_mqtt_payload_is_logged_and_preserves_the_lock() {
-        let cfg = config();
-        let display = DisplayId("panel".into());
-        let locks = InputLocks::default();
-        assert!(locks.receive(&cfg, "kvm/lock", b"16", true));
-        let (subscriber, mut logs) = log_capture();
-        tracing::subscriber::with_default(subscriber, || {
-            for payload in [b"invalid".as_slice(), &[0xff; 40]] {
-                assert!(!locks.receive(&cfg, "kvm/lock", payload, false));
-                assert_eq!(locks.code(&cfg, &display), Some(16));
-                let log = logs
-                    .try_recv()
-                    .expect("malformed lock payload must be logged");
-                assert!(
-                    log.contains("WARN") && log.contains("input_lock_payload_invalid"),
-                    "{log}"
-                );
-                assert!(log.contains("topic=kvm/lock"), "{log}");
-                let preview = log.split_once("payload_preview=").unwrap().1.trim_end();
-                assert!(
-                    preview.len() <= 32,
-                    "preview must have at most 32 bytes: {log}"
-                );
-                assert_eq!(
-                    preview,
-                    if payload[0] == 0xff {
-                        r"\xff\xff\xff\xff\xff\xff\xff\xff"
-                    } else {
-                        "invalid"
-                    }
-                );
-                assert!(
-                    logs.try_recv().is_err(),
-                    "malformed payload must emit one warning"
-                );
-            }
-        });
-    }
-
-    async fn packet(stream: &mut TcpStream, kind: u8) -> Vec<u8> {
-        assert_eq!(stream.read_u8().await.unwrap(), kind);
-        let len = stream.read_u8().await.unwrap();
-        assert!(len < 128);
-        let mut bytes = vec![0; usize::from(len)];
-        stream.read_exact(&mut bytes).await.unwrap();
-        bytes
-    }
-
-    #[tokio::test]
-    async fn input_lock_mqtt_retained_overrides_disk_and_changes_publish_retained() {
-        let dir = tempfile::tempdir().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut cfg = config();
-        cfg.publish.broker_url = Some(format!("mqtt://{}", listener.local_addr().unwrap()));
-        let display = DisplayId("panel".into());
-        let initial = InputLocks::load(dir.path());
-        assert_eq!(initial.code(&cfg, &display), Some(15));
-        initial
-            .set(&cfg, &display, LockRequest::Lock(Some(16)))
-            .unwrap();
-        let locks = Arc::new(InputLocks::load(dir.path()));
-        assert_eq!(
-            locks.code(&cfg, &display),
-            Some(16),
-            "persisted override must win over config"
-        );
-        let (_cfg_tx, cfg_rx) = watch::channel(Arc::new(cfg.clone()));
-        let (_cred_tx, cred_rx) = watch::channel(Arc::new(Credentials::default()));
-        let (ctl, mut updates) = mpsc::channel(8);
-        let cancel = CancellationToken::new();
-        let worker = tokio::spawn(sync_mqtt(
-            locks.clone(),
-            cfg_rx,
-            cred_rx,
-            ctl,
-            cancel.clone(),
-        ));
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            packet(&mut stream, 0x10).await;
-            stream.write_all(&[0x20, 2, 0, 0]).await.unwrap();
-            let subscription = packet(&mut stream, 0x82).await;
-            assert_eq!(&subscription[4..subscription.len() - 1], b"kvm/lock");
-            stream
-                .write_all(&[0x90, 3, subscription[0], subscription[1], 1])
-                .await
-                .unwrap();
-            stream
-                .write_all(b"\x31\x0e\x00\x08kvm/locknone")
-                .await
-                .unwrap();
-            let Some(ControlMsg::SetInputLocks(snapshot)) = updates.recv().await else {
-                panic!("retained lock must update live status");
-            };
-            assert!(
-                snapshot.is_empty(),
-                "retained none must override the persisted code"
-            );
-            assert_eq!(InputLocks::load(dir.path()).code(&cfg, &display), None);
-
-            locks.set(&cfg, &display, LockRequest::Lock(None)).unwrap();
-            let publication = packet(&mut stream, 0x33).await;
-            assert_eq!(&publication[2..10], b"kvm/lock");
-            assert_eq!(
-                &publication[12..],
-                b"15",
-                "lock must publish the configured default with the retain bit"
-            );
-            stream
-                .write_all(&[0x40, 2, publication[10], publication[11]])
-                .await
-                .unwrap();
-            locks.set(&cfg, &display, LockRequest::Unlock).unwrap();
-            let publication = packet(&mut stream, 0x33).await;
-            assert_eq!(
-                &publication[12..],
-                b"none",
-                "unlock must publish none with the retain bit"
-            );
-        })
-        .await
-        .expect("broker exchange must complete");
-        cancel.cancel();
-        worker.await.unwrap();
     }
 }

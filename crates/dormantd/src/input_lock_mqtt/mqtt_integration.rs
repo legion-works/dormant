@@ -1,15 +1,22 @@
 //! Real broker tests for the daemon lock worker. See the `mqtt-integration` CI job.
 
 use std::io;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use dormant_core::config::{Config, Credentials};
+use dormant_core::rules::ControlMsg;
+use dormant_core::types::DisplayId;
+use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 use tracing::instrument::WithSubscriber as _;
 
-use super::{tests::log_capture, *};
+use super::{InputLocks, LockRequest, input_lock_mqtt::log_capture, sync_mqtt};
 
 const DEADLINE: Duration = Duration::from_secs(10);
 

@@ -74,8 +74,9 @@ use dormant_core::observation::{
 };
 use dormant_core::ownership::{AlwaysOwned, OwnershipGate};
 use dormant_core::rules::{
-    ControlMsg, DisplayRuntimeCfg, InhibitorKind, OperationKind, OperationRegistry, RollbackStatus,
-    RuleRuntimeCfg, RulesEngine, RulesEngineConfig, SensorRuntimeCfg, StateSnapshot,
+    ControlMsg, DisplayRuntimeCfg, INHIBITOR_USER_ACTIVITY, InhibitorKind, OperationKind,
+    OperationRegistry, RollbackStatus, RuleRuntimeCfg, RulesEngine, RulesEngineConfig,
+    SensorRuntimeCfg, StateSnapshot,
 };
 use dormant_core::state_machine::{DisplayStateMachine, Phase, SmTimings};
 use dormant_core::traits::{CommandSink, RenderSink, SensorSource};
@@ -6334,7 +6335,7 @@ fn activity_rules(cfg: &Config) -> (Vec<ActivityRule>, Option<Duration>) {
     let mut rules = Vec::new();
     let mut min_poll: Option<Duration> = None;
     for (id, rc) in &cfg.rules {
-        if rc.inhibitors.iter().any(|i| i == "user-activity") {
+        if rc.inhibitors.iter().any(|i| i == INHIBITOR_USER_ACTIVITY) {
             rules.push(ActivityRule {
                 blank_when_idle: rc.blank_when_idle,
                 rule: RuleId(id.clone()),

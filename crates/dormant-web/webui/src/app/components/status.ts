@@ -5,6 +5,7 @@
  * state string (Dashboard sensor/zone rows, Events badges).
  */
 import type { StatusKind } from "./StatusChip";
+import type { DisplayPhase } from "../../api/types";
 
 /**
  * StageKind → human-readable label.
@@ -31,6 +32,7 @@ const STATE_LABELS: Record<string, string> = {
   active: "active",
   grace: "grace",
   blanking: "blanking…",
+  blank_deferred: "blank deferred",
   blanked: "blanked",
   waking: "waking",
   staged: "staged",
@@ -48,6 +50,14 @@ const STATE_LABELS: Record<string, string> = {
 
 export function statusLabel(kind: StatusKind): string {
   return STATE_LABELS[kind] ?? kind;
+}
+
+export function panelPhaseText(phase: DisplayPhase): string {
+  switch (phase) {
+    case "active": return "● ON";
+    case "blank_deferred": return "◐ PENDING";
+    default: return "○ OFF";
+  }
 }
 
 /**

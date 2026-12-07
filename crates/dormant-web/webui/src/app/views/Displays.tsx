@@ -86,6 +86,7 @@ function DisplayRow({
       case "active": return "●";
       case "grace": return "◐";
       case "blanking": return "◑";
+      case "blank_deferred": return "◐";
       case "blanked": return "○";
       case "waking": return "◔";
       case "staged": return "◑";

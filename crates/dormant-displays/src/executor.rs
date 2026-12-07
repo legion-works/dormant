@@ -22,10 +22,8 @@
 //! Iterate the chain in order. For each controller that is both available
 //! and supports the requested mode, attempt `blank(mode)`. The first Ok
 //! wins. Per-controller failures are logged at `warn` and the next controller
-//! is tried; the all-fail case logs `error` and returns a
-//! [`dormant_core::types::CmdFailure`] whose `controller` field is the name
-//! of the *last* controller attempted (or `"none-eligible"` if nothing was
-//! eligible).
+//! is tried. If a write failed, the executor logs an error and returns the last
+//! controller attempted. If no controller could try, it returns a deferral.
 //!
 //! ## Wake semantics — two-layer retry
 //!
@@ -68,7 +66,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use dormant_core::config::defaults::DDC_WAKE_SETTLE;
-use dormant_core::error::{DormantError, E_BLANK_FAILED, E_WAKE_FAILED};
+use dormant_core::error::{DormantError, E_BLANK_DEFERRED, E_BLANK_FAILED, E_WAKE_FAILED};
 use dormant_core::rules::{ControllerHealth, ControllerRole};
 use dormant_core::traits::{
     CommandSink, DisplayController, INPUT_SOURCE_WRITE_UNSUPPORTED, InputSourceTarget, PanelState,
@@ -425,7 +423,7 @@ impl WakeChain {
         last_controller: &mut String,
         supersede_token: &CancellationToken,
     ) -> Result<bool, CmdFailure> {
-        tracing::info!(
+        tracing::debug!(
             event = "executor_reprobe",
             display = %self.display,
             "blank main round failed; attempting on-demand reprobe",
@@ -440,9 +438,15 @@ impl WakeChain {
                 });
             }
             if !available {
+                if health[i].detail.is_none() || *eligible_count == 0 {
+                    health[i].detail = Some("controller unavailable".to_string());
+                }
                 continue;
             }
             if !controller.supported_modes().contains(&mode) {
+                if health[i].detail.is_none() || *eligible_count == 0 {
+                    health[i].detail = Some("mode not supported".to_string());
+                }
                 continue;
             }
             *eligible_count += 1;
@@ -582,21 +586,40 @@ impl WakeChain {
             return Ok(());
         }
 
-        tracing::error!(
+        let error = if eligible_count == 0 {
+            let reasons = health
+                .iter()
+                .filter_map(|row| {
+                    row.detail
+                        .as_ref()
+                        .map(|detail| format!("{}: {detail}", row.name))
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let reasons = if reasons.is_empty() {
+                "empty controller chain"
+            } else {
+                &reasons
+            };
+            format!("{E_BLANK_DEFERRED}: {reasons} (mode={mode:?})")
+        } else {
+            tracing::error!(
             event = "blank_failed",
             display = %self.display,
             mode = ?mode,
             eligible = eligible_count,
             last_controller = %last_controller,
             "blank failed across the entire chain",
-        );
+            );
+            format!("{E_BLANK_FAILED}: no controller succeeded (mode={mode:?})")
+        };
         *self
             .health
             .lock()
             .expect("DisplayExecutor health lock poisoned") = health;
         Err(CmdFailure {
             controller: last_controller,
-            error: format!("{E_BLANK_FAILED}: no controller succeeded (mode={mode:?})"),
+            error,
         })
     }
 
@@ -1909,7 +1932,11 @@ mod tests {
 
         let res = exec.blank(BlankMode::BrightnessZero).await.unwrap_err();
         assert_eq!(res.controller, "none-eligible");
-        assert!(res.error.starts_with(E_BLANK_FAILED));
+        assert!(res.is_blank_deferred());
+        assert!(
+            res.error
+                .contains("A: controller unavailable, B: mode not supported")
+        );
         assert_eq!(a.count_op("blank"), 0);
         assert_eq!(b.count_op("blank"), 0);
     }

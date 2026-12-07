@@ -135,7 +135,7 @@ fn glyph_for(action: &Action) -> Glyph {
 fn submenu_label(display_id: &str, d: &dormant_core::rules::DisplaySnapshot) -> String {
     let glyph = match d.phase.as_str() {
         "active" => "●",
-        "staged" => "◐",
+        "staged" | "blank_deferred" => "◐",
         _ => "○",
     };
     // Staged displays carry the active stage kind in the label so the
@@ -143,6 +143,7 @@ fn submenu_label(display_id: &str, d: &dormant_core::rules::DisplaySnapshot) -> 
     // without opening the submenu.
     let phase_text = match (&d.stage, d.phase.as_str()) {
         (Some(stage), "staged") => format!("staged: {}", stage_kind_label(stage.kind)),
+        (_, "blank_deferred") => "blank deferred".to_string(),
         (_, phase) => phase.to_string(),
     };
     if d.scope == DisplayScope::Shared {
@@ -774,6 +775,12 @@ mod tests {
                 _ => unreachable!(),
             }
         }
+    }
+
+    #[test]
+    fn deferred_blank_uses_pending_glyph_and_label() {
+        let menu = build_menu(Some(&snap(vec![disp("tv", "blank_deferred")])), false, 8137);
+        assert!(menu.iter().any(|entry| matches!(entry, MenuEntry::Submenu { label, .. } if label == "◐ tv — blank deferred")));
     }
 
     // ── Per-display submenus ──────────────────────────────────────────────

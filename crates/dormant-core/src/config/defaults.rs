@@ -53,6 +53,11 @@ pub const BLANK_WHEN_IDLE: bool = false;
 /// How often to poll user-activity state while an activity inhibitor is active.
 pub const ACTIVITY_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Minimum interval between retries of a deferred blank when no controller is
+/// eligible. The retry interval is the grace period. This floor applies when
+/// the grace period is zero, so the retry does not run continuously.
+pub const BLANK_DEFERRED_RETRY_MIN: Duration = Duration::from_secs(1);
+
 /// Number of wake retries before escalating to the next controller or failing.
 pub const WAKE_RETRIES: u32 = 3;
 

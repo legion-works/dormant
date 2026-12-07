@@ -91,11 +91,13 @@ pub fn build_tooltip(inputs: &TooltipInputs<'_>) -> Tooltip {
     let mut parts: Vec<String> = Vec::with_capacity(snap.displays.len());
     for (id, d) in &snap.displays {
         // Phase + paused flag, e.g. `tv: blanked (paused)`.
-        let mut phase = if d.paused {
-            format!("{} (paused)", d.phase)
-        } else {
-            d.phase.clone()
+        let mut phase = match d.phase.as_str() {
+            "blank_deferred" => "blank deferred".to_string(),
+            other => other.to_string(),
         };
+        if d.paused {
+            phase.push_str(" (paused)");
+        }
         // Failure detail — wake attempts outrank a stale blank failure
         // (a display that's currently retrying wake is the more urgent
         // signal); each is mutually exclusive with the other in the

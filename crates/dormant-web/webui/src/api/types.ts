@@ -115,6 +115,11 @@ export interface ControllerHealth {
   detail?: string;
 }
 
+export type DisplayPhase =
+  | "active" | "grace" | "blanking" | "blank_deferred" | "blanked"
+  | "waking" | "render_pending" | "staged"
+  | (string & Record<never, never>);
+
 /**
  * rust: rules.rs DisplaySnapshot
  * serde: `controllers` is `#[serde(default)]` (absent for legacy snapshots).
@@ -129,7 +134,7 @@ export interface ControllerHealth {
  * falls back to `[]`.
  */
 export interface DisplaySnapshot {
-  phase: string; // grep-stable literal: "active" | "grace" | "blanking" | "blanked" | "waking" | "render_pending" | "staged"
+  phase: DisplayPhase;
   inhibited: boolean;
   paused: boolean;
   cmd_gen: number;
@@ -336,7 +341,7 @@ export interface ZoneChangedEvent {
 export interface DisplayPhaseEvent {
   event: "display_phase";
   display: string;
-  phase: string;
+  phase: DisplayPhase;
   cause: string;
 }
 

@@ -191,6 +191,18 @@ mod tests {
     }
 
     #[test]
+    fn decodes_and_formats_a_new_display_phase_string() {
+        let event: DaemonEvent = serde_json::from_str(
+            r#"{"event":"display_phase","display":"desk","phase":"blank_deferred","cause":"no_eligible_controller"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            fmt_event(&event),
+            "display desk: blank_deferred (no_eligible_controller)"
+        );
+    }
+
+    #[test]
     fn fmt_event_wear_snapshot_formats_hours_and_sample_count() {
         let event = DaemonEvent::WearSnapshot {
             display: DisplayId("desk".to_string()),

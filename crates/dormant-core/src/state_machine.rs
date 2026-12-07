@@ -18,7 +18,7 @@
 
 use std::time::Duration;
 
-use crate::types::{BlankMode, DisplayId, LadderStage, StageKind, Tick};
+use crate::types::{BlankMode, CmdFailure, DisplayId, LadderStage, StageKind, Tick};
 
 // ── Phase ──────────────────────────────────────────────────────────────────────
 
@@ -34,6 +34,8 @@ pub enum Phase {
     },
     /// A blank command is in flight, awaiting its result.
     Blanking,
+    /// A blank is pending because no controller could attempt it.
+    BlankDeferred,
     /// Display is blanked (command succeeded).
     Blanked,
     /// A wake command is in flight, awaiting its result.
@@ -173,6 +175,8 @@ pub enum Effect {
     },
     /// Schedule a [`Input::Tick`] at the given monotonic instant.
     ScheduleTickAt(Tick),
+    /// Log the first deferral in a pending blank episode.
+    WarnBlankDeferred(String),
     /// Record a state transition for logging/metrics.
     LogTransition {
         /// Literal name of the source phase.
@@ -247,6 +251,9 @@ pub struct DisplayStateMachine {
     cmd_gen: u64,
     /// Generation of the last issued blank command, for stale-detection.
     last_blank_gen: Option<u64>,
+    blank_attempt_mode: BlankMode,
+    blank_attempt_at: Tick,
+    blank_retry_at: Option<Tick>,
     /// Generation of the last issued wake command, for stale-detection.
     last_wake_gen: Option<u64>,
     /// When the last successful wake completed.
@@ -327,6 +334,9 @@ impl DisplayStateMachine {
             overlays: Overlays::default(),
             cmd_gen: 0,
             last_blank_gen: None,
+            blank_attempt_mode: blank_mode,
+            blank_attempt_at: now,
+            blank_retry_at: None,
             last_wake_gen: None,
             last_wake: None,
             last_blank: None,
@@ -371,6 +381,9 @@ impl DisplayStateMachine {
             overlays: Overlays::default(),
             cmd_gen,
             last_blank_gen: None,
+            blank_attempt_mode: blank_mode,
+            blank_attempt_at: now,
+            blank_retry_at: None,
             last_wake_gen: None,
             last_wake: None,
             last_blank: None,
@@ -403,6 +416,12 @@ impl DisplayStateMachine {
                 sm.phase = Phase::Grace { until };
                 // Overlays are reset — not frozen — so schedule the tick.
                 vec![Effect::ScheduleTickAt(until)]
+            }
+            Phase::BlankDeferred => vec![],
+            Phase::Blanked => {
+                sm.phase = Phase::Blanked;
+                sm.last_blank = Some(now);
+                vec![]
             }
             other => {
                 sm.phase = other;
@@ -696,47 +715,7 @@ impl DisplayStateMachine {
             }
             // BlankResult with matching generation: process.
             (Phase::Blanking, Input::BlankResult { r#gen, result }) => {
-                if Some(r#gen) != self.last_blank_gen {
-                    // Stale generation — ignore, but still fall through to
-                    // the end-of-step invariant check below.
-                    vec![]
-                } else if result.is_ok() {
-                    self.last_blank = Some(now);
-                    if self.pending_wake {
-                        self.pending_wake = false;
-                        self.issue_wake(
-                            vec![Effect::LogTransition {
-                                from: "blanking",
-                                to: "waking",
-                                cause: "presence_during_blank",
-                            }],
-                            now,
-                        )
-                    } else {
-                        self.phase = Phase::Blanked;
-                        let mut effects = vec![Effect::LogTransition {
-                            from: "blanking",
-                            to: "blanked",
-                            cause: "blank_succeeded",
-                        }];
-                        // Schedule stage-tick if this was a ladder controller
-                        // stage with a dwell (non-terminal).
-                        effects.append(&mut self.schedule_stage_tick(now));
-                        effects
-                    }
-                } else {
-                    // Blank failed.
-                    self.pending_wake = false;
-                    if self.zone_present == Some(false) && !self.input_lock_single_stage {
-                        // Zone is still absent — re-enter Grace directly so
-                        // the retry chain has a driver.  No external edge
-                        // required.
-                        self.enter_grace(now, "blank_failed_regrace")
-                    } else {
-                        // Presence returned in the meantime — go Active.
-                        self.enter_active(now, "blank_failed")
-                    }
-                }
+                self.complete_blank(r#gen, result, now)
             }
             // Stale wake result — ignored.
             (Phase::Blanking, Input::WakeResult { .. }) => {
@@ -773,6 +752,7 @@ impl DisplayStateMachine {
             (Phase::Blanking, Input::StageTick { .. } | Input::RenderResult { .. }) => {
                 vec![]
             }
+            (Phase::BlankDeferred, input) => self.step_blank_deferred(input, now),
 
             // ── Blanked ─────────────────────────────────────────────────────
             // Presence returns → wake immediately.
@@ -921,6 +901,7 @@ impl DisplayStateMachine {
                     vec![]
                 } else if result.is_ok() {
                     self.last_wake = Some(now);
+                    self.last_blank = None;
                     self.enter_active(now, "wake_completed")
                 } else {
                     // Wake failed: immediately re-issue with fresh gen (the
@@ -1219,6 +1200,12 @@ impl DisplayStateMachine {
             self.phase_name()
         );
 
+        if result
+            .iter()
+            .any(|effect| matches!(effect, Effect::IssueBlank { .. }))
+        {
+            self.blank_attempt_at = now;
+        }
         result
     }
 
@@ -1304,6 +1291,7 @@ impl DisplayStateMachine {
             Phase::Active => "active",
             Phase::Grace { .. } => "grace",
             Phase::Blanking => "blanking",
+            Phase::BlankDeferred => "blank_deferred",
             Phase::Blanked => "blanked",
             Phase::Waking => "waking",
             Phase::RenderPending { .. } => "render_pending",
@@ -1333,6 +1321,14 @@ impl DisplayStateMachine {
     #[must_use]
     pub fn cmd_gen(&self) -> u64 {
         self.cmd_gen
+    }
+
+    pub(crate) fn phase_for_reload(&self) -> &'static str {
+        match self.phase {
+            Phase::BlankDeferred if self.last_blank_gen.is_some() => "blanking",
+            Phase::BlankDeferred if self.last_blank.is_some() => "blanked",
+            _ => self.phase_name(),
+        }
     }
 
     /// Return the active ladder stage when the machine is in [`Phase::Staged`].
@@ -1384,7 +1380,7 @@ impl DisplayStateMachine {
                 self.pending_wake = true;
                 vec![]
             }
-            Phase::Waking | Phase::Grace { .. } => vec![],
+            Phase::Waking | Phase::Grace { .. } | Phase::BlankDeferred => vec![],
             Phase::RenderPending { .. } | Phase::Staged { .. } => {
                 let mut effects = self.teardown_render(now, "ownership_acquired");
                 effects.append(&mut self.issue_wake(
@@ -1448,6 +1444,7 @@ impl DisplayStateMachine {
     /// All transitions to Active MUST route through this helper so the deferred-
     /// zone-clear chain is never missed.
     fn enter_active(&mut self, now: Tick, cause: &'static str) -> Vec<Effect> {
+        self.blank_retry_at = None;
         // Clear any stale frozen-Grace state (Must 2: frozen state must be
         // impossible to observe from any non-Grace phase).
         self.grace_frozen_remaining = None;
@@ -1513,16 +1510,7 @@ impl DisplayStateMachine {
     /// phase to `Blanking`.  `prefix` effects (e.g. `LogTransition`) are placed
     /// before the `IssueBlank`.
     fn issue_blank(&mut self, prefix: Vec<Effect>) -> Vec<Effect> {
-        self.cmd_gen = self.cmd_gen.wrapping_add(1);
-        let r#gen = self.cmd_gen;
-        self.last_blank_gen = Some(r#gen);
-        self.phase = Phase::Blanking;
-        let mut effects = prefix;
-        effects.push(Effect::IssueBlank {
-            r#gen,
-            mode: self.blank_mode,
-        });
-        effects
+        self.issue_blank_for_mode(prefix, self.blank_mode)
     }
 
     /// Bump the command generation and emit an `IssueWake` effect, setting the
@@ -1546,13 +1534,186 @@ impl DisplayStateMachine {
     /// Issue a blank with a specific mode — used for ladder controller stages
     /// whose mode may differ from the primary.
     fn issue_blank_for_mode(&mut self, prefix: Vec<Effect>, mode: BlankMode) -> Vec<Effect> {
+        self.phase = Phase::Blanking;
+        self.blank_attempt_mode = mode;
+        let mut effects = prefix;
+        effects.push(self.dispatch_blank());
+        effects
+    }
+
+    fn dispatch_blank(&mut self) -> Effect {
         self.cmd_gen = self.cmd_gen.wrapping_add(1);
         let r#gen = self.cmd_gen;
         self.last_blank_gen = Some(r#gen);
-        self.phase = Phase::Blanking;
-        let mut effects = prefix;
-        effects.push(Effect::IssueBlank { r#gen, mode });
-        effects
+        self.blank_retry_at = None;
+        Effect::IssueBlank {
+            r#gen,
+            mode: self.blank_attempt_mode,
+        }
+    }
+
+    fn complete_blank(
+        &mut self,
+        generation: u64,
+        result: Result<(), CmdFailure>,
+        now: Tick,
+    ) -> Vec<Effect> {
+        if self.last_blank_gen != Some(generation) {
+            return vec![];
+        }
+        self.last_blank_gen = None;
+        let wake = std::mem::take(&mut self.pending_wake);
+        let from = self.phase_name();
+        match result {
+            Ok(()) => {
+                self.last_blank = Some(now);
+                if self.phase == Phase::BlankDeferred && !self.owned {
+                    self.enter_active(now, "ownership_yielded")
+                } else if wake {
+                    self.issue_wake(
+                        vec![Effect::LogTransition {
+                            from,
+                            to: "waking",
+                            cause: "presence_during_blank",
+                        }],
+                        now,
+                    )
+                } else {
+                    self.phase = Phase::Blanked;
+                    let mut effects = vec![Effect::LogTransition {
+                        from,
+                        to: "blanked",
+                        cause: "blank_succeeded",
+                    }];
+                    effects.append(&mut self.schedule_stage_tick(now));
+                    effects
+                }
+            }
+            Err(failure) if failure.is_blank_deferred() => {
+                let mut effects = Vec::new();
+                if self.phase != Phase::BlankDeferred {
+                    effects.push(Effect::WarnBlankDeferred(failure.error));
+                }
+                if !self.owned {
+                    effects.extend(self.enter_active(now, "ownership_yielded"));
+                } else if wake {
+                    effects.extend(self.cancel_deferred_blank(now, "presence_during_blank"));
+                } else {
+                    if self.phase != Phase::BlankDeferred {
+                        self.phase = Phase::BlankDeferred;
+                        effects.push(Effect::LogTransition {
+                            from,
+                            to: "blank_deferred",
+                            cause: "no_eligible_controller",
+                        });
+                    }
+                    // A zero grace period must not spin on an unavailable controller.
+                    let interval = if self.timings.grace_period.is_zero() {
+                        crate::config::defaults::BLANK_DEFERRED_RETRY_MIN
+                    } else {
+                        self.timings.grace_period
+                    };
+                    let retry_at = Tick(now.0.max(self.blank_attempt_at.0 + interval));
+                    self.blank_retry_at = Some(retry_at);
+                    effects.push(Effect::ScheduleTickAt(retry_at));
+                }
+                effects
+            }
+            Err(_) if self.phase == Phase::BlankDeferred && !self.owned => {
+                self.enter_active(now, "ownership_yielded")
+            }
+            Err(_) if self.phase == Phase::BlankDeferred && wake => self.issue_wake(
+                vec![Effect::LogTransition {
+                    from,
+                    to: "waking",
+                    cause: "presence_during_blank",
+                }],
+                now,
+            ),
+            Err(_) if self.zone_present == Some(false) && !self.input_lock_single_stage => {
+                self.enter_grace(now, "blank_failed_regrace")
+            }
+            Err(_) => self.enter_active(now, "blank_failed"),
+        }
+    }
+
+    fn step_blank_deferred(&mut self, input: Input, now: Tick) -> Vec<Effect> {
+        match input {
+            Input::Tick => {
+                let mut effects = self.maybe_auto_resume(now);
+                effects.extend(self.retry_deferred_blank(now));
+                effects
+            }
+            Input::InhibitorChanged(inhibited) => {
+                self.overlays.inhibited = inhibited;
+                self.retry_deferred_blank(now)
+            }
+            Input::Pause { until } => {
+                self.overlays.paused = Some(PauseState { until });
+                until.into_iter().map(Effect::ScheduleTickAt).collect()
+            }
+            Input::Resume => {
+                self.overlays.paused = None;
+                self.retry_deferred_blank(now)
+            }
+            Input::ZonePresent(present) => {
+                self.zone_present = Some(present);
+                if present {
+                    self.cancel_deferred_blank(now, "presence_detected")
+                } else {
+                    vec![]
+                }
+            }
+            Input::InputWake => self.cancel_deferred_blank(now, "input_wake"),
+            Input::ForceWake => self.cancel_deferred_blank(now, "force_wake"),
+            Input::OwnershipChanged(owns) => {
+                self.owned = owns;
+                if !owns && self.blank_retry_at.is_some() {
+                    self.enter_active(now, "ownership_yielded")
+                } else {
+                    vec![]
+                }
+            }
+            Input::BlankResult { r#gen, result } => self.complete_blank(r#gen, result, now),
+            Input::ForceBlank
+            | Input::SoftBlank
+            | Input::StageTick { .. }
+            | Input::RenderResult { .. }
+            | Input::WakeResult { .. } => vec![],
+            Input::InputLockRefuseArrival => self.refuse_input_arrival(now),
+        }
+    }
+
+    fn retry_deferred_blank(&mut self, now: Tick) -> Vec<Effect> {
+        if self.owned
+            && !self.overlays.inhibited
+            && self.overlays.paused.is_none()
+            && self.blank_retry_at.is_some_and(|deadline| now >= deadline)
+        {
+            vec![self.dispatch_blank()]
+        } else {
+            vec![]
+        }
+    }
+
+    fn cancel_deferred_blank(&mut self, now: Tick, cause: &'static str) -> Vec<Effect> {
+        if self.last_blank_gen.is_some() {
+            self.pending_wake = true;
+            return vec![];
+        }
+        self.blank_retry_at = None;
+        if self.last_blank.is_some() && self.owned {
+            self.issue_wake(
+                vec![Effect::LogTransition {
+                    from: self.phase_name(),
+                    to: "waking",
+                    cause,
+                }],
+                now,
+            )
+        } else {
+            self.enter_active(now, cause)
+        }
     }
 
     // ── Ladder stage helpers ──────────────────────────────────────────────

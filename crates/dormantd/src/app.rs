@@ -172,6 +172,7 @@ fn active_sampler_display_context(
     let phase = match phase {
         Some("grace") => Phase::Grace { until: Tick::now() },
         Some("blanking") => Phase::Blanking,
+        Some("blank_deferred") => Phase::BlankDeferred,
         Some("blanked") => Phase::Blanked,
         Some("waking") => Phase::Waking,
         _ => Phase::Active,
@@ -4393,10 +4394,10 @@ impl Runner {
             self.record_reload_lifecycle_stage("snapshot_bypassed");
             None
         } else {
-            request_snapshot(&old_ctl).await
+            request_snapshot(&old_ctl, ControlMsg::ReloadSnapshot).await
         };
         #[cfg(not(any(test, feature = "test-util")))]
-        let preliminary = request_snapshot(&old_ctl).await;
+        let preliminary = request_snapshot(&old_ctl, ControlMsg::ReloadSnapshot).await;
 
         // ── Quiesce rule-less displays with pending command results ──────────
         // A rule-less display with phase "blanking" has no result driver after
@@ -4440,7 +4441,10 @@ impl Runner {
                                 .iter()
                                 .find(|(did, _)| did == id)
                                 .is_none_or(|(_, d)| {
-                                    matches!(d.phase.as_str(), "blanked" | "active")
+                                    matches!(
+                                        d.phase.as_str(),
+                                        "blanked" | "active" | "blank_deferred"
+                                    )
                                 })
                         })
                     } else {
@@ -4453,7 +4457,7 @@ impl Runner {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(200)).await;
-                    if let Some(s) = request_snapshot(&old_ctl).await {
+                    if let Some(s) = request_snapshot(&old_ctl, ControlMsg::ReloadSnapshot).await {
                         snapshot = Some(s);
                     }
                 }
@@ -5239,7 +5243,7 @@ fn write_lkg(dir: &std::path::Path, source: &'static str, bytes: &[u8]) -> std::
 /// test can hand it a manufactured closed channel directly (P11) without
 /// needing to wedge a real running engine.
 async fn watchdog_probe(ctl: &mpsc::Sender<ControlMsg>) -> Option<StateSnapshot> {
-    request_snapshot(ctl).await
+    request_snapshot(ctl, ControlMsg::Snapshot).await
 }
 
 /// The probe→ping decision (spec §6.3 invariant #3, F3 reviewer finding
@@ -7319,9 +7323,12 @@ fn changed_dispatch_dark_displays(
 }
 
 /// Request a snapshot from a generation's engine (bounded).
-async fn request_snapshot(ctl: &mpsc::Sender<ControlMsg>) -> Option<StateSnapshot> {
+async fn request_snapshot(
+    ctl: &mpsc::Sender<ControlMsg>,
+    request: fn(oneshot::Sender<StateSnapshot>) -> ControlMsg,
+) -> Option<StateSnapshot> {
     let (tx, rx) = oneshot::channel();
-    if ctl.send(ControlMsg::Snapshot(tx)).await.is_err() {
+    if ctl.send(request(tx)).await.is_err() {
         return None;
     }
     tokio::time::timeout(Duration::from_secs(2), rx)

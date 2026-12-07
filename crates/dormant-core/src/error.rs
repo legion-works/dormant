@@ -22,6 +22,8 @@ pub const E_CREDS_MISSING: &str = "E_CREDS_MISSING";
 pub const E_MODE_UNSUPPORTED: &str = "E_MODE_UNSUPPORTED";
 /// A blank command failed.
 pub const E_BLANK_FAILED: &str = "E_BLANK_FAILED";
+/// No controller was eligible to execute the blank command.
+pub const E_BLANK_DEFERRED: &str = "E_BLANK_DEFERRED";
 /// A wake command failed.
 pub const E_WAKE_FAILED: &str = "E_WAKE_FAILED";
 /// A wake-on-reload command failed.

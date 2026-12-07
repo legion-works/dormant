@@ -305,6 +305,16 @@ pub struct CmdFailure {
     pub error: String,
 }
 
+impl CmdFailure {
+    /// Return true if no controller could attempt the blank.
+    #[must_use]
+    pub fn is_blank_deferred(&self) -> bool {
+        self.error
+            .split_once(':')
+            .is_some_and(|(code, _)| code == crate::error::E_BLANK_DEFERRED)
+    }
+}
+
 impl fmt::Display for CmdFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.controller, self.error)

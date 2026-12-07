@@ -16,6 +16,7 @@ import {
   Card,
   StatusChip,
   phaseChipLabel,
+  panelPhaseText,
   useConfirmDialog,
   normalizeWearGrid,
   WearHeatMap,
@@ -228,7 +229,7 @@ export default function DisplayDetail({ id, snapshot, config, rule, wear, wearEr
 
           {/* State box */}
           <div className={`display-detail__state-box${snapshot.phase === "active" ? " display-detail__state-box--active" : ""}`}>
-            {snapshot.phase === "active" ? "● ON" : "○ OFF"}
+            {panelPhaseText(snapshot.phase)}
           </div>
 
           {/* Fact rows */}

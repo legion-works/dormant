@@ -104,7 +104,9 @@ phase, not occupancy.
 The `display/.../phase` payload is a JSON object so HA's
 `value_template: "{{ value_json.phase }}"` parses the literal phase
 straight out of the published topic. Available literals:
-`active | grace | blanking | blanked | waking | staged`.
+`active | grace | blanking | blank_deferred | blanked | waking | render_pending | staged`.
+In `blank_deferred`, no controller is available for the requested mode.
+The phase stays the same while the daemon checks for an available controller.
 
 Each HA discovery config declares `availability` with the global
 LWT topic (`dormant/<instance>/availability`). Sensor entities

@@ -423,6 +423,14 @@ mod tests {
     }
 
     #[test]
+    fn renders_a_snapshot_with_a_new_phase_string() {
+        let mut wire = serde_json::to_value(canned_snapshot()).unwrap();
+        wire["displays"][0][1]["phase"] = "blank_deferred".into();
+        let snapshot: StateSnapshot = serde_json::from_value(wire).unwrap();
+        assert!(render_table_with_sampling(&snapshot, None).contains("blank_deferred"));
+    }
+
+    #[test]
     fn table_contains_zone_present() {
         let snap = canned_snapshot();
         assert!(

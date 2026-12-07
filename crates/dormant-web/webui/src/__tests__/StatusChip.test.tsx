@@ -4,6 +4,7 @@
 import { describe, it, expect } from "vitest";
 import { render } from "@testing-library/react";
 import StatusChip from "../app/components/StatusChip";
+import { panelPhaseText } from "../app/components/status";
 
 describe("StatusChip", () => {
   // Green states → existing DS token --success / --success-muted
@@ -35,7 +36,7 @@ describe("StatusChip", () => {
   );
 
   // Yellow states → existing DS token --warning / --warning-muted
-  it.each(["grace", "blanking", "unavailable"])(
+  it.each(["grace", "blanking", "blank_deferred", "unavailable"])(
     "%s maps to warning class (DS --warning token)",
     (kind) => {
       const { container } = render(<StatusChip kind={kind} />);
@@ -85,6 +86,12 @@ describe("StatusChip", () => {
     const el = container.querySelector(".status-chip");
     expect(el!.className).toContain("status-chip--muted");
     expect(el?.textContent).toContain("some-weird-state");
+  });
+
+  it("shows a deferred blank as pending, not off", () => {
+    const { container } = render(<StatusChip kind="blank_deferred" />);
+    expect(container.textContent).toBe("blank deferred");
+    expect(panelPhaseText("blank_deferred")).toBe("◐ PENDING");
   });
 
   it("appends className prop", () => {

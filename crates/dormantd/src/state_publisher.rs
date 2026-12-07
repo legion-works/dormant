@@ -2603,7 +2603,7 @@ mod tests {
     #[test]
     fn event_and_snapshot_display_phase_payloads_cannot_drift() {
         let cfg = enabled_cfg();
-        let phase = "grace";
+        let phase = "blank_deferred";
         let event = DaemonEvent::DisplayPhase {
             display: DisplayId("main".into()),
             phase: phase.into(),

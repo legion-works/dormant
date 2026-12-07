@@ -8,7 +8,7 @@
  */
 import { useNavigate } from "../nav";
 import { useLiveState, useEventLog } from "../hooks/useLiveState";
-import { Card, StatusChip, WearCard, useConfirmDialog, statusLabel, phaseChipLabel } from "../components";
+import { Card, StatusChip, WearCard, useConfirmDialog, statusLabel, phaseChipLabel, panelPhaseText } from "../components";
 import { badgeForEvent, messageForEvent } from "./eventFormat";
 import type { SensorSnapshot, ZoneSnapshot, DisplaySnapshot, DisplayConfig, RuleConfig } from "../../api/types";
 import { postBlank, postWake, postSwitch, postPush } from "../../api/client";
@@ -301,7 +301,7 @@ function PanelTile({ id, snap, dc, displayRules, zones, ruleCfgs, kvm, dimmed }:
       {/* State box — bordered status display */}
       <div className={`panel-tile__state-box${snap.phase === "active" ? " panel-tile__state-box--active" : ""}`}>
         <span className="panel-tile__state-box-text">
-          {snap.phase === "active" ? "● ON" : "○ OFF"}
+          {panelPhaseText(snap.phase)}
         </span>
         {observedInput != null && shared && (
           <span className="panel-tile__state-box-input">

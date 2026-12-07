@@ -24,6 +24,7 @@ export type StatusKind =
   | "active"
   | "grace"
   | "blanking"
+  | "blank_deferred"
   | "blanked"
   | "waking"
   | "paused"
@@ -61,6 +62,7 @@ const STATUS_CLASS_MAP: Record<string, string> = {
   // Yellow — grace / blanking / staging / unavailable
   grace: "warning",
   blanking: "warning",
+  blank_deferred: "warning",
   staged: "warning",
   render_pending: "warning",
   unavailable: "warning",

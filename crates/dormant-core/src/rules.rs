@@ -44,7 +44,7 @@ use crate::coordination::CoordinationHandle;
 use crate::error::DormantError;
 use crate::observation::{DaemonObservation, GenerationId, ObservationHub};
 use crate::ownership::OwnershipGate;
-use crate::state_machine::{DisplayStateMachine, Effect, Input, SmTimings};
+use crate::state_machine::{DisplayStateMachine, Effect, Input, Phase, SmTimings};
 use crate::traits::{CommandSink, PanelState, PowerState, RenderSink};
 use crate::types::{
     BlankMode, CmdFailure, DisplayId, LadderStage, PresenceEvent, RuleId, SensorId, SensorState,
@@ -325,6 +325,8 @@ pub enum ControlMsg {
     InputLockRefuseArrival(DisplayId),
     /// Request a current snapshot of engine state.
     Snapshot(oneshot::Sender<StateSnapshot>),
+    /// Request a snapshot that exposes physical writes in flight for reload.
+    ReloadSnapshot(oneshot::Sender<StateSnapshot>),
     /// Subscribe to [`DaemonEvent`]s from this point forward.
     SubscribeEvents(oneshot::Sender<broadcast::Receiver<DaemonEvent>>),
     /// Set the user-activity inhibitor state for a rule (or every rule).
@@ -859,7 +861,7 @@ pub struct StageInfo {
 )]
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct DisplaySnapshot {
-    /// Literal phase name (`"active"`, `"grace"`, `"blanking"`, `"blanked"`,
+    /// Literal phase name (`"active"`, `"grace"`, `"blanking"`, `"blank_deferred"`, `"blanked"`,
     /// `"waking"`).
     pub phase: String,
     /// Whether the user-activity inhibitor is engaged.
@@ -1616,7 +1618,7 @@ impl RulesEngine {
                 }
                 res = self.results_rx.recv() => {
                     if let Some(r) = res {
-                        self.handle_internal_result(r, now_tick);
+                        self.handle_internal_result(r, Tick::now());
                     }
                     // None = no senders alive — fall through; the loop will
                     // re-enter select!.  Other arms (events, ctl, timer) keep
@@ -1919,7 +1921,8 @@ impl RulesEngine {
                 );
                 let _ = self.event_tx.send(ev);
             }
-            ControlMsg::Snapshot(tx) => self.send_snapshot(tx),
+            ControlMsg::Snapshot(tx) => self.send_snapshot(tx, false),
+            ControlMsg::ReloadSnapshot(tx) => self.send_snapshot(tx, true),
             ControlMsg::SubscribeEvents(tx) => {
                 let _ = tx.send(self.event_tx.subscribe());
             }
@@ -2656,7 +2659,7 @@ impl RulesEngine {
         controllers
     }
 
-    fn send_snapshot(&self, tx: oneshot::Sender<StateSnapshot>) {
+    fn send_snapshot(&self, tx: oneshot::Sender<StateSnapshot>, for_reload: bool) {
         let now_sys = std::time::SystemTime::now();
         let sensors = self
             .cfg
@@ -2724,7 +2727,12 @@ impl RulesEngine {
                 displays.push((
                     dcfg.display.0.clone(),
                     DisplaySnapshot {
-                        phase: m.phase_name().to_string(),
+                        phase: if for_reload {
+                            m.phase_for_reload()
+                        } else {
+                            m.phase_name()
+                        }
+                        .to_string(),
                         inhibited: m.overlays().inhibited,
                         paused: m.overlays().paused.is_some(),
                         cmd_gen: m.cmd_gen(),
@@ -2767,6 +2775,7 @@ impl RulesEngine {
                 let failure: Option<CmdFailure> = result.as_ref().err().cloned();
                 self.step_machine(&display, Input::BlankResult { r#gen, result }, now);
                 match failure {
+                    Some(f) if f.is_blank_deferred() => {}
                     Some(f) => {
                         self.last_blank_failed.insert(display.clone());
                         let _ = self.event_tx.send(DaemonEvent::BlankFailure {
@@ -2897,7 +2906,16 @@ impl RulesEngine {
                 match timer_entry {
                     TimerEntry::DisplayTick(display) => {
                         self.feed_ownership(&display, deadline);
-                        self.step_machine(&display, Input::Tick, deadline);
+                        let tick = if self
+                            .machines
+                            .get(&display)
+                            .is_some_and(|m| *m.phase() == Phase::BlankDeferred)
+                        {
+                            now
+                        } else {
+                            deadline
+                        };
+                        self.step_machine(&display, Input::Tick, tick);
                     }
                     TimerEntry::DisplayStageTick(display, stage_gen) => {
                         self.feed_ownership(&display, deadline);
@@ -3068,6 +3086,9 @@ impl RulesEngine {
             Effect::ScheduleTickAt(tick) => {
                 self.timers
                     .push(Reverse((tick, TimerEntry::DisplayTick(display_id.clone()))));
+            }
+            Effect::WarnBlankDeferred(reason) => {
+                tracing::warn!(event = "blank_deferred", display = %display_id, %reason);
             }
             Effect::ScheduleStageTickAt { r#gen, at } => {
                 self.timers.push(Reverse((
@@ -5743,6 +5764,260 @@ mod tests {
             events.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
+    }
+
+    fn blank_deferral_case() -> (RulesEngine, DisplayId, Arc<RecordingSink>, Duration) {
+        let display = DisplayId("mon".into());
+        let sink = Arc::new(RecordingSink::new());
+        let executors =
+            HashMap::from([(display.clone(), Arc::clone(&sink) as Arc<dyn CommandSink>)]);
+        let engine = manual_display_engine(
+            display.clone(),
+            executors,
+            Arc::new(crate::ownership::AlwaysOwned),
+        );
+        let grace = engine.cfg.displays[0].timings.grace_period;
+        (engine, display, sink, grace)
+    }
+
+    fn no_eligible_blank() -> Result<(), CmdFailure> {
+        Err(CmdFailure {
+            controller: "none-eligible".into(),
+            error: "E_BLANK_DEFERRED: ddcci: controller unavailable".into(),
+        })
+    }
+
+    async fn next_blank_result(engine: &mut RulesEngine) -> InternalResult {
+        tokio::time::timeout(Duration::from_millis(10), engine.results_rx.recv())
+            .await
+            .expect("scheduled blank must produce a result by the deadline")
+            .expect("result channel must remain open")
+    }
+
+    async fn expire_blank_grace(engine: &mut RulesEngine, grace: Duration) {
+        tokio::time::advance(grace).await;
+        engine.fire_due_timers(Tick::now());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blank_deferral_warns_once_without_phase_churn() {
+        struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for LogWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                std::io::Write::write(&mut *self.0.lock().unwrap(), bytes)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (mut engine, display, sink, grace) = blank_deferral_case();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = Arc::clone(&log);
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || LogWriter(Arc::clone(&captured)))
+            .finish();
+        let dispatch = tracing::Dispatch::new(subscriber);
+        let mut events = engine.event_tx.subscribe();
+        engine
+            .machines
+            .get_mut(&display)
+            .unwrap()
+            .set_user_idle(true);
+        engine.step_machine(&display, Input::ZonePresent(false), Tick::now());
+        for _ in 0..4 {
+            sink.push_blank_result(no_eligible_blank());
+            expire_blank_grace(&mut engine, grace).await;
+            let result = next_blank_result(&mut engine).await;
+            tracing::dispatcher::with_default(&dispatch, || {
+                engine.handle_internal_result(result, Tick::now());
+            });
+        }
+
+        let mut phases = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let DaemonEvent::DisplayPhase { phase, .. } = event {
+                phases.push(phase);
+            }
+        }
+        assert_eq!(
+            phases,
+            ["grace", "blanking", "blank_deferred"],
+            "no eligible controller must not restart grace or emit repeated phase changes"
+        );
+        assert_eq!(
+            snapshot_of(&mut engine).displays[0].1.phase,
+            "blank_deferred"
+        );
+        let log = log.lock().unwrap();
+        let warnings: Vec<serde_json::Value> = String::from_utf8_lossy(&log)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|event: &serde_json::Value| {
+                event["level"] == "WARN" && event["fields"]["event"] == "blank_deferred"
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1, "one WARN per blank deferral episode");
+        assert!(
+            warnings[0]["fields"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("ddcci: controller unavailable")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blank_deferral_rechecks_soft_intent_within_one_grace() {
+        let (mut engine, display, sink, grace) = blank_deferral_case();
+        sink.push_blank_result(no_eligible_blank());
+        engine.handle_control(ControlMsg::SoftBlank(display));
+        let result = next_blank_result(&mut engine).await;
+        let deferred_at = Tick::now();
+        engine.handle_internal_result(result, deferred_at);
+        expire_blank_grace(&mut engine, grace).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            sink.log().as_slice(),
+            &[
+                (Duration::ZERO, SinkCmd::Blank(BlankMode::PowerOff)),
+                (grace, SinkCmd::Blank(BlankMode::PowerOff))
+            ],
+            "pending soft blank must retry and blank within one grace period after recovery"
+        );
+        let result = next_blank_result(&mut engine).await;
+        engine.handle_internal_result(result, Tick::now());
+        assert_eq!(snapshot_of(&mut engine).displays[0].1.phase, "blanked");
+        assert!(Tick::now().0 <= deferred_at.0 + grace);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blank_deferral_then_write_error_keeps_normal_regrace() {
+        let (mut engine, display, sink, grace) = blank_deferral_case();
+        let mut events = engine.event_tx.subscribe();
+        sink.push_blank_result(no_eligible_blank());
+        engine.step_machine(&display, Input::ZonePresent(false), Tick::now());
+        expire_blank_grace(&mut engine, grace).await;
+        let result = next_blank_result(&mut engine).await;
+        engine.handle_internal_result(result, Tick::now());
+        while let Ok(event) = events.try_recv() {
+            assert!(
+                !matches!(event, DaemonEvent::BlankFailure { .. }),
+                "no eligible controller must not be reported as a write failure"
+            );
+        }
+
+        sink.push_blank_result(Err(CmdFailure {
+            controller: "ddcci".into(),
+            error: "E_BLANK_FAILED: write failed".into(),
+        }));
+        expire_blank_grace(&mut engine, grace).await;
+        let result = next_blank_result(&mut engine).await;
+        engine.handle_internal_result(result, Tick::now());
+        assert_eq!(snapshot_of(&mut engine).displays[0].1.phase, "grace");
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+                event, DaemonEvent::BlankFailure { controller, .. } if controller == "ddcci"
+            ))
+        );
+        expire_blank_grace(&mut engine, grace).await;
+        let result = next_blank_result(&mut engine).await;
+        engine.handle_internal_result(result, Tick::now());
+        assert_eq!(snapshot_of(&mut engine).displays[0].1.phase, "blanked");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blank_deferral_input_cancels_pending_blank_without_waking_hardware() {
+        let (mut engine, display, sink, grace) = blank_deferral_case();
+        sink.push_blank_result(no_eligible_blank());
+        engine.step_machine(&display, Input::ZonePresent(false), Tick::now());
+        expire_blank_grace(&mut engine, grace).await;
+        let result = next_blank_result(&mut engine).await;
+        engine.handle_internal_result(result, Tick::now());
+        assert_eq!(
+            snapshot_of(&mut engine).displays[0].1.phase,
+            "blank_deferred",
+            "input must cancel a pending blank, not a restarted grace countdown"
+        );
+        engine
+            .machines
+            .get_mut(&display)
+            .unwrap()
+            .set_input_wake_hold_active(true);
+        engine.handle_control(ControlMsg::InputWake(display));
+        expire_blank_grace(&mut engine, grace).await;
+        assert_eq!(snapshot_of(&mut engine).displays[0].1.phase, "active");
+        assert!(matches!(
+            sink.log().as_slice(),
+            [(_, SinkCmd::Blank(BlankMode::PowerOff))]
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blank_deferral_input_lock_soft_stage_exits_without_escalation() {
+        for input in [
+            Input::InputWake,
+            Input::ZonePresent(true),
+            Input::OwnershipChanged(false),
+        ] {
+            let display = DisplayId("mon".into());
+            let sink = Arc::new(RecordingSink::new());
+            let mut engine = manual_engine_with_ladder(
+                display.clone(),
+                HashMap::from([(display.clone(), Arc::clone(&sink) as Arc<dyn CommandSink>)]),
+                HashMap::new(),
+                vec![
+                    LadderStage {
+                        kind: StageKind::Controller(BlankMode::BrightnessZero),
+                        dwell: Some(Duration::from_secs(2)),
+                    },
+                    LadderStage {
+                        kind: StageKind::Controller(BlankMode::PowerOff),
+                        dwell: None,
+                    },
+                ],
+                Arc::new(crate::ownership::AlwaysOwned),
+            );
+            let grace = engine.cfg.displays[0].timings.grace_period;
+            engine.step_machine(&display, Input::ZonePresent(false), Tick::now());
+            sink.push_blank_result(no_eligible_blank());
+            engine.step_machine(&display, Input::InputLockRefuseArrival, Tick::now());
+            let result = next_blank_result(&mut engine).await;
+            engine.handle_internal_result(result, Tick::now());
+            assert_eq!(
+                snapshot_of(&mut engine).displays[0].1.phase,
+                "blank_deferred"
+            );
+            engine.step_machine(&display, input, Tick::now());
+            expire_blank_grace(&mut engine, grace).await;
+            assert_eq!(snapshot_of(&mut engine).displays[0].1.phase, "active");
+            assert!(matches!(
+                sink.log().as_slice(),
+                [(_, SinkCmd::Blank(BlankMode::BrightnessZero))]
+            ));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blank_deferral_reload_snapshot_distinguishes_waiting_from_in_flight() {
+        let (mut engine, display, sink, grace) = blank_deferral_case();
+        sink.push_blank_result(no_eligible_blank());
+        engine.handle_control(ControlMsg::ForceBlank(display));
+        let result = next_blank_result(&mut engine).await;
+        engine.handle_internal_result(result, Tick::now());
+        let (tx, rx) = oneshot::channel();
+        engine.handle_control(ControlMsg::ReloadSnapshot(tx));
+        assert_eq!(rx.await.unwrap().displays[0].1.phase, "blank_deferred");
+
+        expire_blank_grace(&mut engine, grace).await;
+        let (tx, rx) = oneshot::channel();
+        engine.handle_control(ControlMsg::ReloadSnapshot(tx));
+        assert_eq!(rx.await.unwrap().displays[0].1.phase, "blanking");
+        assert_eq!(
+            snapshot_of(&mut engine).displays[0].1.phase,
+            "blank_deferred"
+        );
     }
 
     #[tokio::test]

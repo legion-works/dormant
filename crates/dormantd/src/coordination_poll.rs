@@ -567,8 +567,7 @@ async fn poll_once(
     });
 }
 
-/// Look up the per-display knob, query confirmed presence, and either fire
-/// the hook immediately, defer to a later poll tick, or fail open.
+/// Use new input to wake after a refusal or reclaim the locked input.
 async fn update_input_lock(
     deps: &CoordinationPollDeps,
     cfg: &Config,
@@ -618,6 +617,8 @@ async fn update_input_lock(
     }
 }
 
+/// Look up the per-display knob, query confirmed presence, and either fire
+/// the hook immediately, defer to a later poll tick, or fail open.
 async fn fire_observed_gain_with_presence_gate(
     deps: &CoordinationPollDeps,
     config: &Config,

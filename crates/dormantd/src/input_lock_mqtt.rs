@@ -6,6 +6,7 @@ use std::sync::Arc;
 use dormant_core::config::defaults::INPUT_LOCK_MQTT_RECONNECT_DELAY;
 use dormant_core::config::{Config, Credentials};
 use dormant_core::rules::ControlMsg;
+use dormant_sensors::mqtt::macos_local_network_hint;
 use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -99,9 +100,30 @@ pub(crate) async fn sync_mqtt(
             if let Some(auth) = auth {
                 opts.set_credentials(auth.username, auth.password);
             }
+            let mut outage_reported = false;
             loop {
-                if let Err(error) = mqtt_session(&locks, &cfg, &topics, &ctl, opts.clone()).await {
-                    tracing::warn!(event = "input_lock_mqtt_unavailable", %error, "keeping the last known input lock");
+                if let Err(error) = mqtt_session(
+                    &locks,
+                    &cfg,
+                    &topics,
+                    &ctl,
+                    opts.clone(),
+                    &mut outage_reported,
+                )
+                .await
+                {
+                    let hint = match error.downcast_ref::<rumqttc::ConnectionError>() {
+                        Some(rumqttc::ConnectionError::Io(error)) => {
+                            macos_local_network_hint(cfg!(target_os = "macos"), error)
+                        }
+                        _ => None,
+                    };
+                    if outage_reported {
+                        tracing::debug!(event = "input_lock_mqtt_unavailable", %error, hint);
+                    } else {
+                        tracing::warn!(event = "input_lock_mqtt_unavailable", %error, hint, "keeping the last known input lock");
+                        outage_reported = true;
+                    }
                 }
                 tokio::time::sleep(INPUT_LOCK_MQTT_RECONNECT_DELAY).await;
             }
@@ -124,6 +146,7 @@ async fn mqtt_session(
     topics: &[&str],
     ctl: &mpsc::Sender<ControlMsg>,
     options: MqttOptions,
+    outage_reported: &mut bool,
 ) -> anyhow::Result<()> {
     let (client, mut events) = AsyncClient::new(options, topics.len().saturating_mul(2).max(2));
     let mut sent = BTreeMap::new();
@@ -154,6 +177,7 @@ async fn mqtt_session(
             () = locks.outgoing.notified() => {},
             event = events.poll() => match event? {
                 Event::Incoming(Packet::ConnAck(_)) => {
+                    *outage_reported = false;
                     for topic in topics {
                         client.try_subscribe(*topic, QoS::AtLeastOnce)?;
                     }
@@ -185,6 +209,7 @@ mod tests {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+    use tracing::instrument::WithSubscriber as _;
 
     struct LogWriter(mpsc::UnboundedSender<String>);
 
@@ -201,9 +226,16 @@ mod tests {
 
     pub(in crate::input_lock) fn log_capture()
     -> (impl tracing::Subscriber, mpsc::UnboundedReceiver<String>) {
+        log_capture_at_level(tracing::Level::INFO)
+    }
+
+    fn log_capture_at_level(
+        level: tracing::Level,
+    ) -> (impl tracing::Subscriber, mpsc::UnboundedReceiver<String>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
+            .with_max_level(level)
             .with_writer(move || LogWriter(tx.clone()))
             .finish();
         (subscriber, rx)
@@ -301,6 +333,72 @@ mod tests {
         let mut bytes = vec![0; usize::from(len)];
         stream.read_exact(&mut bytes).await.unwrap();
         bytes
+    }
+
+    #[tokio::test]
+    async fn input_lock_mqtt_warns_once_per_outage() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = config();
+        cfg.publish.broker_url = Some(format!("mqtt://{}", listener.local_addr().unwrap()));
+        let (_cfg_tx, cfg_rx) = watch::channel(Arc::new(cfg));
+        let (_cred_tx, cred_rx) = watch::channel(Arc::new(Credentials::default()));
+        let (ctl, _updates) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let (subscriber, mut logs) = log_capture_at_level(tracing::Level::DEBUG);
+        let worker = sync_mqtt(
+            Arc::new(InputLocks::default()),
+            cfg_rx,
+            cred_rx,
+            ctl,
+            cancel.clone(),
+        )
+        .with_subscriber(subscriber);
+
+        let broker = async {
+            let mut failures = Vec::new();
+            for accept in [false, false, false, true] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                packet(&mut stream, 0x10).await;
+                if accept {
+                    stream.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+                    packet(&mut stream, 0x82).await;
+                } else {
+                    stream.write_all(&[0x20, 2, 0, 3]).await.unwrap();
+                }
+                drop(stream);
+                loop {
+                    let line = logs.recv().await.expect("input lock MQTT log");
+                    if line.contains("input_lock_mqtt_unavailable") {
+                        failures.push(line);
+                        break;
+                    }
+                }
+            }
+            cancel.cancel();
+            failures
+        };
+        let failures = tokio::time::timeout(Duration::from_secs(30), async {
+            let ((), failures) = tokio::join!(worker, broker);
+            failures
+        })
+        .await
+        .expect("fake broker must reach all four failures");
+        assert_eq!(
+            failures[..3]
+                .iter()
+                .filter(|line| line.contains(" WARN "))
+                .count(),
+            1,
+            "three failed attempts before CONNACK must emit exactly one WARN"
+        );
+        for line in [&failures[0], &failures[3]] {
+            assert!(line.contains(" WARN "), "expected an outage WARN: {line}");
+            assert!(line.contains("error="), "missing broker error: {line}");
+            assert!(line.contains("keeping the last known input lock"), "{line}");
+        }
+        for line in &failures[1..3] {
+            assert!(line.contains("DEBUG"), "expected a retry DEBUG: {line}");
+        }
     }
 
     #[tokio::test]

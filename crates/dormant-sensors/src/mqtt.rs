@@ -563,7 +563,11 @@ impl MqttSource {
                         // Other packets (PingResp, PubAck, PubRec, PubRel, PubComp, ...) need no handling.
                         Ok(_) => {}
                         Err(e) => {
-                            warn!("mqtt: connection error on '{}': {e}", self.broker_url);
+                            if outage_reported {
+                                debug!("mqtt: connection error on '{}': {e}", self.broker_url);
+                            } else {
+                                warn!("mqtt: connection error on '{}': {e}", self.broker_url);
+                            }
                             if !local_network_hint_logged
                                 && let Some(rumqttc::ConnectionError::Io(error)) =
                                     e.downcast_ref::<rumqttc::ConnectionError>()
@@ -1724,11 +1728,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn local_network_hint_logs_once_until_connack() {
+    async fn sensor_mqtt_warns_once_per_outage() {
         let writer = CaptureWriter::default();
         let lines = Arc::clone(&writer.0);
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
             .with_writer(move || writer.clone())
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
@@ -1765,9 +1770,21 @@ mod tests {
         })
         .await
         .expect("script did not report both outages");
+        let lines = lines.lock().unwrap();
+        let errors: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("mqtt: connection error"))
+            .collect();
+        assert_eq!(
+            errors.iter().filter(|line| line.contains(" WARN ")).count(),
+            2,
+            "three failed attempts with one intervening CONNACK must emit two connection WARNs"
+        );
+        assert_eq!(errors.len(), 3, "each failed attempt must have a log line");
+        assert!(errors[0].contains(" WARN "), "{}", errors[0]);
+        assert!(errors[1].contains("DEBUG"), "{}", errors[1]);
+        assert!(errors[2].contains(" WARN "), "{}", errors[2]);
         let hints = lines
-            .lock()
-            .unwrap()
             .iter()
             .filter(|line| line.contains("local_network_hint=true"))
             .count();

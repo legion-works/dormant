@@ -424,12 +424,24 @@ async fn poll_once(
                 && (gain || outcome.observed_return);
             if refused && let Some(ds) = &deps.direct_switch {
                 pending_observed_gain.remove(&display_id);
-                ds.input_locks.refuse_arrival(&display_id, Instant::now());
-                let _ = deps
-                    .ctl_tx
-                    .send(ControlMsg::InputLockRefuseArrival(display_id.clone()))
-                    .await;
-                tracing::info!(event = "input_lock_refused_arrival", display = %display_id);
+                if ds
+                    .input_locks
+                    .activity()
+                    .is_some_and(|sample| sample.available && sample.last_activity.is_some())
+                {
+                    ds.input_locks.refuse_arrival(&display_id, Instant::now());
+                    let _ = deps
+                        .ctl_tx
+                        .send(ControlMsg::InputLockRefuseArrival(display_id.clone()))
+                        .await;
+                    tracing::info!(event = "input_lock_refused_arrival", display = %display_id);
+                } else {
+                    tracing::info!(
+                        event = "input_lock_refused_arrival_no_blank",
+                        display = %display_id,
+                        reason = "no_activity_source",
+                    );
+                }
             }
             if let Some(previous_owned) = outcome.committed_prior_owned {
                 tracing::info!(event = "coord_ownership_changed", display = %display_id, previous_owned, owned);
@@ -2729,6 +2741,50 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn input_lock_refused_arrival_does_not_blank_without_activity() {
+        for available in [false, true] {
+            let mut cfg = config_with_input_lock(0x12);
+            let hooks = &mut cfg.displays.get_mut("shared").unwrap().hooks;
+            hooks.observed_gain_requires_presence = false;
+            hooks.on_observed_gain = vec![hook_action("gain")];
+            let sink = Arc::new(ScriptedSink::default());
+            let ((_cfg, _exec, mut ctl, state, cancel), handle, calls) =
+                hooked_poller_with_ctl_rx(cfg, sink);
+            let (activity, rx) = crate::idle_observation::idle_observation_channel();
+            handle.set_lock_activity_source(rx);
+            activity.send_modify(|sample| sample.available = available);
+            for _ in 0..3 {
+                tick().await;
+            }
+            assert!(state.snapshot()[&DisplayId("shared".into())].owned);
+            for msg in std::iter::from_fn(|| ctl.try_recv().ok()) {
+                assert!(
+                    !matches!(msg, ControlMsg::InputLockRefuseArrival(_)),
+                    "refused arrival must not blank without usable activity"
+                );
+                assert!(!matches!(
+                    msg,
+                    ControlMsg::OwnershipPoll { .. } | ControlMsg::InputWake(_)
+                ));
+            }
+            assert!(
+                calls.lock().unwrap().is_empty(),
+                "refused arrival must not run the gain hook"
+            );
+
+            tokio::time::advance(Duration::from_millis(1)).await;
+            sample_input(&activity);
+            tick().await;
+            assert!(
+                !std::iter::from_fn(|| ctl.try_recv().ok())
+                    .any(|msg| matches!(msg, ControlMsg::InputWake(_))),
+                "activity after a refusal without blanking must not request wake"
+            );
+            cancel.cancel();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn input_lock_non_holder_refuses_unrequested_arrival() {
         let mut cfg = config_with_input_lock(0x12);
         let hooks = &mut cfg.displays.get_mut("shared").unwrap().hooks;
@@ -2742,6 +2798,7 @@ mod tests {
             hooked_poller_with_ctl_rx(cfg, Arc::clone(&sink));
         let (activity, rx) = crate::idle_observation::idle_observation_channel();
         handle.set_lock_activity_source(rx);
+        sample_input(&activity);
         for _ in 0..3 {
             tick().await;
         }

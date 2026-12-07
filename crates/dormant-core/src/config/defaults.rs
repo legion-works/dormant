@@ -10,6 +10,12 @@ use std::time::Duration;
 /// Minimum time between attempts to reclaim a locked input.
 pub const INPUT_LOCK_RETRY: Duration = Duration::from_secs(10);
 
+/// Activity poll interval and idle threshold for input locks.
+pub const INPUT_LOCK_ACTIVITY_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Time before the input lock MQTT worker tries to connect again.
+pub const INPUT_LOCK_MQTT_RECONNECT_DELAY: Duration = Duration::from_secs(5);
+
 /// How long the daemon waits after startup before beginning any blank/wake
 /// actions (allows sensors to stabilise).
 pub const STARTUP_HOLDOFF: Duration = Duration::from_secs(30);

@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
 
+use dormant_core::config::defaults::INPUT_LOCK_ACTIVITY_POLL_INTERVAL;
 use dormant_core::config::{Config, DisplayScope};
 use dormant_core::types::DisplayId;
 use tokio::sync::{Notify, mpsc};
@@ -16,6 +16,7 @@ use crate::idle_observation::IdleObservationRx;
 #[path = "input_lock_mqtt.rs"]
 mod input_lock_mqtt;
 
+/// MQTT worker entry point for the daemon.
 pub(crate) use input_lock_mqtt::sync_mqtt;
 
 #[cfg(test)]
@@ -23,9 +24,9 @@ pub(crate) use input_lock_mqtt::sync_mqtt;
 mod mqtt_integration;
 
 const FILE: &str = "input-locks.json";
-const ACTIVITY_POLL: Duration = Duration::from_secs(1);
 type Overrides = BTreeMap<String, Option<u8>>;
 
+/// Start an idle source for the input lock without sending rule updates.
 pub(crate) fn spawn_activity_source(
     cfg: &Config,
     guard: crate::macos_idle::MacosIdleGuardConfig,
@@ -36,10 +37,10 @@ pub(crate) fn spawn_activity_source(
         cfg.daemon.idle_source,
         vec![crate::idle_source::ActivityRule {
             rule: dormant_core::types::RuleId(crate::idle_source::INPUT_LOCK_ACTIVITY_RULE.into()),
-            idle_threshold: ACTIVITY_POLL,
+            idle_threshold: INPUT_LOCK_ACTIVITY_POLL_INTERVAL,
             blank_when_idle: false,
         }],
-        ACTIVITY_POLL,
+        INPUT_LOCK_ACTIVITY_POLL_INTERVAL,
         cfg.daemon.idle_time_unit,
         guard,
         Some(tx),
@@ -59,6 +60,7 @@ struct Values {
     pending: BTreeMap<String, (String, Option<u8>)>,
 }
 
+/// Store lock values and local observations for shared displays.
 #[derive(Default)]
 pub(crate) struct InputLocks {
     dir: Option<PathBuf>,
@@ -81,12 +83,16 @@ struct Observation {
     logged_no_source: bool,
 }
 
+/// An operator request to set or remove a display input lock.
 #[derive(Clone, Copy)]
 pub(crate) enum LockRequest {
+    /// Use the specified code or the configured default.
     Lock(Option<u8>),
+    /// Remove the lock and ignore the configured lock code.
     Unlock,
 }
 
+/// Stop lock checks for this operator pull until the guard drops.
 pub(crate) struct OperatorPull<'a> {
     locks: &'a InputLocks,
     display: DisplayId,
@@ -105,6 +111,7 @@ impl Drop for OperatorPull<'_> {
 }
 
 impl InputLocks {
+    /// Load saved overrides. Use configuration defaults if none can be read.
     pub(crate) fn load(dir: &Path) -> Self {
         let overrides = match std::fs::read(dir.join(FILE)) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other),
@@ -131,6 +138,7 @@ impl InputLocks {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Use an applicable saved override before the configured lock code.
     pub(crate) fn code(&self, cfg: &Config, display: &DisplayId) -> Option<u8> {
         let dc = cfg.displays.get(&display.0)?;
         self.values()
@@ -147,6 +155,7 @@ impl InputLocks {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Stop lock checks while the guard is active.
     pub(crate) fn begin_operator_pull(&self, display: &DisplayId) -> OperatorPull<'_> {
         *self.pulls().entry(display.clone()).or_default() += 1;
         OperatorPull {
@@ -155,10 +164,12 @@ impl InputLocks {
         }
     }
 
+    /// Check if an operator pull is active.
     pub(crate) fn operator_pull_active(&self, display: &DisplayId) -> bool {
         self.pulls().contains_key(display)
     }
 
+    /// Record input from the render surface for the next reclaim check.
     #[cfg(feature = "render")]
     pub(crate) fn record_input_wake(&self, display: &DisplayId) {
         self.wakes
@@ -167,6 +178,7 @@ impl InputLocks {
             .insert(display.clone(), Instant::now());
     }
 
+    /// Get the last input wake from this display's render surface.
     pub(crate) fn last_input_wake(&self, display: &DisplayId) -> Option<Instant> {
         self.wakes
             .lock()
@@ -181,6 +193,7 @@ impl InputLocks {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Clear the loss check. Do not use the same input again.
     pub(crate) fn clear_loss(&self, display: &DisplayId) {
         if let Some(entry) = self.observations().get_mut(display) {
             entry.off_code = None;
@@ -190,12 +203,14 @@ impl InputLocks {
         }
     }
 
+    /// Cancel the wait for input after a refusal.
     pub(crate) fn clear_refusal(&self, display: &DisplayId) {
         if let Some(entry) = self.observations().get_mut(display) {
             entry.refused = None;
         }
     }
 
+    /// Start the wait for new input before a refused arrival can wake.
     pub(crate) fn refuse_arrival(&self, display: &DisplayId, now: Instant) {
         self.observations()
             .entry(display.clone())
@@ -203,6 +218,7 @@ impl InputLocks {
             .refused = Some(now);
     }
 
+    /// Request one wake if local input occurred after the refusal.
     pub(crate) fn wake_after_refusal(&self, display: &DisplayId, now: Instant) -> bool {
         let Some(activity) = self
             .activity()
@@ -224,6 +240,7 @@ impl InputLocks {
         false
     }
 
+    /// Let this host reclaim the display after loss and new input. Use that input one time.
     pub(crate) fn should_reclaim(
         &self,
         cfg: &Config,
@@ -272,6 +289,7 @@ impl InputLocks {
         false
     }
 
+    /// Get the lock codes in use. Do not include unlocked displays.
     pub(crate) fn snapshot(&self, cfg: &Config) -> BTreeMap<DisplayId, u8> {
         cfg.displays
             .keys()
@@ -282,6 +300,7 @@ impl InputLocks {
             .collect()
     }
 
+    /// Get the codes an operator can lock to without specifying a code.
     pub(crate) fn defaults(cfg: &Config) -> BTreeMap<DisplayId, u8> {
         cfg.displays
             .iter()
@@ -294,6 +313,7 @@ impl InputLocks {
             .collect()
     }
 
+    /// Replace the source for local idle observations.
     pub(crate) fn set_activity_source(&self, rx: IdleObservationRx) {
         *self
             .activity
@@ -301,6 +321,7 @@ impl InputLocks {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rx);
     }
 
+    /// Get the last observation if the source channel is open.
     pub(crate) fn activity(&self) -> Option<crate::idle_observation::IdleObservation> {
         self.activity
             .lock()
@@ -310,6 +331,7 @@ impl InputLocks {
             .map(|rx| rx.borrow().clone())
     }
 
+    /// Save an operator request before it changes the live or published lock.
     pub(crate) fn set(
         &self,
         cfg: &Config,

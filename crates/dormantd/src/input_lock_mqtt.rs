@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 
+use dormant_core::config::defaults::INPUT_LOCK_MQTT_RECONNECT_DELAY;
 use dormant_core::config::{Config, Credentials};
 use dormant_core::rules::ControlMsg;
 use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
@@ -60,6 +60,7 @@ impl InputLocks {
     }
 }
 
+/// Keep input locks in sync with retained MQTT values. Keep the last lock during an outage.
 pub(crate) async fn sync_mqtt(
     locks: Arc<InputLocks>,
     mut config: watch::Receiver<Arc<Config>>,
@@ -102,7 +103,7 @@ pub(crate) async fn sync_mqtt(
                 if let Err(error) = mqtt_session(&locks, &cfg, &topics, &ctl, opts.clone()).await {
                     tracing::warn!(event = "input_lock_mqtt_unavailable", %error, "keeping the last known input lock");
                 }
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::time::sleep(INPUT_LOCK_MQTT_RECONNECT_DELAY).await;
             }
         };
         tokio::select! {
@@ -111,7 +112,7 @@ pub(crate) async fn sync_mqtt(
             result = creds.changed() => if result.is_err() { return; },
             () = sync => tokio::select! {
                 () = cancel.cancelled() => return,
-                () = tokio::time::sleep(Duration::from_secs(5)) => {},
+                () = tokio::time::sleep(INPUT_LOCK_MQTT_RECONNECT_DELAY) => {},
             },
         }
     }
@@ -181,6 +182,7 @@ mod tests {
     use crate::input_lock::LockRequest;
     use dormant_core::types::DisplayId;
     use std::io;
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 

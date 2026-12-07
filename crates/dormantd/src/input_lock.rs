@@ -368,19 +368,24 @@ impl InputLocks {
         };
         let mut values = self.values();
         if let Some((_, pending)) = values.pending.get(topic) {
-            if *pending == code && !retained {
-                values.pending.remove(topic);
+            if retained {
+                return false;
             }
-            return false;
+            if *pending == code {
+                values.pending.remove(topic);
+                return false;
+            }
         }
         let mut changed = false;
         for (name, dc) in &cfg.displays {
             if dc.input_lock_topic.as_deref() == Some(topic)
                 && code.is_none_or(|value| dc.accepts_input_lock(value))
-                && values.overrides.get(name) != Some(&code)
             {
-                values.overrides.insert(name.clone(), code);
-                changed = true;
+                values.pending.remove(topic);
+                if values.overrides.get(name) != Some(&code) {
+                    values.overrides.insert(name.clone(), code);
+                    changed = true;
+                }
             }
         }
         if changed && let Err(error) = self.persist(&values.overrides) {
@@ -543,6 +548,40 @@ mod tests {
             } }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn live_mqtt_lock_supersedes_pending_publish() {
+        let cfg = config();
+        let display = DisplayId("panel".into());
+        let locks = InputLocks::default();
+        locks
+            .set(&cfg, &display, LockRequest::Lock(Some(15)))
+            .unwrap();
+
+        assert!(
+            locks.receive(&cfg, "kvm/lock", b"16", false),
+            "later live lock must supersede the pending publish"
+        );
+        assert_eq!(locks.code(&cfg, &display), Some(16));
+        assert!(
+            locks.values().pending.is_empty(),
+            "superseded publish must not be retried"
+        );
+    }
+
+    #[test]
+    fn retained_mqtt_lock_does_not_supersede_pending_publish() {
+        let cfg = config();
+        let display = DisplayId("panel".into());
+        let locks = InputLocks::default();
+        locks
+            .set(&cfg, &display, LockRequest::Lock(Some(15)))
+            .unwrap();
+
+        assert!(!locks.receive(&cfg, "kvm/lock", b"16", true));
+        assert_eq!(locks.code(&cfg, &display), Some(15));
+        assert_eq!(locks.values().pending["kvm/lock"].1, Some(15));
     }
 
     #[test]

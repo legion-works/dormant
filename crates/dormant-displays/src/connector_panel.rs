@@ -1,4 +1,4 @@
-//! Connector panel identity from Linux DRM sysfs, independent of DDC availability.
+//! Connector identity and signal state from Linux DRM sysfs.
 
 /// Read the uniquely connected panel on a compositor connector.
 #[must_use]
@@ -56,6 +56,21 @@ fn largest_mode_at(root: &std::path::Path, connector: &str) -> Option<(u32, u32)
 }
 
 #[cfg(target_os = "linux")]
+fn signal_active_at(root: &std::path::Path, connector: &str) -> Option<bool> {
+    let path = connected_at(root, connector)?;
+    let dpms = std::fs::read_to_string(path.join("dpms")).ok();
+    let enabled = std::fs::read_to_string(path.join("enabled")).ok();
+    match (
+        dpms.as_deref().map(str::trim),
+        enabled.as_deref().map(str::trim),
+    ) {
+        (Some("Off"), _) | (_, Some("disabled")) => Some(false),
+        (Some("On"), Some("enabled")) => Some(true),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn connected_at(root: &std::path::Path, connector: &str) -> Option<std::path::PathBuf> {
     let mut connected = None;
     for entry in std::fs::read_dir(root).ok()? {
@@ -94,10 +109,19 @@ fn connected_at(root: &std::path::Path, connector: &str) -> Option<std::path::Pa
 pub type IdentityRead<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>>;
 
+/// An asynchronous read of the connector signal state: on, off, or unknown.
+pub type SignalRead<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<bool>> + Send + 'a>>;
+
 /// Injectable async boundary shared by ownership and capture gates.
 pub trait ConnectorPanelReader: Send + Sync {
     /// Return the connector's claim identity, or inconclusive evidence.
     fn identity<'a>(&'a self, connector: &'a str) -> IdentityRead<'a>;
+
+    /// Get the local output signal state, if known.
+    fn signal_active<'a>(&'a self, _connector: &'a str) -> SignalRead<'a> {
+        Box::pin(async { None })
+    }
 }
 
 /// Production DRM reader; filesystem reads do not block the async executor.
@@ -113,11 +137,24 @@ impl ConnectorPanelReader for SystemConnectorPanelReader {
                 .flatten()
         })
     }
+
+    #[cfg(target_os = "linux")]
+    fn signal_active<'a>(&'a self, connector: &'a str) -> SignalRead<'a> {
+        Box::pin(async move {
+            let connector = connector.to_owned();
+            tokio::task::spawn_blocking(move || {
+                signal_active_at(std::path::Path::new("/sys/class/drm"), &connector)
+            })
+            .await
+            .ok()
+            .flatten()
+        })
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::{largest_mode_at, read_at};
+    use super::{largest_mode_at, read_at, signal_active_at};
 
     fn fixture(root: &std::path::Path, card: &str, status: &str, edid: &[u8]) {
         let path = root.join(format!("{card}-HDMI-A-1"));
@@ -151,6 +188,24 @@ mod tests {
             &crate::vcp_ops::tests::ag326uzd_edid(),
         );
         assert_eq!(read_at(root.path(), "HDMI-A-1"), None);
+    }
+
+    #[test]
+    fn connector_signal_distinguishes_off_on_and_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        fixture(root.path(), "card1", "connected\n", &[]);
+        let connector = "HDMI-A-1";
+        let path = root.path().join("card1-HDMI-A-1");
+        assert_eq!(signal_active_at(root.path(), connector), None);
+        std::fs::write(path.join("dpms"), "Off\n").unwrap();
+        assert_eq!(signal_active_at(root.path(), connector), Some(false));
+        std::fs::write(path.join("dpms"), "On\n").unwrap();
+        std::fs::write(path.join("enabled"), "disabled\n").unwrap();
+        assert_eq!(signal_active_at(root.path(), connector), Some(false));
+        std::fs::write(path.join("enabled"), "enabled\n").unwrap();
+        assert_eq!(signal_active_at(root.path(), connector), Some(true));
+        fixture(root.path(), "card2", "connected\n", &[]);
+        assert_eq!(signal_active_at(root.path(), connector), None);
     }
 
     #[test]

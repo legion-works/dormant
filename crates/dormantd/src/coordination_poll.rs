@@ -25,6 +25,9 @@ use crate::direct_switch::{DirectSwitchHandle, SwitchReason};
 /// the poller's pending-release path indefinitely.
 const OBSERVED_GAIN_PRESENCE_QUERY_TIMEOUT: Duration = Duration::from_secs(1);
 
+// Ownership commands must continue if the sysfs read does not complete.
+const LOCAL_SIGNAL_LOG_TIMEOUT: Duration = Duration::from_millis(100);
+
 /// Dependencies required by the shared-display ownership poller.
 pub struct CoordinationPollDeps {
     /// Reloadable configuration, including the polling cadence and shared displays.
@@ -40,7 +43,7 @@ pub struct CoordinationPollDeps {
     /// Direct switch handle for firing post-hoc observed ownership hooks.
     /// `None` in tests that don't need hook firing.
     pub direct_switch: Option<Arc<DirectSwitchHandle>>,
-    /// Connector identity source, consulted only for configured panel gates.
+    /// Connector identity and signal source for shared displays.
     pub panel_reader: Arc<dyn dormant_displays::connector_panel::ConnectorPanelReader>,
 }
 
@@ -199,11 +202,11 @@ async fn poll_once(
             peer_write: display_config.shared_peer_input_write_code,
         };
 
+        let connector = display_config
+            .compositor_output
+            .as_deref()
+            .or(display_config.output.as_deref());
         let panel = if let Some(expected_panel) = &display_config.output_panel {
-            let connector = display_config
-                .compositor_output
-                .as_ref()
-                .or(display_config.output.as_ref());
             let found = if let Some(connector) = connector {
                 deps.panel_reader.identity(connector).await
             } else {
@@ -214,7 +217,7 @@ async fn poll_once(
                 && panel_mismatches.insert(display_id.clone())
             {
                 tracing::warn!(event = "output_panel_mismatch", display = %display_id,
-                    connector = connector.map_or("", String::as_str), expected = %expected_panel, found = %found);
+                    connector = connector.unwrap_or(""), expected = %expected_panel, found = %found);
             }
             panel
         } else {
@@ -443,8 +446,25 @@ async fn poll_once(
                     );
                 }
             }
+            let local_signal = if (outcome.committed_prior_owned.is_some()
+                || outcome.observed_return)
+                && let Some(connector) = connector
+            {
+                match tokio::time::timeout(
+                    LOCAL_SIGNAL_LOG_TIMEOUT,
+                    deps.panel_reader.signal_active(connector),
+                )
+                .await
+                {
+                    Ok(Some(true)) => "on",
+                    Ok(Some(false)) => "off",
+                    _ => "unknown",
+                }
+            } else {
+                "unknown"
+            };
             if let Some(previous_owned) = outcome.committed_prior_owned {
-                tracing::info!(event = "coord_ownership_changed", display = %display_id, previous_owned, owned);
+                tracing::info!(event = "coord_ownership_changed", display = %display_id, previous_owned, owned, local_signal);
                 // Feed ownership to the rules engine first so it wakes the
                 // display before consumers see the event.
                 if !refused {
@@ -495,7 +515,7 @@ async fn poll_once(
                 }
             }
             if outcome.observed_return {
-                tracing::info!(event = "coord_ownership_returned", display = %display_id, observed);
+                tracing::info!(event = "coord_ownership_returned", display = %display_id, observed, local_signal);
                 if !refused && let Some(ref ds) = deps.direct_switch {
                     fire_observed_gain_with_presence_gate(
                         deps,
@@ -2001,6 +2021,74 @@ mod tests {
             .iter()
             .filter(|event| event.split_whitespace().next() == Some(expected))
             .count()
+    }
+
+    struct ScriptedSignal(Option<bool>);
+
+    impl dormant_displays::connector_panel::ConnectorPanelReader for ScriptedSignal {
+        fn identity<'a>(
+            &'a self,
+            _connector: &'a str,
+        ) -> dormant_displays::connector_panel::IdentityRead<'a> {
+            Box::pin(async { None })
+        }
+
+        fn signal_active<'a>(
+            &'a self,
+            connector: &'a str,
+        ) -> dormant_displays::connector_panel::SignalRead<'a> {
+            Box::pin(async move {
+                assert_eq!(connector, "DP-6");
+                self.0
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ownership_logs_report_local_signal() {
+        for (connector, signal, expected) in [
+            (Some("DP-6"), Some(true), "on"),
+            (Some("DP-6"), Some(false), "off"),
+            (Some("DP-6"), None, "unknown"),
+            (None, Some(true), "unknown"),
+        ] {
+            let capture = EventCapture::default();
+            let events = capture.0.clone();
+            let _guard =
+                tracing::subscriber::set_default(tracing_subscriber::registry().with(capture));
+            let mut cfg = config();
+            cfg.displays.get_mut("shared").unwrap().compositor_output =
+                connector.map(str::to_owned);
+            let inputs = [0x11, 0x11, 0x11, 0x12, 0x11, 0x11, 0x11, 0x12, 0x12, 0x12];
+            let sink = Arc::new(ScriptedSink::with_inputs(inputs.map(|code| Ok(Some(code)))));
+            let (_config_tx, _executors_tx, _ctl_rx, _state, cancel) =
+                setup_with_panel_reader(cfg, sink, Arc::new(ScriptedSignal(signal)));
+            let _cancel = cancel.drop_guard();
+            for _ in inputs {
+                tick().await;
+            }
+
+            let events = events.lock().unwrap();
+            for (event, count) in [
+                ("coord_ownership_changed", 2),
+                ("coord_ownership_returned", 1),
+            ] {
+                let values: Vec<_> = events
+                    .iter()
+                    .filter_map(|line| line.strip_prefix(event)?.strip_prefix(' '))
+                    .map(|fields| {
+                        fields
+                            .split_whitespace()
+                            .find_map(|field| field.strip_prefix("local_signal="))
+                    })
+                    .collect();
+                assert_eq!(
+                    values,
+                    vec![Some(expected); count],
+                    "{event} must log local_signal={expected}"
+                );
+            }
+        }
     }
 
     async fn captured_events(

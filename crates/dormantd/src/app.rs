@@ -2014,7 +2014,11 @@ pub(crate) fn hook_mqtt_config(
     })
 }
 
-fn build_hook_publisher(cfg: &Config, creds: &Credentials) -> Arc<MqttPublisher> {
+fn build_hook_publisher(
+    cfg: &Config,
+    creds: &Credentials,
+    root: &CancellationToken,
+) -> Arc<MqttPublisher> {
     let (broker_url, credential) = hook_mqtt_config(cfg, creds).unwrap_or_else(|| {
         tracing::debug!(
             event = "hook_mqtt_broker_unconfigured",
@@ -2022,12 +2026,20 @@ fn build_hook_publisher(cfg: &Config, creds: &Credentials) -> Arc<MqttPublisher>
         );
         (String::new(), None)
     });
-    Arc::new(MqttPublisher::new(broker_url, credential))
+    Arc::new(MqttPublisher::new_with_shutdown(
+        broker_url,
+        credential,
+        root.clone(),
+    ))
 }
 
-fn build_hook_engine(cfg: &Config, creds: &Credentials) -> Arc<HookEngine> {
+fn build_hook_engine(
+    cfg: &Config,
+    creds: &Credentials,
+    root: &CancellationToken,
+) -> Arc<HookEngine> {
     Arc::new(HookEngine::new_with_probe(
-        build_hook_publisher(cfg, creds),
+        build_hook_publisher(cfg, creds, root),
         Arc::new(crate::hooks::RealDisplayAwakeProbe),
     ))
 }
@@ -2088,7 +2100,7 @@ mod hook_publisher_tests {
             },
         );
 
-        let engine = build_hook_engine(&cfg, &creds);
+        let engine = build_hook_engine(&cfg, &creds, &CancellationToken::new());
         let (broker_url, credential) = engine.mqtt_config();
         assert_eq!(broker_url, "tcp://sensor-broker.example:1883");
         assert_eq!(
@@ -2909,7 +2921,7 @@ impl App {
         // epochs, replay windows, TCP transport, claim-engine state machine).
         // Every write is verified against the semantic readback code; no
         // network, no peer identity.
-        let hook_engine = build_hook_engine(&cfg_clone, &creds_clone);
+        let hook_engine = build_hook_engine(&cfg_clone, &creds_clone, &root);
         let mut direct_switch = DirectSwitchHandle::new(
             executors_rx.clone(),
             config_rx.clone(),
@@ -4666,7 +4678,7 @@ impl Runner {
                 self.applied_revision = requested_revision.clone();
                 self.generation_id = next_generation;
                 self.direct_switch
-                    .reconfigure_hooks(build_hook_publisher(&new_cfg, &new_creds));
+                    .reconfigure_hooks(build_hook_publisher(&new_cfg, &new_creds, &self.root));
                 self.observations
                     .emit(DaemonObservation::GenerationStarted {
                         generation: self.generation_id,

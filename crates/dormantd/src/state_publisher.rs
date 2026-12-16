@@ -136,10 +136,9 @@ pub trait PublisherTransport: Send + 'static {
     /// to Home Assistant's birth topic (`<discovery_prefix>/status`)
     /// and emits a [`TransportLifecycle::BirthOnline`] whenever HA
     /// comes back online (issue #174); the publisher treats that signal
-    /// identically to `Connected`. On graceful cancellation the
-    /// transport MUST emit a final best-effort retained-offline publish
-    /// (the LWT covers ungraceful broker-side drops) followed by a
-    /// [`TransportLifecycle::Disconnected`].
+    /// identically to `Connected`. On cancellation while connected, the
+    /// transport MUST attempt a final retained `offline` publish and then emit
+    /// [`TransportLifecycle::Disconnected`]. The LWT covers lost connections.
     async fn run(
         self: Box<Self>,
         record_rx: mpsc::Receiver<PublishRecord>,
@@ -165,9 +164,8 @@ pub struct StatePublisherDeps {
     /// fences cross-generation sends).
     pub ctl_tx: mpsc::Sender<dormant_core::rules::ControlMsg>,
     /// Cancellation token — fired on reload teardown (the old
-    /// generation's producer token) and on daemon shutdown. On cancel
-    /// the task publishes a final retained `offline` on the global
-    /// availability topic and awaits the transport before returning.
+    /// generation's producer token) and on daemon shutdown. The task waits
+    /// for the transport, which attempts a retained `offline` if connected.
     pub cancel: tokio_util::sync::CancellationToken,
 }
 
@@ -393,10 +391,8 @@ async fn run(deps: StatePublisherDeps, transport_box: Option<Box<dyn PublisherTr
     }
 }
 
-/// Cancel the transport and await it (with a bounded grace window). The
-/// transport's contract requires it to publish a retained offline before
-/// returning `Ok(())` on cancel, so this is the moment the offline hits
-/// the wire.
+/// Cancel the transport and give a connected transport time to publish its
+/// retained `offline` message before shutdown continues.
 async fn finalize_shutdown(
     transport_cancel: tokio_util::sync::CancellationToken,
     transport_handle: JoinHandle<()>,
@@ -770,7 +766,12 @@ pub mod mqtt_transport {
                 ));
 
                 let (client, mut eventloop) = AsyncClient::new(opts, 16);
-                match tokio::time::timeout(self.per_attempt_timeout, eventloop.poll()).await {
+                let outcome = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break 'connect_loop,
+                    outcome = tokio::time::timeout(self.per_attempt_timeout, eventloop.poll()) => outcome,
+                };
+                match outcome {
                     Ok(Ok(rumqttc::Event::Incoming(Packet::ConnAck(_)))) => {
                         // Issue #174 Should 2: drain stale records from
                         // any aborted flush that left records sitting in
@@ -814,22 +815,19 @@ pub mod mqtt_transport {
                         }
                         backoff = self.backoff_initial;
                     }
-                    Ok(Ok(_)) => {
-                        // Other early events — keep retrying. We do NOT
-                        // attempt to forward records until ConnAck lands.
-                        tokio::time::sleep(backoff).await;
-                        backoff = next_backoff(backoff, self.backoff_max);
-                        continue 'connect_loop;
-                    }
-                    Ok(Err(_)) => {
-                        tracing::debug!(event = "publish_connect_error");
-                        tokio::time::sleep(backoff).await;
-                        backoff = next_backoff(backoff, self.backoff_max);
-                        continue 'connect_loop;
-                    }
-                    Err(_) => {
-                        tracing::debug!(event = "publish_connect_timeout");
-                        tokio::time::sleep(backoff).await;
+                    outcome => {
+                        match outcome {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(_)) => tracing::debug!(event = "publish_connect_error"),
+                            Err(_) => tracing::debug!(event = "publish_connect_timeout"),
+                        }
+                        if cancel
+                            .run_until_cancelled(tokio::time::sleep(backoff))
+                            .await
+                            .is_none()
+                        {
+                            break 'connect_loop;
+                        }
                         backoff = next_backoff(backoff, self.backoff_max);
                         continue 'connect_loop;
                     }
@@ -979,9 +977,20 @@ pub mod mqtt_transport {
                     }
                 }
                 // Dropped — reconnect with backoff.
-                tokio::time::sleep(backoff).await;
+                if cancel
+                    .run_until_cancelled(tokio::time::sleep(backoff))
+                    .await
+                    .is_none()
+                {
+                    break 'connect_loop;
+                }
                 backoff = next_backoff(backoff, self.backoff_max);
             }
+            tracing::debug!(
+                event = "publish_offline_skipped",
+                "skipped retained offline publish because MQTT is not connected"
+            );
+            Ok(())
         }
     }
 
@@ -5006,6 +5015,72 @@ mod async_tests {
         assert!(
             offline_rx.try_recv().is_ok(),
             "publisher shutdown must cancel and join the transport before returning"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_mqtt_connect_returns_promptly() {
+        use tokio::io::AsyncReadExt as _;
+        use tokio::net::TcpListener;
+        use tokio::time::Instant;
+        use tracing::instrument::WithSubscriber as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = enabled_publish_config();
+        cfg.publish.broker_url = Some(format!("mqtt://{}", listener.local_addr().unwrap()));
+        let transport =
+            mqtt_transport::MqttTransport::for_config(&cfg, &Credentials::default(), "test");
+        let (_record_tx, record_rx) = mpsc::channel(1);
+        let (lifecycle_tx, _lifecycle_rx) = mpsc::channel(2);
+        let buffer = Arc::new(StdMutex::new(Vec::new()));
+        let subscriber = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(tests::TraceCapture(buffer.clone()))
+                .finish(),
+        );
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let transport_cancel = cancel.clone();
+        let handle = tokio::spawn(
+            async move {
+                assert_eq!(
+                    transport
+                        .run(record_rx, lifecycle_tx, transport_cancel)
+                        .await,
+                    Ok(())
+                );
+            }
+            .with_subscriber(subscriber.clone()),
+        );
+        let _stream = tokio::time::timeout(Duration::from_secs(2), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(stream.read_u8().await.unwrap(), 0x10);
+            stream
+        })
+        .await
+        .expect("MQTT publisher must send CONNECT");
+        tokio::time::pause();
+
+        let started = Instant::now();
+        finalize_shutdown(cancel, handle)
+            .with_subscriber(subscriber)
+            .await;
+        let elapsed = started.elapsed();
+        let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        println!("publisher shutdown took {elapsed:?} (Tokio clock)");
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "publisher shutdown must finish in under 100 ms without a CONNACK; took {elapsed:?}"
+        );
+        assert!(
+            !logs.contains("ERROR"),
+            "outage shutdown logged an error: {logs}"
+        );
+        assert_eq!(
+            logs.matches("publish_offline_skipped").count(),
+            1,
+            "shutdown must log one skipped offline publish: {logs}"
         );
     }
 

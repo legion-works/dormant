@@ -398,6 +398,50 @@ fn coordinator_config(marker: &Path, startup_holdoff: &str) -> String {
     )
 }
 
+#[tokio::test]
+async fn shutdown_during_mqtt_hook_connect_returns_promptly() {
+    use tokio::io::AsyncReadExt as _;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let paths = TestAppPaths::new();
+    let mut config = shared_display_config(&paths.marker).replace(
+        "tcp://localhost:1883",
+        &format!("mqtt://{}", listener.local_addr().unwrap()),
+    );
+    config.push_str(
+        r#"
+[[displays.mon.hooks.on_wake]]
+blocking = true
+mqtt = { topic = "test/wake", payload = "wake" }
+"#,
+    );
+    let config_path = write_file(paths.root(), "config.toml", &config);
+    let creds_path = write_credentials(paths.root(), "");
+    let (handle, join) = start_coordinator_app(config_path, creds_path).await;
+    let display = DisplayId("mon".into());
+    let hook = handle.direct_switch().notify_wake(&display);
+    tokio::pin!(hook);
+
+    let _stream = tokio::select! {
+        () = &mut hook => panic!("MQTT hook returned before sending CONNECT"),
+        result = tokio::time::timeout(Duration::from_secs(2), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(stream.read_u8().await.unwrap(), 0x10);
+            stream
+        }) => result.expect("MQTT hook must send CONNECT"),
+    };
+    tokio::time::pause();
+    handle.shutdown();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), hook)
+            .await
+            .is_ok(),
+        "MQTT hook must return within 100 ms of daemon shutdown without a CONNACK"
+    );
+    join.await.expect("daemon shuts down");
+}
+
 fn shared_display_config(marker: &Path) -> String {
     one_display_config(marker, "1s")
         .replace(

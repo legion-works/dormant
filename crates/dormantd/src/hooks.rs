@@ -90,6 +90,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::{Instant, sleep, timeout};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 // ── Types ──────────────────────────────────────────────────────────────────────
@@ -776,10 +777,11 @@ impl HookRunner for RealHookRunner {
     }
 
     async fn publish_mqtt(&self, topic: &str, payload: &str, timeout_: Duration) -> HookIoResult {
-        self.publisher
-            .publish(topic, payload, timeout_)
-            .await
-            .map_err(|e| e.to_string())
+        tokio::select! {
+            biased;
+            () = self.publisher.shutdown.cancelled() => Err("daemon shutdown".into()),
+            result = self.publisher.publish(topic, payload, timeout_) => result.map_err(|e| e.to_string()),
+        }
     }
 }
 
@@ -1230,6 +1232,7 @@ pub struct MqttPublisher {
     client_id: String,
     transport: Arc<dyn MqttHookTransport>,
     state: AsyncMutex<PublisherState>,
+    shutdown: CancellationToken,
 }
 
 #[async_trait]
@@ -1304,6 +1307,14 @@ impl MqttPublisher {
     /// concurrent daemons (and tests) do not collide on a shared broker.
     #[must_use]
     pub fn new(broker_url: String, credential: Option<MqttCredential>) -> Self {
+        Self::new_with_shutdown(broker_url, credential, CancellationToken::new())
+    }
+
+    pub(crate) fn new_with_shutdown(
+        broker_url: String,
+        credential: Option<MqttCredential>,
+        shutdown: CancellationToken,
+    ) -> Self {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -1314,6 +1325,7 @@ impl MqttPublisher {
             client_id,
             transport: Arc::new(RealMqttHookTransport),
             state: AsyncMutex::new(PublisherState { client: None }),
+            shutdown,
         }
     }
 
